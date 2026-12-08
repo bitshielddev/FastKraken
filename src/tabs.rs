@@ -240,7 +240,7 @@ pub(crate) enum Request {
     Move { from: usize, to: usize },
     Bring(EntityId),
     Name(EntityId, Option<String>),
-    Manage,
+    Manage(Option<u64>),
 }
 
 pub(crate) const CLOSED_KEPT: usize = 20;
@@ -291,6 +291,10 @@ pub(crate) fn activation_changed(active: bool, cx: &mut App) {
         crate::appearance::window_activated(cx);
     }
     crate::overview::activated(active, cx);
+}
+
+pub(crate) fn root_at(index: usize, cx: &App) -> Option<PathBuf> {
+    strip(cx)?.tabs.get(index)?.root.clone()
 }
 
 pub(crate) fn open_roots(cx: &App) -> Vec<PathBuf> {
@@ -813,7 +817,7 @@ impl Workspace {
                 });
                 self.sync(cx);
             }
-            Request::Manage => {
+            Request::Manage(collection) => {
                 let index = self.tabs.iter().position(|tab| {
                     let tab = tab.read(cx);
                     tab.repo.is_none() && tab.ui.opening.is_none() && !tab.ui.dialog_open() && !tab.ui.modal_open()
@@ -827,7 +831,12 @@ impl Workspace {
                 };
                 self.bring(index, window, cx);
                 let tab = self.tabs[index].clone();
-                tab.update(cx, |tab, cx| tab.dispatch(view::Action::Repos(crate::repos::Action::Open), window, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.dispatch(view::Action::Repos(crate::repos::Action::Open), window, cx);
+                    if collection.is_some() {
+                        tab.dispatch(view::Action::Collections(crate::collections::Action::Show(collection)), window, cx);
+                    }
+                });
             }
         }
     }

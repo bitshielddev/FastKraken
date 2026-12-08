@@ -43,6 +43,7 @@ pub(crate) enum Target {
     PullRequest { remote: String, number: u64 },
     Pair { dragged: Box<Target>, onto: Box<Target> },
     Tab(usize),
+    Collection(u64),
 }
 
 impl Target {
@@ -267,6 +268,7 @@ pub(crate) fn all() -> impl Iterator<Item = &'static Command> {
         crate::init::COMMANDS,
         crate::start::COMMANDS,
         crate::repos::COMMANDS,
+        crate::collections::COMMANDS,
         view::COMMANDS,
         crate::discard::COMMANDS,
         crate::picked::COMMANDS,
@@ -451,6 +453,7 @@ fn rows(ui: &Ui, target: &Target, cx: &App, flat: bool) -> Vec<Entry> {
             }
         }
     }
+    crate::collections::extend_menu(ui, target, cx, &mut entries);
     for parent in entries.iter_mut().filter(|entry| !entry.children.is_empty()) {
         if all().any(|command| command.submenu.is_some_and(|sub| sub.id == parent.id)) {
             parent.disabled = shared_reason(&parent.children);

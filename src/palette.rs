@@ -514,6 +514,11 @@ pub(crate) fn rows(ui: &Ui, cx: &App) -> Vec<Entry> {
         for (score, entry) in crate::start::palette_rows(ui, &query, cx) {
             scored.push((score, entry.group, false, entry));
         }
+        for entry in crate::collections::palette_rows(ui, cx) {
+            if let Some(score) = score(&query, &entry.title) {
+                scored.push((score, entry.group, entry.disabled.is_some(), entry));
+            }
+        }
     }
     rank(scored, !query.is_empty())
 }

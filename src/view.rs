@@ -695,6 +695,7 @@ pub enum Action {
     Guide(crate::guide::Action),
     Links(crate::links::Action),
     Repos(crate::repos::Action),
+    Collections(crate::collections::Action),
     CommitOptions(crate::commit_options::Action),
 }
 

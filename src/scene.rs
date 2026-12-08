@@ -389,6 +389,11 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "favourite" => Some(Action::Repos(crate::repos::Action::Favourite(argument.into(), true))),
         "repopick" => Some(Action::Repos(crate::repos::Action::Pick(argument.into()))),
         "repofetch" => Some(Action::Repos(crate::repos::Action::Run(crate::repos::Kind::Fetch))),
+        "promptok" => Some(Action::Prompt(crate::prompt::Action::Confirm)),
+        "collectfolder" => Some(Action::Collections(crate::collections::Action::FolderChosen(argument.into()))),
+        "collection" => crate::settings::memory(cx)
+            .and_then(|memory| memory.collections.iter().find(|collection| collection.name == argument).map(|collection| collection.id))
+            .map(|id| Action::Collections(crate::collections::Action::Show(Some(id)))),
         "showtab" => Some(Action::Tabs(crate::tabs::Action::Show(index))),
         "startfilter" => {
             tab.ui.start.filter.update(cx, |input, cx| input.set_text(argument, cx));

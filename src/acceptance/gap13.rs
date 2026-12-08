@@ -1042,6 +1042,8 @@ impl Replay<'_> {
 
         let menu = self.tab_menu(1)?;
         let wanted = [
+            ("collection.add", true),
+            ("collection.from-tabs", true),
             ("tab.close", true),
             ("tab.close-others", true),
             ("tab.close-right", false),

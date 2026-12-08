@@ -301,6 +301,10 @@ impl Cache {
         &self.limiter
     }
 
+    pub(crate) fn listed_paths(&self) -> &[PathBuf] {
+        &self.members
+    }
+
     pub(crate) fn processes(&self) -> u64 {
         self.processes
     }

@@ -1253,6 +1253,7 @@ pub(crate) fn disturbs(action: &view::Action) -> bool {
         | A::Guide(_)
         | A::Links(_)
         | A::Repos(_)
+        | A::Collections(_)
         | A::CommitOptions(_)
         | A::Help(_)
         | A::Palette(_)

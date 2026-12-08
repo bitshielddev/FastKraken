@@ -206,6 +206,8 @@ pub(crate) struct Memory {
     pub(crate) tab_names: Vec<Named>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) projects: Option<Vec<u8>>,
+    #[serde(deserialize_with = "storage::lenient_list")]
+    pub(crate) collections: Vec<crate::collections::Collection>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -542,11 +544,16 @@ fn read(dir: &Path) -> (Settings, Memory, Option<String>) {
     settings.graph_columns = settings.graph_columns.sanitized();
     let (mut memory, second) = storage::load_or_set_aside::<Memory>(dir, MEMORY);
     memory.columns = memory.columns.map(ColumnWidths::sanitized);
+    memory.collections = crate::collections::sanitized(std::mem::take(&mut memory.collections));
     let notice = match (first, second) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (a, b) => a.or(b),
     };
     (settings, memory, notice)
+}
+
+pub(crate) fn reload(dir: &Path) -> Memory {
+    read(dir).1
 }
 
 pub(crate) fn settings(cx: &App) -> Settings {
@@ -709,6 +716,7 @@ fn merged<T: Serialize>(
         let value = match (key.as_str(), file.get(&key)) {
             (_, None) => value,
             ("repositories", Some(theirs)) => repositories(&value, before, theirs),
+            ("collections", Some(theirs)) => crate::collections::merged(&value, before, theirs),
             (_, Some(theirs)) if before == Some(&value) => theirs.clone(),
             _ => value,
         };
@@ -777,7 +785,9 @@ mod tests {
             names: vec![Named { path: b"/tmp/Oak".to_vec(), name: "Oak (work)".into() }],
             tab_names: vec![Named { path: b"/tmp/Cedar".to_vec(), name: "Review".into() }],
             projects: Some(b"/tmp/projects".to_vec()),
+            collections: Vec::new(),
         };
+        crate::collections::make(&mut memory.collections, 7, "Cedar platform", Some(Path::new("/tmp/cedar")), &[PathBuf::from("/tmp/cedar/api")]).unwrap();
         memory.add_recent(Path::new("/tmp/Oak"), 1_795_000_000);
         memory.add_recent(Path::new("/tmp/Cedar"), 1_795_000_100);
         memory.change_repo(Path::new("/tmp/Cedar/.git"), |view| {
@@ -1135,6 +1145,35 @@ mod tests {
         let raw: Value =
             serde_json::from_slice(&fs::read(folder.0.join(SETTINGS)).unwrap()).unwrap();
         assert_eq!(raw["theme"], "ink");
+    }
+
+    #[test]
+    fn collections_are_merged_one_by_one_with_another_instance() {
+        let folder = Folder::new();
+        let base = (Settings::default(), Memory::default());
+        let mut first = base.clone();
+        let cedar = crate::collections::make(&mut first.1.collections, 1, "Cedar", None, &[PathBuf::from("/r/a")]).unwrap();
+        write_files(&folder.0, &first.0, &first.1, Some(&base)).unwrap();
+        let mut second = base.clone();
+        let oak = crate::collections::make(&mut second.1.collections, 2, "Oak", None, &[PathBuf::from("/r/b")]).unwrap();
+        write_files(&folder.0, &second.0, &second.1, Some(&base)).unwrap();
+        let (_, memory, _) = read(&folder.0);
+        let names: Vec<&str> = memory.collections.iter().map(|collection| collection.name.as_str()).collect();
+        assert_eq!(names, ["Cedar", "Oak"]);
+        let mut renamed = first.clone();
+        crate::collections::rename(&mut renamed.1.collections, cedar, "Cedar platform").unwrap();
+        write_files(&folder.0, &renamed.0, &renamed.1, Some(&first)).unwrap();
+        let mut grown = second.clone();
+        crate::collections::make(&mut grown.1.collections, 3, "Cedar copy", None, &[]).unwrap();
+        grown.1.collections.iter_mut().find(|collection| collection.id == oak).unwrap().add(Path::new("/r/c")).unwrap();
+        write_files(&folder.0, &grown.0, &grown.1, Some(&second)).unwrap();
+        let memory = reload(&folder.0);
+        let names: Vec<&str> = memory.collections.iter().map(|collection| collection.name.as_str()).collect();
+        assert_eq!(names, ["Cedar platform", "Oak", "Cedar copy"]);
+        let kept = crate::collections::find(&memory.collections, oak).unwrap();
+        assert_eq!(kept.paths(), [PathBuf::from("/r/b"), PathBuf::from("/r/c")]);
+        let raw: Value = serde_json::from_slice(&fs::read(folder.0.join(MEMORY)).unwrap()).unwrap();
+        assert_eq!(raw["collections"][0]["paths"][0], serde_json::json!(b"/r/a".to_vec()));
     }
 
     fn screen(w: f32, h: f32) -> Bounds<Pixels> {

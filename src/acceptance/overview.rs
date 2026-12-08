@@ -33,7 +33,7 @@ fn index_stamp(root: &Path) -> Result<(u64, i64, i64)> {
     Ok((meta.ino(), meta.mtime(), meta.mtime_nsec()))
 }
 
-fn shown(tab: &Tab, cx: &App, path: &Path) -> Option<(Listed, repos::Live)> {
+pub(super) fn shown(tab: &Tab, cx: &App, path: &Path) -> Option<(Listed, repos::Live)> {
     let row = repos::rows(&tab.ui, cx).into_iter().find(|row| row.path == path)?;
     let model = overview::shared(cx)?;
     let step = tab.ui.repos.batch().and_then(|batch| batch.step(&row.path).map(|step| (batch.kind, step)));
@@ -41,7 +41,7 @@ fn shown(tab: &Tab, cx: &App, path: &Path) -> Option<(Listed, repos::Live)> {
     Some((row, live))
 }
 
-fn cells(live: &repos::Live) -> (Option<&str>, &str, Option<&str>, Option<&str>) {
+pub(super) fn cells(live: &repos::Live) -> (Option<&str>, &str, Option<&str>, Option<&str>) {
     (
         live.state.as_ref().map(|(text, _)| text.as_str()),
         live.branch.0.as_str(),
@@ -147,7 +147,7 @@ fn plant(dir: &Path) -> Result<Planted> {
 }
 
 impl Replay<'_> {
-    async fn until_overview(&mut self, description: &str, predicate: impl Fn(&Tab, &Overview, &App) -> bool) -> Result<()> {
+    pub(super) async fn until_overview(&mut self, description: &str, predicate: impl Fn(&Tab, &Overview, &App) -> bool) -> Result<()> {
         let start = Instant::now();
         loop {
             self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
@@ -164,17 +164,17 @@ impl Replay<'_> {
         }
     }
 
-    fn overview_read<R>(&mut self, read: impl FnOnce(&Tab, &Overview, &App) -> R) -> Result<R> {
+    pub(super) fn overview_read<R>(&mut self, read: impl FnOnce(&Tab, &Overview, &App) -> R) -> Result<R> {
         let read = self.tab.read_with(self.cx, |tab, cx| overview::shared(cx).map(|model| read(tab, model.read(cx), cx)))?;
         read.ok_or_else(|| "The shared repository status is missing".into())
     }
 
-    fn live(&mut self, path: &Path) -> Result<repos::Live> {
+    pub(super) fn live(&mut self, path: &Path) -> Result<repos::Live> {
         let found = self.tab.read_with(self.cx, |tab, cx| shown(tab, cx, path))?;
         found.map(|(_, live)| live).ok_or_else(|| format!("{} is not listed", path.display()).into())
     }
 
-    async fn calm(&mut self, description: &str, predicate: impl Fn(&Overview) -> bool) -> Result<()> {
+    pub(super) async fn calm(&mut self, description: &str, predicate: impl Fn(&Overview) -> bool) -> Result<()> {
         let start = Instant::now();
         let mut since: Option<Instant> = None;
         loop {
@@ -193,7 +193,7 @@ impl Replay<'_> {
         }
     }
 
-    async fn pause(&mut self, length: Duration) -> Result<()> {
+    pub(super) async fn pause(&mut self, length: Duration) -> Result<()> {
         let start = Instant::now();
         while start.elapsed() < length {
             self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
@@ -802,7 +802,7 @@ impl Replay<'_> {
         self.cx.update(|cx| Memory::update(cx, |memory| memory.remove_recent(&spruce)))?;
         self.set_pace(Pace::default())?;
         self.pass();
-        self.overview_lifetime(larch, rowan).await
+        self.overview_lifetime(dir, larch, rowan).await
     }
 
     async fn stops_watching(&mut self, way: &str, edited: &Path, listed: &[PathBuf]) -> Result<()> {
@@ -823,7 +823,7 @@ impl Replay<'_> {
             .await
     }
 
-    async fn overview_lifetime(&mut self, larch: &Path, rowan: &Path) -> Result<()> {
+    async fn overview_lifetime(&mut self, dir: &Path, larch: &Path, rowan: &Path) -> Result<()> {
         self.start("OVW13");
         let listed = [larch.to_owned(), rowan.to_owned()];
         let edited = larch.join("trail.txt");
@@ -849,6 +849,6 @@ impl Replay<'_> {
         self.until("Rowan open in the tab", |tab| tab.ui.repo == "Rowan" && !tab.ui.repos.open).await?;
         self.stops_watching("opening a repository", &edited, &listed).await?;
         self.pass();
-        Ok(())
+        self.collections(dir, larch, rowan).await
     }
 }
