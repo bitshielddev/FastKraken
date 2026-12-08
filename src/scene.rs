@@ -390,6 +390,10 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "repopick" => Some(Action::Repos(crate::repos::Action::Pick(argument.into()))),
         "repofetch" => Some(Action::Repos(crate::repos::Action::Run(crate::repos::Kind::Fetch))),
         "promptok" => Some(Action::Prompt(crate::prompt::Action::Confirm)),
+        "tickedmenu" => Some(Action::Menu(Some(Menu::Object {
+            target: crate::commands::Target::Ticked,
+            at: gpui::point(px(argument.parse().unwrap_or(900.)), px(300.)),
+        }))),
         "collectfolder" => Some(Action::Collections(crate::collections::Action::FolderChosen(argument.into()))),
         "collection" => crate::settings::memory(cx)
             .and_then(|memory| memory.collections.iter().find(|collection| collection.name == argument).map(|collection| collection.id))

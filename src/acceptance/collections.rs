@@ -3,7 +3,7 @@ use crate::{
     collections::{self, Collection},
     commands::{self, Target},
     notice,
-    overview::{Overview, Place},
+    overview::{Overview, Pace, Place},
     prompt,
     repos::{self, Section},
 };
@@ -176,7 +176,7 @@ impl Replay<'_> {
         let homely = collections::homely(&cedar);
         self.action(Action::Collections(collections::Action::FolderChosen(cedar.clone())))?;
         let (title, lines, text) = self.name_prompt().await?;
-        let said = format!("It holds the 3 repositories found in {homely}, up to three folders deep. Repositories cloned there later join it too.");
+        let said = format!("It holds the 3 repositories found within three folders of {homely}. Repositories cloned there later join it too.");
         if title != "New collection" || text != "cedar" || lines != [said] {
             return Err(format!("Making a collection from the folder asked {title:?} {lines:?} with {text:?}").into());
         }
@@ -185,7 +185,7 @@ impl Replay<'_> {
         if made.folder() != Some(cedar.clone()) || made.paths() != [api.clone(), auth.clone(), web.clone()] || !made.hidden.is_empty() {
             return Err(format!("The folder made {made:?}").into());
         }
-        let (notice, detail, offers) = self.collection_notice("Made the collection Cedar platform").await?;
+        let (notice, detail, offers) = self.collection_notice("Created the collection Cedar platform").await?;
         if detail != format!("It holds 3 repositories from {homely}. Repositories cloned there later join it.") || offers != ["Show"] {
             return Err(format!("Making Cedar platform said {detail:?} offering {offers:?}").into());
         }
@@ -232,7 +232,7 @@ impl Replay<'_> {
         if sorted_paths(&trees) != sorted(&[larch, rowan]) || trees.folder.is_some() {
             return Err(format!("The ticked rows made {trees:?}").into());
         }
-        let (_, detail, offers) = self.collection_notice("Made the collection Trees of the ridge").await?;
+        let (_, detail, offers) = self.collection_notice("Created the collection Trees of the ridge").await?;
         if detail != "It holds 2 repositories." || !offers.is_empty() {
             return Err(format!("Making Trees of the ridge said {detail:?} offering {offers:?}").into());
         }
@@ -272,7 +272,7 @@ impl Replay<'_> {
         if sorted_paths(&open) != sorted(&[larch, rowan]) {
             return Err(format!("The open tabs made {open:?}").into());
         }
-        let (_, _, offers) = self.collection_notice("Made the collection Open tabs").await?;
+        let (_, _, offers) = self.collection_notice("Created the collection Open tabs").await?;
         if offers != ["Show"] {
             return Err(format!("Making Open tabs offered {offers:?}").into());
         }
@@ -553,6 +553,201 @@ impl Replay<'_> {
             return Err(format!("api shows {place:?}").into());
         }
         fs::remove_file(larch.join("ridge.txt"))?;
+        self.pass();
+        self.collections_after(cedar, id, larch, rowan).await
+    }
+
+    async fn collections_after(&mut self, cedar: &Path, id: u64, larch: &Path, rowan: &Path) -> Result<()> {
+        self.start("OVW23");
+        let billing = cedar.join("billing");
+        let trees = self.collection_named("Trees")?;
+        self.set_pace(Pace { lapse: Duration::from_millis(500), ..Pace::default() })?;
+        self.action(Action::Collections(collections::Action::Show(Some(trees.id))))?;
+        self.shown_with("the manager on Trees once more", Some(trees.id), &trees.paths()).await?;
+        let probes = self.overview_read(|_, model, _| model.cache().record(&billing).map_or(0, |record| record.probes))?;
+        fs::write(billing.join("away.txt"), "away\n")?;
+        self.pause(Duration::from_millis(900)).await?;
+        let members = self.collection_id(id)?.paths();
+        self.action(Action::Collections(collections::Action::Show(Some(id))))?;
+        self.shown_with("Cedar shown after a while away", Some(id), &members).await?;
+        self.until_overview("billing's new file seen once Cedar is shown again", |tab, model, cx| {
+            model.cache().record(&billing).is_some_and(|record| record.probes > probes)
+                && super::overview::shown(tab, cx, &billing).is_some_and(|(_, live)| super::overview::cells(&live).3 == Some("1 changed"))
+        })
+        .await?;
+        self.set_pace(Pace::default())?;
+        fs::remove_file(billing.join("away.txt"))?;
+        self.until_overview("billing clean again", |tab, _, cx| {
+            super::overview::shown(tab, cx, &billing).is_some_and(|(_, live)| super::overview::cells(&live).3 == Some("Clean"))
+        })
+        .await?;
+        self.pass();
+
+        self.start("OVW24");
+        let state = storage::override_directory().ok_or("No state folder for the replay")?;
+        let saved = |id: u64| settings::reload(&state).collections.into_iter().find(|collection| collection.id == id).map(|collection| collection.paths());
+        self.action(Action::Collections(collections::Action::Remove(id, larch.to_owned())))?;
+        let (notice, _, _) = self.collection_notice("Removed Larch from Cedar").await?;
+        self.cx.update(|cx| settings::flush(cx))?;
+        let without = vec![members[0].clone(), members[2].clone()];
+        if members[1] != larch || saved(id) != Some(without) {
+            return Err(format!("After removing Larch from {members:?}, state.json holds {:?}", saved(id)).into());
+        }
+        self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
+        self.cx.update(|cx| settings::flush(cx))?;
+        if saved(id).as_ref() != Some(&members) || self.collection_id(id)?.paths() != members {
+            return Err(format!("Undo after the save keeps {:?} in state.json", saved(id)).into());
+        }
+        let before = self.kept_now()?;
+        self.action(Action::Collections(collections::Action::Delete(trees.id)))?;
+        let (notice, _, _) = self.collection_notice("Deleted the collection Trees").await?;
+        self.cx.update(|cx| settings::flush(cx))?;
+        if saved(trees.id).is_some() {
+            return Err("The deleted collection stayed in state.json".into());
+        }
+        self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
+        self.cx.update(|cx| settings::flush(cx))?;
+        let reloaded = settings::reload(&state).collections;
+        let names: Vec<&str> = reloaded.iter().map(|collection| collection.name.as_str()).collect();
+        let ours: Vec<Collection> = reloaded.iter().filter(|collection| before.iter().any(|kept| kept.id == collection.id)).cloned().collect();
+        if names != ["Cedar", "Trees", "Open tabs", "Larch alone", "Second window"] || ours != before || self.kept_now()? != before {
+            return Err(format!("Undo after the save brought the collections back as {names:?}").into());
+        }
+        self.pass();
+
+        self.start("OVW25");
+        self.key("alt-cmd-o")?;
+        self.until("the Library after Alt-Cmd-O", |tab| tab.ui.repos.open && tab.ui.repos.shown().is_none()).await?;
+        self.action(Action::Collections(collections::Action::Show(Some(id))))?;
+        self.until("Cedar shown again", |tab| tab.ui.repos.shown() == Some(id)).await?;
+        self.action(Action::Run("tab.previous"))?;
+        self.until("Rowan's tab in front", |tab| tab.ui.repo == "Rowan").await?;
+        self.key("alt-cmd-o")?;
+        self.until("the manager tab on the Library", |tab| tab.ui.repos.open && tab.ui.repos.shown().is_none()).await?;
+        let tabs = self.tab.tabs(self.cx)?;
+        if tabs != (3, 1) {
+            return Err(format!("Alt-Cmd-O from Rowan's tab led to {tabs:?} tabs").into());
+        }
+        self.action(Action::Repos(repos::Action::Pick(larch.to_owned())))?;
+        self.action(Action::Repos(repos::Action::Pick(rowan.to_owned())))?;
+        let menu = self.menu_of(Target::Ticked)?;
+        let offered: Vec<(&str, String, Option<String>)> = menu.iter().map(|row| (row.id, row.title.clone(), row.disabled.clone())).collect();
+        let already = |name: &str| Some(format!("The ticked repositories are already in {name}"));
+        let wanted = [
+            ("collection.add-ticked", "Cedar".to_owned(), None),
+            ("collection.add-ticked", "Trees".to_owned(), already("Trees")),
+            ("collection.add-ticked", "Open tabs".to_owned(), already("Open tabs")),
+            ("collection.add-ticked", "Larch alone".to_owned(), None),
+            ("collection.from-ticked", "New collection…".to_owned(), None),
+        ];
+        if offered != wanted {
+            return Err(format!("Add 2 to collection offers {offered:?}").into());
+        }
+        let into = menu.into_iter().next().and_then(|row| row.action).ok_or("Cedar cannot be chosen")?;
+        self.action(into)?;
+        let (_, detail, _) = self.collection_notice("Added Rowan to Cedar").await?;
+        let mut grown = members.clone();
+        grown.push(rowan.to_owned());
+        if detail != "1 was in it already." || self.collection_id(id)?.paths() != grown {
+            return Err(format!("Adding the ticked rows to Cedar said {detail:?} and left {:?}", self.collection_id(id)?.paths()).into());
+        }
+        let title = "Add 2 ticked repositories to collection › Larch alone";
+        let rows = self.palette_choose("ticked", |row| row.title == title).await?;
+        if !rows.iter().any(|row| row.title == title && row.disabled.is_none()) {
+            return Err(format!("The palette offers {:?}", rows.iter().map(|row| &row.title).collect::<Vec<_>>()).into());
+        }
+        self.collection_notice("Added Rowan to Larch alone").await?;
+        let alone = self.collection_named("Larch alone")?;
+        let picked = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.picked().len())?;
+        if !alone.contains(rowan) || alone.paths.len() != 32 || picked != 2 {
+            return Err(format!("Larch alone holds {} with Rowan {}, {picked} ticked", alone.paths.len(), alone.contains(rowan)).into());
+        }
+        self.pass();
+        self.collections_edges(cedar, larch, rowan).await
+    }
+
+    async fn collections_edges(&mut self, cedar: &Path, larch: &Path, rowan: &Path) -> Result<()> {
+        self.start("OVW26");
+        let second = self.collection_named("Open tabs")?;
+        self.action(Action::Collections(collections::Action::Show(Some(second.id))))?;
+        self.until("Open tabs shown", |tab| tab.ui.repos.shown() == Some(second.id)).await?;
+        let rows = self.palette_choose("collection", |row| row.id == "collection.rename").await?;
+        let offered: Vec<&str> = rows.iter().filter(|row| row.disabled.is_none()).map(|row| row.id).collect();
+        let shown_commands = ["collection.rename", "collection.link", "collection.delete"];
+        if !shown_commands.iter().all(|id| offered.contains(id)) || offered.contains(&"collection.unlink") {
+            return Err(format!("The palette offers {offered:?} for the shown collection").into());
+        }
+        let (title, _, text) = self.name_prompt().await?;
+        if title != "Rename collection" || text != "Open tabs" {
+            return Err(format!("Renaming from the palette asked {title:?} with {text:?}").into());
+        }
+        self.name_it("Tabs").await?;
+        self.collection_notice("Renamed the collection to Tabs").await?;
+        let projects = fs::canonicalize(rowan.parent().ok_or("Rowan has no folder")?)?;
+        self.action(Action::Collections(collections::Action::LinkTo(second.id, projects.clone())))?;
+        self.collection_notice(&format!("Tabs is linked to {}", collections::homely(&projects))).await?;
+        self.palette_choose("unlink", |row| row.id == "collection.unlink").await?;
+        self.collection_notice("Tabs is no longer linked to a folder").await?;
+        self.palette_choose("delete collection", |row| row.id == "collection.delete").await?;
+        self.collection_notice("Deleted the collection Tabs").await?;
+        self.until("the Library after deleting from the palette", |tab| tab.ui.repos.shown().is_none()).await?;
+        if self.kept_now()?.iter().any(|collection| collection.id == second.id) {
+            return Err("Delete from the palette kept the collection".into());
+        }
+
+        let crowded = collections::crowded_text();
+        self.cx.update(|cx| {
+            settings::Memory::update(cx, |memory| {
+                for n in memory.collections.len()..collections::COLLECTIONS {
+                    let _ = collections::make(&mut memory.collections, collections::seed(), &format!("Spare {n}"), None, &[]);
+                }
+            })
+        })?;
+        self.action(Action::Repos(repos::Action::Pick(larch.to_owned())))?;
+        let from_folder = self.tab.read_with(self.cx, |tab, cx| {
+            let command = commands::find("collection.from-folder")?;
+            commands::entry(command, &tab.ui, &Target::Repo, cx).and_then(|entry| entry.disabled)
+        })?;
+        let fresh = self.menu_of(Target::Ticked)?.into_iter().find(|row| row.id == "collection.from-ticked").and_then(|row| row.disabled);
+        if self.kept_now()?.len() != collections::COLLECTIONS || from_folder.as_ref() != Some(&crowded) || fresh.as_ref() != Some(&crowded) {
+            return Err(format!("At the cap, New collection from folder says {from_folder:?} and from ticked {fresh:?}").into());
+        }
+        self.action(Action::Collections(collections::Action::FromFolder))?;
+        self.collection_notice(&crowded).await?;
+        self.cx.update(|cx| {
+            settings::Memory::update(cx, |memory| memory.collections.retain(|collection| !collection.name.starts_with("Spare ")));
+        })?;
+
+        let crowd = cedar.parent().ok_or("Cedar has no folder")?.join("crowd");
+        for n in 0..=collections::MEMBERS {
+            let git = crowd.join(format!("r{n:03}/.git"));
+            fs::create_dir_all(&git)?;
+            fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        }
+        let crowd = fs::canonicalize(&crowd)?;
+        let homely = collections::homely(&crowd);
+        self.action(Action::Run("tab.previous"))?;
+        self.until("Rowan's tab in front again", |tab| tab.ui.repo == "Rowan").await?;
+        self.action(Action::Collections(collections::Action::FolderChosen(crowd.clone())))?;
+        let (_, lines, text) = self.name_prompt().await?;
+        let wanted = [
+            format!("It holds the 99 repositories found within three folders of {homely}. Repositories cloned there later join it too."),
+            "A collection holds at most 99 repositories, so one is left out.".to_owned(),
+        ];
+        if text != "crowd" || lines != wanted {
+            return Err(format!("A folder of 100 repositories asked {lines:?} with {text:?}").into());
+        }
+        self.name_it("Crowd").await?;
+        let (_, detail, offers) = self.collection_notice("Created the collection Crowd").await?;
+        let said = format!("It holds 99 repositories from {homely}. Repositories cloned there later join it. One more did not fit: a collection holds at most 99.");
+        let made = self.collection_named("Crowd")?;
+        if detail != said || offers != ["Show"] || made.paths.len() != collections::MEMBERS {
+            return Err(format!("The crowded folder said {detail:?} offering {offers:?} and kept {}", made.paths.len()).into());
+        }
+        self.action(Action::Collections(collections::Action::Delete(made.id)))?;
+        self.collection_notice("Deleted the collection Crowd").await?;
+        self.action(Action::Run("tab.next"))?;
+        self.until("the manager in front again", |tab| tab.ui.repos.open).await?;
         self.pass();
         Ok(())
     }

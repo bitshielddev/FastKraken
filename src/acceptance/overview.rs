@@ -529,7 +529,7 @@ impl Replay<'_> {
 }
 
 impl Replay<'_> {
-    fn set_pace(&mut self, pace: Pace) -> Result<()> {
+    pub(super) fn set_pace(&mut self, pace: Pace) -> Result<()> {
         self.cx.update(|cx| {
             let model = overview::model(cx);
             model.update(cx, |overview, _| overview.set_pace(pace));

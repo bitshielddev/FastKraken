@@ -94,6 +94,12 @@ impl Record {
         }
     }
 
+    fn wake(&mut self, now: Instant, pace: &Pace) {
+        if self.lapsed.take().is_some_and(|at| now.saturating_duration_since(at) >= pace.lapse) {
+            self.probe = true;
+        }
+    }
+
     fn questioning(&self) -> bool {
         !self.asking.is_empty() || self.work & ASK != 0 || self.pondering
     }
@@ -327,10 +333,8 @@ impl Cache {
         self.running = true;
         self.showing += 1;
         self.swept = Some(now);
-        for record in self.records.values_mut() {
-            if record.lapsed.take().is_some_and(|at| now.saturating_duration_since(at) >= pace.lapse) {
-                record.probe = true;
-            }
+        for record in self.records.values_mut().filter(|record| record.listed) {
+            record.wake(now, pace);
         }
     }
 
@@ -354,14 +358,20 @@ impl Cache {
         }
     }
 
-    fn members(&mut self, paths: Vec<PathBuf>) -> bool {
+    fn members(&mut self, paths: Vec<PathBuf>, now: Instant, pace: &Pace) -> bool {
         if paths == self.members && self.listed == self.showing {
             return false;
         }
         let before: Vec<PathBuf> = self.members.iter().take(LIVE).cloned().collect();
         let listed: HashSet<PathBuf> = self.members.iter().cloned().collect();
+        let watched: HashSet<&PathBuf> = before.iter().collect();
+        let staying: HashSet<&PathBuf> = paths.iter().take(LIVE).collect();
+        let running = self.running;
         for path in &self.members {
             if let Some(record) = self.records.get_mut(path) {
+                if running && record.live && record.repo.is_some() && !staying.contains(path) {
+                    record.lapsed.get_or_insert(now);
+                }
                 record.listed = false;
                 record.live = false;
             }
@@ -370,6 +380,9 @@ impl Cache {
             let record = self.records.entry(path.clone()).or_default();
             record.listed = true;
             record.live = at < LIVE;
+            if running && record.live && !watched.contains(path) {
+                record.wake(now, pace);
+            }
         }
         self.members = paths;
         self.listed = self.showing;
@@ -870,7 +883,7 @@ fn later(model: &Entity<Overview>, cx: &mut App) {
 pub(crate) fn members(paths: Vec<PathBuf>, cx: &mut App) {
     let model = model(cx);
     model.update(cx, |overview, _| {
-        if overview.cache.members(paths) {
+        if overview.cache.members(paths, Instant::now(), &overview.pace) {
             overview.rewatch.get_or_insert(Instant::now());
         }
     });
@@ -1389,7 +1402,7 @@ mod tests {
     fn visible_rows_go_first_and_no_more_than_three_run_at_once() {
         let mut cache = shown(Instant::now());
         let all = paths(&["/a", "/b", "/c", "/d", "/e", "/f", "/g"]);
-        cache.members(all.clone());
+        cache.members(all.clone(), Instant::now(), &Pace::default());
         cache.visible(paths(&["/e", "/f"]));
         assert_eq!(cache.pending(), 7);
         assert_eq!(started(&mut cache), paths(&["/e", "/f", "/a"]));
@@ -1407,7 +1420,7 @@ mod tests {
         assert_eq!(cache.pending(), 2);
         cache.limiter.cap = IDLE_LIMIT;
         cache.show(Instant::now(), &Pace::default());
-        cache.members(all);
+        cache.members(all, Instant::now(), &Pace::default());
         cache.land(Path::new("/g"), Checked::default(), Instant::now());
         cache.land(Path::new("/b"), Checked::default(), Instant::now());
         assert_eq!(started(&mut cache).len(), 1);
@@ -1416,7 +1429,7 @@ mod tests {
     #[test]
     fn a_checked_row_waits_for_the_next_showing_unless_it_is_refreshed() {
         let mut cache = shown(Instant::now());
-        cache.members(paths(&["/a"]));
+        cache.members(paths(&["/a"]), Instant::now(), &Pace::default());
         let path = started(&mut cache).remove(0);
         cache.refresh(&path);
         cache.land(&path, Checked { state: Some(State::Missing), processes: 2, ..Checked::default() }, Instant::now());
@@ -1424,11 +1437,11 @@ mod tests {
         assert_eq!(cache.record(&path).and_then(|record| record.state.clone()), Some(State::Missing));
         assert_eq!(started(&mut cache), paths(&["/a"]));
         cache.land(&path, Checked::default(), Instant::now());
-        cache.members(paths(&["/a"]));
+        cache.members(paths(&["/a"]), Instant::now(), &Pace::default());
         cache.visible(paths(&["/a"]));
         assert_eq!(started(&mut cache), Vec::<PathBuf>::new());
         cache.show(Instant::now(), &Pace::default());
-        cache.members(paths(&["/a"]));
+        cache.members(paths(&["/a"]), Instant::now(), &Pace::default());
         assert_eq!(started(&mut cache), paths(&["/a"]));
         cache.land(&path, Checked::default(), Instant::now());
         cache.refresh(&path);
@@ -1537,7 +1550,7 @@ mod tests {
     fn a_check_that_never_answers_gives_its_place_back_once_and_waits_until_it_lands() {
         let begun = Instant::now();
         let mut cache = shown(begun);
-        cache.members(paths(&["/a", "/b", "/c", "/d"]));
+        cache.members(paths(&["/a", "/b", "/c", "/d"]), Instant::now(), &Pace::default());
         assert_eq!(started(&mut cache), paths(&["/a", "/b", "/c"]));
         let a = PathBuf::from("/a");
         assert_eq!(cache.wake(begun, &Pace::default(), true), cache.record(&a).and_then(|record| record.flying));
@@ -1553,7 +1566,7 @@ mod tests {
         cache.stir(&a, Stir { bits: TREE, ..Stir::default() }, edited);
         assert_eq!(cache.record(&a).and_then(|record| cache.due(record, edited, &Pace::default(), true)), None);
         cache.show(Instant::now(), &Pace::default());
-        cache.members(paths(&["/a", "/b", "/c", "/d"]));
+        cache.members(paths(&["/a", "/b", "/c", "/d"]), Instant::now(), &Pace::default());
         cache.force(paths(&["/a"]));
         assert!(!started(&mut cache).contains(&a));
         let running = cache.limiter().running();
@@ -1577,7 +1590,7 @@ mod tests {
         let saved = fs::read(&object).unwrap();
         fs::remove_file(&object).unwrap();
         let mut cache = shown(begun);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         cache.swept = Some(begun + Duration::from_secs(3_600));
         let first = check(&f.dir, known_of(cache.next(begun, &pace).unwrap()), soon(), |_| Ok(f.repo.clone()));
         assert!(matches!(first.state, Some(State::Failed(_))), "{:?}", first.state);
@@ -1627,7 +1640,7 @@ mod tests {
         let begun = Instant::now();
         let a = PathBuf::from("/a");
         let mut cache = shown(begun);
-        cache.members(vec![a.clone()]);
+        cache.members(vec![a.clone()], Instant::now(), &Pace::default());
         landed_once(&mut cache, &a, begun, 10);
         let quiet = Duration::from_millis(250);
         let edited = begun + Duration::from_secs(2);
@@ -1666,7 +1679,7 @@ mod tests {
         let f = Fixture::new();
         f.git(&["commit", "--allow-empty", "-qm", "Start"]);
         let mut cache = shown(begun);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         cache.next(begun, &pace).unwrap();
         cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..probed(12) }, begun);
         assert_eq!(cache.places().len(), 1);
@@ -1693,18 +1706,50 @@ mod tests {
         let begun = Instant::now();
         let f = Fixture::new();
         let mut cache = shown(begun);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         cache.next(begun, &pace).unwrap();
         cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..probed(12) }, begun);
         cache.stop(begun);
         cache.show(begun + Duration::from_secs(30), &pace);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         assert!(!known_of(cache.next(begun, &pace).unwrap()).probe);
         cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..Checked::default() }, begun);
         cache.stop(begun + Duration::from_secs(40));
         cache.show(begun + Duration::from_secs(40) + pace.lapse, &pace);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         assert!(known_of(cache.next(begun, &pace).unwrap()).probe);
+    }
+
+    #[test]
+    fn a_repository_back_in_the_list_after_a_minute_elsewhere_probes_again_and_a_quick_return_trusts_the_fingerprint() {
+        let pace = Pace::default();
+        let begun = Instant::now();
+        let (f, other) = (Fixture::new(), Fixture::new());
+        let mut cache = shown(begun);
+        cache.members(vec![f.dir.clone()], begun, &pace);
+        cache.next(begun, &pace).unwrap();
+        cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..probed(12) }, begun);
+        let away = begun + Duration::from_secs(5);
+        cache.members(vec![other.dir.clone()], away, &pace);
+        cache.next(away, &pace).unwrap();
+        cache.land(&other.dir, Checked { repo: Some(other.repo.clone()), ..probed(12) }, away);
+        assert!(cache.record(&f.dir).is_some_and(|record| !record.listed && record.lapsed == Some(away)));
+        let back = away + Duration::from_secs(20);
+        cache.members(vec![f.dir.clone(), other.dir.clone()], back, &pace);
+        assert!(!known_of(cache.next(back, &pace).unwrap()).probe);
+        cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..Checked::default() }, back);
+        assert_eq!(cache.next(back, &pace).map(|job| job.path), None);
+        cache.members(vec![other.dir.clone()], back, &pace);
+        cache.stop(back + Duration::from_secs(10));
+        cache.show(back + Duration::from_secs(20), &pace);
+        cache.members(vec![other.dir.clone()], back + Duration::from_secs(20), &pace);
+        let job = cache.next(back + Duration::from_secs(20), &pace).unwrap();
+        assert!(job.path == other.dir && !known_of(job).probe);
+        cache.land(&other.dir, Checked { repo: Some(other.repo.clone()), ..Checked::default() }, back);
+        let later = back + pace.lapse;
+        cache.members(vec![other.dir.clone(), f.dir.clone()], later, &pace);
+        let job = cache.next(later, &pace).unwrap();
+        assert!(job.path == f.dir && known_of(job).probe);
     }
 
     #[test]
@@ -1714,7 +1759,7 @@ mod tests {
         let f = Fixture::new();
         f.git(&["commit", "--allow-empty", "-qm", "Start"]);
         let mut cache = shown(begun);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         cache.swept = Some(begun + pace.stale);
         let land = |cache: &mut Cache, took: u64, untracked: bool, at: Instant| {
             let checked = Checked { repo: Some(f.repo.clone()), untracked, ..probed(took) };
@@ -1788,7 +1833,7 @@ mod tests {
     fn broken(f: &Fixture, begun: Instant, trial: Option<u64>) -> Cache {
         f.git(&["commit", "--allow-empty", "-qm", "Start"]);
         let mut cache = shown(begun);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         cache.swept = Some(begun + Duration::from_secs(3_600 * 24));
         slow_twice(&mut cache, f, begun, trial);
         cache
@@ -1878,7 +1923,7 @@ mod tests {
         let begun = Instant::now();
         let f = Fixture::new();
         let mut cache = shown(begun);
-        cache.members(vec![f.dir.clone()]);
+        cache.members(vec![f.dir.clone()], Instant::now(), &Pace::default());
         cache.next(begun, &pace).unwrap();
         cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..probed(10) }, begun);
         let built = begun + Duration::from_secs(3);
@@ -1915,7 +1960,7 @@ mod tests {
         let pace = Pace::default();
         let now = Instant::now();
         let mut cache = shown(now);
-        cache.members(fixtures.iter().map(|f| f.dir.clone()).collect());
+        cache.members(fixtures.iter().map(|f| f.dir.clone()).collect(), Instant::now(), &Pace::default());
         while cache.pending() > 0 {
             let jobs = started_at(&mut cache, now);
             for job in jobs {

@@ -44,6 +44,7 @@ pub(crate) enum Target {
     Pair { dragged: Box<Target>, onto: Box<Target> },
     Tab(usize),
     Collection(u64),
+    Ticked,
 }
 
 impl Target {

@@ -600,9 +600,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             tab.ui.repos.open = true;
             tab.ui.repos.viewer = Some(overview::view(cx));
             rescan_if_needed(tab, cx);
-            if let Some(id) = tab.ui.repos.shown {
-                look(tab, id, Look::Changed, cx);
-            }
+            shown_now(tab, None, cx);
         }
         Action::Close => {
             tab.ui.repos.open = false;
@@ -1090,16 +1088,14 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .children(progress.map(|text| kit::muted(text)))
         .when(running, |d| d.child(kit::btn("repos-stop", "Stop").small().on(view::Action::Repos(Action::Stop), cx)))
         .child(
-            kit::btn(
-                "repos-collect",
-                if picked > 0 { format!("New collection from {picked} ticked…") } else { "New collection from ticked…".to_owned() },
-            )
-            .icon("plus")
-            .ghost()
-            .small()
-            .enabled(picked > 0 && chips.len() < COLLECTIONS)
-            .tip("Make a collection of the ticked repositories. A repository can be in more than one collection.")
-            .on(view::Action::Collections(collections::Action::FromTicked), cx),
+            kit::btn("repos-collect", if picked > 0 { format!("Add {picked} to collection") } else { "Add to collection".to_owned() })
+                .icon("plus")
+                .trailing("chevron-down")
+                .ghost()
+                .small()
+                .enabled(picked > 0)
+                .tip("Add the ticked repositories to a collection, or make a new one of them. A repository can be in more than one collection.")
+                .menu(|at| view::Action::Menu(Some(view::Menu::Object { target: Target::Ticked, at })), cx),
         )
         .child(
             kit::btn("repos-fetch", format!("Fetch {}", repositories(picked)))
@@ -1131,11 +1127,14 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
     let empty = match &collection {
         Some(collection) => match collection.folder() {
             Some(folder) => format!(
-                "No repositories in {} yet, up to three folders deep. Ones cloned there join {}.",
+                "No repositories within three folders of {} yet. Ones cloned there join {}.",
                 collections::homely(&folder),
                 collection.name
             ),
-            None => format!("No repositories in {} yet. Add one with Add to collection, in a repository tab's menu or the command palette.", collection.name),
+            None => format!(
+                "No repositories in {} yet. Tick some in the Library and choose Add to collection, or use Add to collection in a repository tab's menu.",
+                collection.name
+            ),
         },
         None => "Repositories you open, star or keep in your projects folder are listed here.".to_owned(),
     };
@@ -1256,9 +1255,9 @@ fn collections_row<T: Desk>(chips: &[Chip], shown: Option<u64>, cx: &Context<T>)
                 .ghost()
                 .small()
                 .selected(shown == Some(id))
-                .count(Some(chip.count))
                 .tip(tip)
                 .on(show(Some(id)), cx)
+                .child(div().text_color(rgb(palette().text_3)).child(chip.count.to_string()))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |app, event: &MouseDownEvent, w, cx| {
@@ -1269,13 +1268,14 @@ fn collections_row<T: Desk>(chips: &[Chip], shown: Option<u64>, cx: &Context<T>)
                 ),
         );
     }
+    let room = chips.len() < COLLECTIONS;
     row.child(kit::grow()).child(
         kit::btn("repos-new-collection", "New from folder…")
             .ghost()
             .small()
             .icon("plus")
-            .enabled(chips.len() < COLLECTIONS)
-            .tip("Make a collection of the repositories in a folder. Ones cloned there later join it.")
+            .enabled(room)
+            .tip(if room { "Make a collection of the repositories in a folder. Ones cloned there later join it.".to_owned() } else { collections::crowded_text() })
             .on(view::Action::Collections(collections::Action::FromFolder), cx),
     )
 }
@@ -1287,7 +1287,7 @@ fn collection_row<T: Desk>(collection: &Collection, looking: bool, cx: &Context<
         Some(folder) => (
             "folder",
             collections::homely(&folder),
-            format!("Linked to this folder: repositories up to {DEPTH} folders deep in it join the collection, and so do ones cloned there later."),
+            "Linked to this folder: repositories within three folders of it join the collection, and so do ones cloned there later.".to_owned(),
         ),
         None => ("list", "Not linked to a folder".to_owned(), "Its repositories were chosen one by one.".to_owned()),
     };

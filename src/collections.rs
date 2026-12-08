@@ -21,7 +21,7 @@ use std::{
 
 pub(crate) const COLLECTIONS: usize = 20;
 pub(crate) const MEMBERS: usize = 99;
-const HIDDEN: usize = 400;
+const HIDDEN: usize = MEMBERS;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -69,13 +69,13 @@ impl Collection {
 
     pub(crate) fn insert(&mut self, at: usize, path: &Path) -> Result<bool, String> {
         let path = bytes(path);
-        self.hidden.retain(|hidden| *hidden != path);
         if self.paths.contains(&path) {
             return Ok(false);
         }
         if self.full() {
             return Err(full(&self.name));
         }
+        self.hidden.retain(|hidden| *hidden != path);
         self.paths.insert(at.min(self.paths.len()), path);
         Ok(true)
     }
@@ -133,11 +133,11 @@ impl Collection {
 }
 
 fn full(name: &str) -> String {
-    format!("{name} already holds {MEMBERS} repositories, the most a collection can.")
+    format!("{name} already holds {MEMBERS} repositories, the most a collection can")
 }
 
-fn crowded_text() -> String {
-    format!("FastKraken keeps at most {COLLECTIONS} collections. Delete one first.")
+pub(crate) fn crowded_text() -> String {
+    format!("FastKraken keeps at most {COLLECTIONS} collections, so delete one first")
 }
 
 pub(crate) fn find(list: &[Collection], id: u64) -> Option<&Collection> {
@@ -198,7 +198,7 @@ pub(crate) fn rename(list: &mut [Collection], id: u64, name: &str) -> Result<Str
         return Err(if problem.is_empty() { "Give the collection a name.".to_owned() } else { problem });
     }
     let name = tidy_name(name).unwrap_or_default();
-    let collection = find_mut(list, id).ok_or("That collection no longer exists.")?;
+    let collection = find_mut(list, id).ok_or("That collection no longer exists")?;
     collection.name = name.clone();
     Ok(name)
 }
@@ -262,12 +262,17 @@ fn listed(value: Option<&Value>) -> Vec<Value> {
     value.and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
+fn placed(merged: &mut Vec<Value>, ours: &[Value], at: usize, same: impl Fn(&Value, &Value) -> bool) {
+    let next = ours[at + 1..].iter().find_map(|later| merged.iter().position(|kept| same(kept, later)));
+    merged.insert(next.unwrap_or(merged.len()), ours[at].clone());
+}
+
 fn merged_list(before: Option<&Value>, ours: &Value, theirs: Option<&Value>, cap: usize) -> Value {
     let (before, ours, theirs) = (listed(before), listed(Some(ours)), listed(theirs));
     let mut merged: Vec<Value> = theirs.into_iter().filter(|item| !before.contains(item) || ours.contains(item)).collect();
-    for item in ours {
-        if !before.contains(&item) && !merged.contains(&item) {
-            merged.push(item);
+    for (at, item) in ours.iter().enumerate() {
+        if !before.contains(item) && !merged.contains(item) {
+            placed(&mut merged, &ours, at, |kept, later| kept == later);
         }
     }
     merged.truncate(cap);
@@ -302,14 +307,14 @@ pub(crate) fn merged(ours: &Value, before: Option<&Value>, theirs: &Value) -> Va
             merged.retain(|entry| id_of(entry) != Some(id));
         }
     }
-    for entry in ours {
+    for (index, entry) in ours.iter().enumerate() {
         let earlier = of(&before, id_of(entry));
         if earlier.as_ref() == Some(entry) {
             continue;
         }
         match merged.iter().position(|other| id_of(other).is_some() && id_of(other) == id_of(entry)) {
             Some(at) => merged[at] = merged_entry(earlier.as_ref(), entry, &merged[at]),
-            None => merged.push(entry.clone()),
+            None => placed(&mut merged, ours, index, |kept, later| id_of(kept).is_some() && id_of(kept) == id_of(later)),
         }
     }
     merged.truncate(COLLECTIONS);
@@ -381,7 +386,7 @@ pub(crate) const COMMANDS: &[Command] = {
         Availability::unless(crowded(cx))
     }
     fn from_ticked(ui: &Ui, target: &Target, cx: &App) -> Availability {
-        if *target != Target::Repo || !repos::managing(ui) {
+        if !matches!(target, Target::Repo | Target::Ticked) || !repos::managing(ui) {
             return Availability::Hidden;
         }
         if ui.repos.picked().is_empty() {
@@ -426,7 +431,9 @@ pub(crate) const COMMANDS: &[Command] = {
         Command::new(
             "collection.from-ticked",
             Group::Manage,
-            |_, _| "New collection from ticked repositories…".into(),
+            |_, target| {
+                if *target == Target::Ticked { "New collection…".into() } else { "New collection from ticked repositories…".into() }
+            },
             from_ticked,
             |_, _| Some(view::Action::Collections(Action::FromTicked)),
         )
@@ -513,7 +520,50 @@ fn add_rows(ui: &Ui, target: &Target, cx: &App) -> Vec<Entry> {
         .collect()
 }
 
-pub(crate) fn extend_menu(ui: &Ui, target: &Target, cx: &App, entries: &mut [Entry]) {
+fn ticked_rows(ui: &Ui, cx: &App) -> Vec<Entry> {
+    let Some(memory) = settings::memory(cx).filter(|_| repos::managing(ui)) else { return Vec::new() };
+    let ticked = unique_paths(repos::ticked(ui, cx));
+    if ticked.is_empty() {
+        return Vec::new();
+    }
+    memory
+        .collections
+        .iter()
+        .map(|collection| {
+            let disabled = if ticked.iter().all(|path| collection.contains(path)) {
+                Some(match ticked.as_slice() {
+                    [path] => format!("{} is already in {}", shown_name(path, cx), collection.name),
+                    _ => format!("The ticked repositories are already in {}", collection.name),
+                })
+            } else if collection.full() {
+                Some(full(&collection.name))
+            } else {
+                None
+            };
+            Entry {
+                id: "collection.add-ticked",
+                title: collection.name.clone(),
+                icon: None,
+                group: Group::Manage,
+                shortcut: None,
+                danger: false,
+                action: disabled.is_none().then(|| view::Action::Collections(Action::AddTicked(collection.id))),
+                disabled,
+                children: Vec::new(),
+                mark: None,
+                check: None,
+                note: None,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn extend_menu(ui: &Ui, target: &Target, cx: &App, entries: &mut Vec<Entry>) {
+    if *target == Target::Ticked {
+        let rows = ticked_rows(ui, cx);
+        entries.splice(0..0, rows);
+        return;
+    }
     let Some(parent) = entries.iter_mut().find(|entry| entry.id == ADD.id) else { return };
     let rows = add_rows(ui, target, cx);
     parent.children.splice(0..0, rows);
@@ -538,13 +588,21 @@ fn show_row(collection: &Collection) -> Entry {
 
 pub(crate) fn palette_rows(ui: &Ui, cx: &App) -> Vec<Entry> {
     let menu = (ADD.title)(ui, &Target::Repo);
+    let ticked = match ui.repos.picked().len() {
+        1 => "Add 1 ticked repository to collection".to_owned(),
+        count => format!("Add {count} ticked repositories to collection"),
+    };
     let shown = settings::memory(cx).map(|memory| memory.collections.iter().map(show_row).collect()).unwrap_or_else(Vec::new);
-    add_rows(ui, &Target::Repo, cx)
-        .into_iter()
-        .map(|mut entry| {
+    let titled = |menu: String| {
+        move |mut entry: Entry| {
             entry.title = format!("{menu} › {}", entry.title);
             entry
-        })
+        }
+    };
+    add_rows(ui, &Target::Repo, cx)
+        .into_iter()
+        .map(titled(menu))
+        .chain(ticked_rows(ui, cx).into_iter().map(titled(ticked)))
         .chain(shown)
         .collect()
 }
@@ -559,7 +617,7 @@ pub(crate) enum Source {
 
 #[derive(Debug)]
 pub(crate) enum Purpose {
-    New { paths: Vec<PathBuf>, folder: Option<PathBuf>, source: Source, stamp: Option<Stamp> },
+    New { paths: Vec<PathBuf>, folder: Option<PathBuf>, source: Source, stamp: Option<Stamp>, only: Option<String> },
     Rename(u64),
 }
 
@@ -580,27 +638,34 @@ pub(crate) fn homely(folder: &Path) -> String {
 
 pub(crate) fn describe(ask: &Ask) -> Spec {
     let mut spec = match &ask.purpose {
-        Purpose::New { paths, folder, source, .. } => {
-            let kept = repos::repositories(paths.len().min(MEMBERS));
+        Purpose::New { paths, folder, source, only, .. } => {
+            let kept = match only {
+                Some(name) => name.clone(),
+                None => format!("the {}", repos::repositories(paths.len().min(MEMBERS))),
+            };
             let said = match (source, folder) {
                 (Source::Folder, Some(folder)) if paths.is_empty() => format!(
-                    "{} has no repositories yet, up to three folders deep. Repositories cloned there later join the collection.",
+                    "No repositories within three folders of {} yet. Repositories cloned there later join the collection.",
                     homely(folder)
                 ),
                 (Source::Folder, Some(folder)) => format!(
-                    "It holds the {kept} found in {}, up to three folders deep. Repositories cloned there later join it too.",
+                    "It holds {kept}{} found within three folders of {}. Repositories cloned there later join it too.",
+                    if only.is_some() { "," } else { "" },
                     homely(folder)
                 ),
-                (Source::Tabs, _) => format!("It holds the {kept} open in tabs."),
-                (Source::One, _) => format!("It holds {}.", paths.first().map(|path| repos::folder_name(path)).unwrap_or_default()),
-                (Source::Ticked | Source::Folder, _) => format!("It holds the {kept} you ticked."),
+                (Source::Tabs, _) if only.is_some() => format!("It holds {kept}, the one repository open in a tab."),
+                (Source::Tabs, _) => format!("It holds {kept} open in tabs."),
+                (Source::One, _) => format!("It holds {kept}."),
+                (Source::Ticked | Source::Folder, _) if only.is_some() => format!("It holds {kept}, the one repository you ticked."),
+                (Source::Ticked | Source::Folder, _) => format!("It holds {kept} you ticked."),
             };
-            let mut spec = Spec::new("New collection", "Make collection").line(said);
+            let mut spec = Spec::new("New collection", "Create").line(said);
             if paths.len() > MEMBERS {
-                spec = spec.line(format!(
-                    "A collection holds at most {MEMBERS} repositories, so the other {} are left out.",
-                    paths.len() - MEMBERS
-                ));
+                let out = match paths.len() - MEMBERS {
+                    1 => "one is".to_owned(),
+                    out => format!("the other {out} are"),
+                };
+                spec = spec.line(format!("A collection holds at most {MEMBERS} repositories, so {out} left out."));
             }
             spec
         }
@@ -664,7 +729,12 @@ fn ask_new(tab: &mut Tab, paths: Vec<PathBuf>, folder: Option<PathBuf>, source: 
         _ => "New collection".to_owned(),
     };
     let current = suggested(&base, &taken);
-    let purpose = Purpose::New { paths: unique_paths(paths), folder, source, stamp };
+    let paths = unique_paths(paths);
+    let only = match paths.as_slice() {
+        [path] => Some(shown_name(path, cx)),
+        _ => None,
+    };
+    let purpose = Purpose::New { paths, folder, source, stamp, only };
     prompt::ask(&mut tab.ui, prompt::Kind::Collections(Ask { purpose, current, taken }), cx);
 }
 
@@ -691,6 +761,7 @@ pub(crate) enum Action {
     FromTicked,
     NewFor(Option<usize>),
     AddTo(u64, Option<usize>),
+    AddTicked(u64),
     Remove(u64, PathBuf),
     PutBack(u64, usize, PathBuf),
     Rename(u64),
@@ -710,7 +781,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.refuse(reason, cx);
                 return;
             }
-            repos::choose_folder("Make a collection", |folder| view::Action::Collections(Action::FolderChosen(folder)), window, cx);
+            repos::choose_folder("Use this folder", |folder| view::Action::Collections(Action::FolderChosen(folder)), window, cx);
         }
         Action::FolderChosen(folder) => from_folder(tab, folder, cx),
         Action::FromTabs => {
@@ -726,9 +797,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             None => tab.refuse("That tab has no repository open".to_owned(), cx),
         },
         Action::AddTo(id, at) => add_to(tab, id, at, cx),
+        Action::AddTicked(id) => add_ticked(tab, id, cx),
         Action::Remove(id, path) => remove(tab, id, path, cx),
         Action::PutBack(id, at, path) => {
-            let mut put = Err("That collection no longer exists.".to_owned());
+            let mut put = Err("That collection no longer exists".to_owned());
             Memory::update(cx, |memory| {
                 if let Some(collection) = find_mut(&mut memory.collections, id) {
                     put = collection.insert(at, &path);
@@ -785,7 +857,7 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
     match ask.purpose {
         Purpose::New { paths, folder, stamp, .. } => {
             let seed = seed();
-            let mut made = Err("FastKraken could not keep the collection.".to_owned());
+            let mut made = Err("FastKraken could not keep the collection".to_owned());
             Memory::update(cx, |memory| made = make(&mut memory.collections, seed, &answer.text, folder.as_deref(), &paths));
             let id = match made {
                 Ok(id) => id,
@@ -807,9 +879,13 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
                 None => format!("It holds {}.", repos::repositories(collection.paths.len())),
             };
             if paths.len() > MEMBERS {
-                detail.push_str(&format!(" The other {} did not fit: a collection holds at most {MEMBERS}.", paths.len() - MEMBERS));
+                let out = match paths.len() - MEMBERS {
+                    1 => "One more".to_owned(),
+                    out => format!("The other {out}"),
+                };
+                detail.push_str(&format!(" {out} did not fit: a collection holds at most {MEMBERS}."));
             }
-            let mut notice = Notice::new(Tone::Success, format!("Made the collection {}", collection.name), detail);
+            let mut notice = Notice::new(Tone::Success, format!("Created the collection {}", collection.name), detail);
             if repos::managing(&tab.ui) {
                 repos::shown_now(tab, Some(id), cx);
             } else {
@@ -818,7 +894,7 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
             tab.ui.notices.show(notice);
         }
         Purpose::Rename(id) => {
-            let mut renamed = Err("That collection no longer exists.".to_owned());
+            let mut renamed = Err("That collection no longer exists".to_owned());
             Memory::update(cx, |memory| renamed = rename(&mut memory.collections, id, &answer.text));
             match renamed {
                 Ok(name) => {
@@ -840,7 +916,7 @@ fn add_to(tab: &mut Tab, id: u64, at: Option<usize>, cx: &mut Context<Tab>) {
         tab.refuse("That tab has no repository open".to_owned(), cx);
         return;
     };
-    let mut added = Err("That collection no longer exists.".to_owned());
+    let mut added = Err("That collection no longer exists".to_owned());
     Memory::update(cx, |memory| {
         if let Some(collection) = find_mut(&mut memory.collections, id) {
             added = collection.add(&path).map(|added| (added, collection.name.clone()));
@@ -854,6 +930,51 @@ fn add_to(tab: &mut Tab, id: u64, at: Option<usize>, cx: &mut Context<Tab>) {
         Ok((false, collection)) => tab.refuse(format!("{name} is already in {collection}"), cx),
         Err(reason) => tab.refuse(reason, cx),
     }
+}
+
+fn add_ticked(tab: &mut Tab, id: u64, cx: &mut Context<Tab>) {
+    let paths = unique_paths(repos::ticked(&tab.ui, cx));
+    if paths.is_empty() {
+        tab.refuse("Tick the repositories to add first".to_owned(), cx);
+        return;
+    }
+    let mut counted = None;
+    Memory::update(cx, |memory| {
+        if let Some(collection) = find_mut(&mut memory.collections, id) {
+            let (mut added, mut already, mut out) = (Vec::new(), 0, 0);
+            for path in &paths {
+                match collection.add(path) {
+                    Ok(true) => added.push(path.clone()),
+                    Ok(false) => already += 1,
+                    Err(_) => out += 1,
+                }
+            }
+            counted = Some((collection.name.clone(), added, already, out));
+        }
+    });
+    let Some((name, added, already, out)) = counted else {
+        tab.refuse("That collection no longer exists".to_owned(), cx);
+        return;
+    };
+    let what = match added.as_slice() {
+        [] => {
+            let reason = if out > 0 { full(&name) } else { format!("The ticked repositories are already in {name}") };
+            tab.refuse(reason, cx);
+            return;
+        }
+        [path] => shown_name(path, cx),
+        _ => repos::repositories(added.len()),
+    };
+    let mut detail = Vec::new();
+    match already {
+        0 => {}
+        1 => detail.push("1 was in it already.".to_owned()),
+        already => detail.push(format!("{already} were in it already.")),
+    }
+    if out > 0 {
+        detail.push(format!("{} did not fit: a collection holds at most {MEMBERS}.", repos::repositories(out)));
+    }
+    tab.ui.notices.show(Notice::new(Tone::Success, format!("Added {what} to {name}"), detail.join(" ")));
 }
 
 fn remove(tab: &mut Tab, id: u64, path: PathBuf, cx: &mut Context<Tab>) {
@@ -1136,6 +1257,51 @@ mod tests {
         assert_eq!(named(&kept), ["Cedar again"]);
         let untouched = read(merged(&json(&file), Some(&json(&file)), &deleted));
         assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn undo_after_a_save_puts_the_member_and_the_collection_back_in_their_places_in_the_file() {
+        let mut list = Vec::new();
+        let cedar = make(&mut list, 1, "Cedar", None, &paths(&["/r/a", "/r/b", "/r/c"])).unwrap();
+        let oak = make(&mut list, 2, "Oak", None, &paths(&["/r/a"])).unwrap();
+        make(&mut list, 3, "Elm", None, &[]).unwrap();
+        let saved = json(&list);
+        let mut cut = list.clone();
+        let at = find(&cut, cedar).unwrap().position(Path::new("/r/b")).unwrap();
+        assert!(find_mut(&mut cut, cedar).unwrap().remove(Path::new("/r/b")));
+        let (index, gone) = delete(&mut cut, oak).unwrap();
+        let mut file = merged(&json(&cut), Some(&saved), &saved);
+        let mut back = cut.clone();
+        assert_eq!(find_mut(&mut back, cedar).unwrap().insert(at, Path::new("/r/b")), Ok(true));
+        assert!(restore(&mut back, index, gone));
+        assert_eq!(read(merged(&json(&back), Some(&json(&cut)), &file)), back);
+
+        file[0]["paths"].as_array_mut().unwrap().push(serde_json::json!(b"/r/d".to_vec()));
+        file.as_array_mut().unwrap().push(serde_json::json!({"id": 9, "name": "Ash", "paths": []}));
+        let kept = read(merged(&json(&back), Some(&json(&cut)), &file));
+        assert_eq!(named(&kept), ["Cedar", "Oak", "Elm", "Ash"]);
+        assert_eq!(find(&kept, cedar).unwrap().paths(), paths(&["/r/a", "/r/b", "/r/c", "/r/d"]));
+    }
+
+    #[test]
+    fn a_refused_put_back_keeps_the_member_out() {
+        let found: Vec<PathBuf> = (0..=MEMBERS).map(|n| PathBuf::from(format!("/c/r{n:03}"))).collect();
+        let mut list = Vec::new();
+        let id = make(&mut list, 1, "Cedar", Some(Path::new("/c")), &found).unwrap();
+        let cedar = find_mut(&mut list, id).unwrap();
+        assert!(cedar.remove(Path::new("/c/r005")));
+        assert_eq!(cedar.refresh(&found, |_| true), (1, 0));
+        assert!(cedar.full());
+        assert_eq!(cedar.insert(5, Path::new("/c/r005")), Err(full("Cedar")));
+        assert_eq!(hidden(cedar), paths(&["/c/r005"]));
+        assert_eq!(cedar.refresh(&found, |_| true), (0, 0));
+        assert!(!cedar.contains(Path::new("/c/r005")));
+        let removed: Vec<PathBuf> = (0..=MEMBERS).map(|n| PathBuf::from(format!("/c/r{n:03}"))).collect();
+        for path in &removed {
+            cedar.remove(path);
+        }
+        assert!(cedar.paths.is_empty() && cedar.hidden.len() == MEMBERS);
+        assert!(!cedar.hidden.contains(&bytes(Path::new("/c/r005"))));
     }
 
     #[test]

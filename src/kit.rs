@@ -532,6 +532,21 @@ impl Btn {
         pressable(base.focusable().focus(if opaque { ring } else { ring_clear }), action, cx)
     }
 
+    pub fn menu<T: Desk>(self, open: impl Fn(gpui::Point<Pixels>) -> Action + 'static, cx: &Context<T>) -> Stateful<Div> {
+        let (enabled, opaque) = (self.enabled, self.opaque());
+        let base = self.base();
+        if !enabled {
+            return base;
+        }
+        base.focusable()
+            .focus(if opaque { ring } else { ring_clear })
+            .tab_stop(true)
+            .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
+                cx.stop_propagation();
+                app.dispatch(open(event.position()), w, cx)
+            }))
+    }
+
     pub fn tracked<T: Desk>(
         self,
         handle: &FocusHandle,

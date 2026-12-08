@@ -57,7 +57,7 @@ const SECOND_WAVE: &[&str] = &[
 
 const OVERVIEW: &[&str] = &[
     "OVW01", "OVW02", "OVW03", "OVW04", "OVW05", "OVW06", "OVW07", "OVW08", "OVW09", "OVW10", "OVW11", "OVW12", "OVW13", "OVW14",
-    "OVW15", "OVW16", "OVW17", "OVW18", "OVW19", "OVW20", "OVW21", "OVW22",
+    "OVW15", "OVW16", "OVW17", "OVW18", "OVW19", "OVW20", "OVW21", "OVW22", "OVW23", "OVW24", "OVW25", "OVW26",
 ];
 
 const GAP_WAVES: &[(u8, &[&str])] =
