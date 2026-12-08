@@ -1,9 +1,11 @@
 use crate::{
     operation::{self, Kind},
-    repository::{Repository, unrecorded},
+    repository::{INPUT_LIMIT, Repository, answered, raw_path, unrecorded},
 };
 use std::{
-    path::Path,
+    collections::HashSet,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -11,17 +13,20 @@ type Result<T> = std::result::Result<T, String>;
 
 pub(crate) const RECENT: usize = 3;
 
-const STATUS: &[&str] = &[
-    "-c",
-    "core.fsmonitor=false",
-    "status",
-    "--porcelain=v2",
-    "--branch",
-    "--show-stash",
-    "--untracked-files=normal",
-    "--ignore-submodules=dirty",
-    "-z",
-];
+const STATUS: &[&str] = &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--show-stash", "--ignore-submodules=dirty", "-z"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub(crate) untracked: bool,
+    pub(crate) count: bool,
+    pub(crate) name: bool,
+}
+
+impl Default for Ask {
+    fn default() -> Self {
+        Self { untracked: true, count: true, name: true }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -70,6 +75,7 @@ pub(crate) struct Probed {
     pub(crate) summary: Summary,
     pub(crate) processes: usize,
     pub(crate) took: Duration,
+    pub(crate) counted: bool,
 }
 
 fn ahead_behind(counts: &str) -> Option<(usize, usize)> {
@@ -168,15 +174,46 @@ fn recent(repo: &Repository, deadline: Instant) -> Result<(Vec<Recent>, Option<S
     Ok((commits, tag))
 }
 
-pub(crate) fn run(repo: &Repository, before: Option<&Summary>, deadline: Instant) -> Result<Probed> {
+fn uncounted(output: &[u8]) -> bool {
+    output.split(|&b| b == 0).take_while(|entry| entry.starts_with(b"# ")).any(|header| header.starts_with(b"# branch.ab +?"))
+}
+
+fn status(repo: &Repository, untracked: bool, count: bool, deadline: Instant) -> Result<Vec<u8>> {
+    let mut command = repo.read_command();
+    command.args(STATUS).arg(if untracked { "--untracked-files=normal" } else { "--untracked-files=no" });
+    if !count {
+        command.arg("--no-ahead-behind");
+    }
+    unrecorded(&mut command, deadline)
+}
+
+pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadline: Instant) -> Result<Probed> {
+    let known = before.and_then(|before| before.sync);
+    let mut count = ask.count || known.is_none();
     let started = Instant::now();
-    let output = unrecorded(repo.read_command().args(STATUS), deadline)?;
-    let took = started.elapsed();
-    let mut summary = parse(&output)?;
-    summary.operation = operation(repo.git_dir(), summary.changes.conflicted > 0)?;
+    let mut output = status(repo, ask.untracked, count, deadline)?;
+    let mut took = started.elapsed();
     let mut processes = 1;
-    let named = matches!(summary.place, Place::Detached(_)) && summary.operation.is_none();
+    if !count && uncounted(&output) && known == Some((0, 0)) {
+        count = true;
+        let again = Instant::now();
+        output = status(repo, ask.untracked, count, deadline)?;
+        took = again.elapsed();
+        processes += 1;
+    }
+    let mut summary = parse(&output)?;
+    if !count && summary.upstream.is_some() && summary.sync.is_none() && uncounted(&output) {
+        summary.sync = known;
+    }
+    if !ask.untracked {
+        let kept = before.map_or(0, |before| before.changes.untracked);
+        summary.changes.untracked = kept;
+        summary.changes.paths += kept;
+    }
+    summary.operation = operation(repo.git_dir(), summary.changes.conflicted > 0)?;
     let moved = before.is_none_or(|before| before.head != summary.head);
+    let detached = matches!(summary.place, Place::Detached(_)) && summary.operation.is_none();
+    let named = detached && (moved || ask.name);
     if summary.head.is_some() && (moved || named) {
         let (commits, tag) = recent(repo, deadline)?;
         processes += 1;
@@ -186,8 +223,47 @@ pub(crate) fn run(repo: &Repository, before: Option<&Summary>, deadline: Instant
         }
     } else if let Some(before) = before.filter(|_| summary.head.is_some()) {
         summary.commits = before.commits.clone();
+        if let (true, Place::Detached(tag)) = (detached, &before.place) {
+            summary.place = Place::Detached(tag.clone());
+        }
     }
-    Ok(Probed { summary, processes, took })
+    let counted = count && summary.upstream.is_some();
+    Ok(Probed { summary, processes, took, counted })
+}
+
+pub(crate) fn ignored(repo: &Repository, folders: &[PathBuf], deadline: Instant) -> Result<HashSet<PathBuf>> {
+    let mut input = Vec::new();
+    for folder in folders {
+        let bytes = folder.as_os_str().as_bytes();
+        if input.len() + bytes.len() + 2 > INPUT_LIMIT {
+            break;
+        }
+        input.extend_from_slice(bytes);
+        input.extend_from_slice(b"/\0");
+    }
+    if input.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let output = answered(repo.command().args(["--no-optional-locks", "check-ignore", "--stdin", "-z"]), &input, deadline)?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(crate::repository::git_error(&output.stderr, output.status));
+    }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| raw_path(entry.strip_suffix(b"/").unwrap_or(entry)))
+        .collect())
+}
+
+pub(crate) fn refresh(repo: &Repository, deadline: Instant) -> Result<()> {
+    if repo.git_dir().join("index.lock").exists() {
+        return Err("Another Git command is using the index".to_owned());
+    }
+    if operation::detect(repo.git_dir(), || Ok(false))?.is_some() {
+        return Err("An operation is in progress".to_owned());
+    }
+    unrecorded(repo.command().args(["-c", "core.fsmonitor=false", "update-index", "-q", "--refresh"]), deadline).map(|_| ())
 }
 
 #[cfg(test)]
@@ -310,7 +386,7 @@ mod tests {
         let index = index_stamp(f);
         let mine = String::from_utf8(f.git(&["rev-parse", "HEAD"])).unwrap().trim().to_owned();
 
-        let first = run(&f.repo, None, soon()).unwrap();
+        let first = run(&f.repo, None, Ask::default(), soon()).unwrap();
         let summary = &first.summary;
         assert_eq!(first.processes, 2);
         assert_eq!(summary.place, Place::Branch("main".into()));
@@ -326,7 +402,7 @@ mod tests {
         assert!(summary.commits[0].time > 1_600_000_000);
         assert_eq!(index_stamp(f), index);
 
-        let again = run(&f.repo, Some(summary), soon()).unwrap();
+        let again = run(&f.repo, Some(summary), Ask::default(), soon()).unwrap();
         assert_eq!(again.processes, 1);
         assert_eq!(&again.summary, summary);
         assert_eq!(index_stamp(f), index);
@@ -335,17 +411,17 @@ mod tests {
     #[test]
     fn a_detached_head_is_named_after_its_tag_and_an_unborn_branch_reads_no_history() {
         let f = Fixture::new();
-        let unborn = run(&f.repo, None, soon()).unwrap();
+        let unborn = run(&f.repo, None, Ask::default(), soon()).unwrap();
         assert_eq!((unborn.processes, unborn.summary.place.clone()), (1, Place::Unborn("main".into())));
         assert!(unborn.summary.commits.is_empty());
         f.git(&["commit", "--allow-empty", "-qm", "First"]);
         f.git(&["tag", "-a", "-m", "Release", "v1.0"]);
         f.git(&["commit", "--allow-empty", "-qm", "Second"]);
         f.git(&["switch", "-q", "--detach", "v1.0"]);
-        let tagged = run(&f.repo, None, soon()).unwrap().summary;
+        let tagged = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
         assert_eq!(tagged.place, Place::Detached(Some("v1.0".into())));
         f.git(&["switch", "-q", "--detach", "main"]);
-        let plain = run(&f.repo, Some(&tagged), soon()).unwrap();
+        let plain = run(&f.repo, Some(&tagged), Ask::default(), soon()).unwrap();
         assert_eq!((plain.processes, plain.summary.place), (2, Place::Detached(None)));
         assert_eq!(plain.summary.commits.len(), 2);
     }
@@ -367,23 +443,127 @@ mod tests {
         f.git(&["switch", "-q", "topic"]);
         let stopped = f.repo.command().args(["rebase", "main"]).output().unwrap();
         assert!(!stopped.status.success());
-        let rebasing = run(&f.repo, None, soon()).unwrap().summary;
+        let rebasing = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
         assert_eq!(rebasing.place, Place::Detached(None));
         assert_eq!(rebasing.changes.conflicted, 1);
         assert_eq!(rebasing.operation, Some(Operation { kind: Kind::Rebase, branch: Some("topic".into()), step: Some((1, 2)) }));
         fs::write(f.dir.join("route.txt"), "settled\n").unwrap();
         f.git(&["add", "route.txt"]);
-        let staged = run(&f.repo, Some(&rebasing), soon()).unwrap();
+        let staged = run(&f.repo, Some(&rebasing), Ask::default(), soon()).unwrap();
         assert_eq!((staged.processes, staged.summary.changes.conflicted), (1, 0));
         assert_eq!(staged.summary.commits, rebasing.commits);
         f.git(&["rebase", "--abort"]);
 
         let merging = f.repo.command().args(["merge", "main"]).output().unwrap();
         assert!(!merging.status.success());
-        let merge = run(&f.repo, None, soon()).unwrap().summary;
+        let merge = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
         assert_eq!(merge.place, Place::Branch("topic".into()));
         assert_eq!(merge.operation, Some(Operation { kind: Kind::Merge, branch: None, step: None }));
         assert_eq!(merge.changes.conflicted, 1);
+    }
+
+    #[test]
+    fn ahead_and_behind_are_kept_while_the_refs_stand_still_and_counted_again_when_asked() {
+        let remote = Remote::new();
+        let f = &remote.local;
+        fs::write(remote.peer.join("peer.txt"), "peer\n").unwrap();
+        remote.peer(&["add", "peer.txt"]);
+        remote.peer(&["-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-qm", "Peer"]);
+        remote.peer(&["push", "-q", "origin", "main"]);
+        f.git(&["fetch", "-q", "origin"]);
+        f.git(&["commit", "--allow-empty", "-qm", "Mine"]);
+        let first = run(&f.repo, None, Ask::default(), soon()).unwrap();
+        assert_eq!((first.summary.sync, first.counted), (Some((1, 1)), true));
+        let quick = Ask { count: false, ..Ask::default() };
+        fs::write(f.dir.join("draft.txt"), "draft\n").unwrap();
+        let kept = run(&f.repo, Some(&first.summary), quick, soon()).unwrap();
+        assert_eq!((kept.summary.sync, kept.counted, kept.processes), (Some((1, 1)), false, 1));
+        assert_eq!(kept.summary.changes.untracked, 1);
+        let mut level = first.summary.clone();
+        level.sync = Some((0, 0));
+        let doubted = run(&f.repo, Some(&level), quick, soon()).unwrap();
+        assert_eq!((doubted.summary.sync, doubted.counted, doubted.processes), (Some((1, 1)), true, 2));
+        f.git(&["reset", "-q", "--hard", "origin/main"]);
+        let even = run(&f.repo, Some(&kept.summary), quick, soon()).unwrap();
+        assert_eq!(even.summary.sync, Some((0, 0)));
+    }
+
+    #[test]
+    fn a_probe_without_untracked_files_keeps_the_last_count_of_them() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "Start"]);
+        fs::create_dir(f.dir.join("sketches")).unwrap();
+        fs::write(f.dir.join("sketches/one.txt"), "1\n").unwrap();
+        fs::write(f.dir.join("loose.txt"), "loose\n").unwrap();
+        let full = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
+        assert_eq!((full.changes.untracked, full.changes.paths), (2, 2));
+        fs::write(f.dir.join("staged.txt"), "staged\n").unwrap();
+        f.git(&["add", "staged.txt"]);
+        fs::write(f.dir.join("later.txt"), "later\n").unwrap();
+        let quick = run(&f.repo, Some(&full), Ask { untracked: false, ..Ask::default() }, soon()).unwrap();
+        assert_eq!(quick.summary.changes, Changes { staged: 1, unstaged: 0, untracked: 2, conflicted: 0, paths: 3 });
+        let counted = run(&f.repo, Some(&quick.summary), Ask::default(), soon()).unwrap();
+        assert_eq!(counted.summary.changes.untracked, 3);
+    }
+
+    #[test]
+    fn a_detached_head_keeps_its_tag_without_reading_history_until_the_refs_change() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "First"]);
+        f.git(&["tag", "-a", "-m", "Release", "v1.0"]);
+        f.git(&["switch", "-q", "--detach", "v1.0"]);
+        let tagged = run(&f.repo, None, Ask::default(), soon()).unwrap();
+        assert_eq!((tagged.processes, tagged.summary.place.clone()), (2, Place::Detached(Some("v1.0".into()))));
+        fs::write(f.dir.join("draft.txt"), "draft\n").unwrap();
+        let still = Ask { name: false, ..Ask::default() };
+        let edited = run(&f.repo, Some(&tagged.summary), still, soon()).unwrap();
+        assert_eq!((edited.processes, edited.summary.place.clone()), (1, Place::Detached(Some("v1.0".into()))));
+        assert_eq!(edited.summary.commits, tagged.summary.commits);
+        f.git(&["tag", "-d", "v1.0"]);
+        let renamed = run(&f.repo, Some(&edited.summary), Ask::default(), soon()).unwrap();
+        assert_eq!((renamed.processes, renamed.summary.place), (2, Place::Detached(None)));
+    }
+
+    #[test]
+    fn ignored_folders_are_answered_by_one_process_and_a_folder_with_tracked_files_is_not_ignored() {
+        let f = Fixture::new();
+        fs::write(f.dir.join(".gitignore"), "target/\nnode_modules\n*.log\n").unwrap();
+        fs::create_dir_all(f.dir.join("web")).unwrap();
+        fs::write(f.dir.join("web/.gitignore"), "dist/\n").unwrap();
+        fs::create_dir_all(f.dir.join("vendored/target")).unwrap();
+        fs::write(f.dir.join("vendored/target/kept.txt"), "kept\n").unwrap();
+        f.git(&["add", ".gitignore", "web/.gitignore"]);
+        f.git(&["add", "-f", "vendored/target/kept.txt"]);
+        f.git(&["commit", "-qm", "Ignore build output"]);
+        let asked: Vec<PathBuf> = ["target", "web", "web/node_modules", "web/dist", "src", "gone", "vendored/target", "logs.log"].iter().map(PathBuf::from).collect();
+        let answer = ignored(&f.repo, &asked, soon()).unwrap();
+        let mut said: Vec<_> = answer.iter().map(|path| path.display().to_string()).collect();
+        said.sort();
+        assert_eq!(said, ["logs.log", "target", "web/dist", "web/node_modules"]);
+        assert!(ignored(&f.repo, &[PathBuf::from("src")], soon()).unwrap().is_empty());
+        assert!(ignored(&f.repo, &[], soon()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_index_refresh_rewrites_the_index_once_and_leaves_a_locked_index_alone() {
+        let f = Fixture::new();
+        for name in ["one.txt", "two.txt"] {
+            fs::write(f.dir.join(name), name).unwrap();
+        }
+        f.git(&["add", "one.txt", "two.txt"]);
+        f.git(&["commit", "-qm", "Start"]);
+        let porcelain = f.git(&["status", "--porcelain=v1"]);
+        std::thread::sleep(Duration::from_millis(20));
+        let before = index_stamp(&f);
+        fs::write(f.dir.join(".git/index.lock"), "").unwrap();
+        assert!(refresh(&f.repo, soon()).unwrap_err().contains("using the index"));
+        assert_eq!(index_stamp(&f), before);
+        fs::remove_file(f.dir.join(".git/index.lock")).unwrap();
+        refresh(&f.repo, soon()).unwrap();
+        assert_ne!(index_stamp(&f), before);
+        assert_eq!(f.git(&["status", "--porcelain=v1"]), porcelain);
+        fs::write(f.dir.join(".git/MERGE_HEAD"), "").unwrap();
+        assert!(refresh(&f.repo, soon()).unwrap_err().contains("in progress"));
     }
 
     #[test]

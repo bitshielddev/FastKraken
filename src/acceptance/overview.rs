@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    overview::{self, Overview, Place},
+    overview::{self, Index, Overview, Pace, Place},
     repos::{self, Ink, Listed},
     settings::Memory,
 };
@@ -8,6 +8,9 @@ use gpui::ScrollStrategy;
 use std::os::unix::fs::MetadataExt;
 
 const MANY: usize = 30;
+const CALM: Duration = Duration::from_millis(700);
+const BURST: usize = 1_000;
+const FILES: usize = 4_000;
 
 fn configure(root: &Path) -> Result<()> {
     for (key, value) in [
@@ -52,6 +55,38 @@ fn checks(model: &Overview, paths: &[PathBuf]) -> Vec<(u32, u32)> {
         .iter()
         .map(|path| model.cache().record(path).map_or((0, 0), |record| (record.checks, record.probes)))
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    processes: u64,
+    checks: u32,
+    probes: u32,
+    counts: u32,
+    questions: u32,
+}
+
+fn tally(model: &Overview, path: &Path) -> Tally {
+    let record = model.cache().record(path);
+    Tally {
+        processes: model.cache().processes(),
+        checks: record.map_or(0, |record| record.checks),
+        probes: record.map_or(0, |record| record.probes),
+        counts: record.map_or(0, |record| record.counts),
+        questions: record.map_or(0, |record| record.questions),
+    }
+}
+
+fn stopped(model: &Overview) -> bool {
+    !model.cache().running() && model.watched().is_empty() && !model.armed() && !model.listening()
+}
+
+fn burst(folder: &Path, name: &str) -> Result<()> {
+    fs::create_dir_all(folder)?;
+    for number in 0..BURST {
+        fs::write(folder.join(format!("{name}-{number:04}.o")), "object\n")?;
+    }
+    Ok(())
 }
 
 struct Planted {
@@ -139,10 +174,44 @@ impl Replay<'_> {
         found.map(|(_, live)| live).ok_or_else(|| format!("{} is not listed", path.display()).into())
     }
 
+    async fn calm(&mut self, description: &str, predicate: impl Fn(&Overview) -> bool) -> Result<()> {
+        let start = Instant::now();
+        let mut since: Option<Instant> = None;
+        loop {
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            let ready = self.overview_read(|_, model, _| model.settled() && predicate(model))?;
+            match since {
+                Some(at) if ready && at.elapsed() >= CALM => return Ok(()),
+                None if ready => since = Some(Instant::now()),
+                _ if !ready => since = None,
+                _ => {}
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                return Err(format!("Timed out waiting for {description} with the status checks settled").into());
+            }
+            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
+    }
+
+    async fn pause(&mut self, length: Duration) -> Result<()> {
+        let start = Instant::now();
+        while start.elapsed() < length {
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
+        Ok(())
+    }
+
     async fn reopen_manager(&mut self, paths: &[PathBuf]) -> Result<Vec<(u32, u32)>> {
+        self.reopen_after(paths, || Ok(())).await
+    }
+
+    async fn reopen_after(&mut self, paths: &[PathBuf], meanwhile: impl FnOnce() -> Result<()>) -> Result<Vec<(u32, u32)>> {
         let before = self.overview_read(|_, model, _| checks(model, paths))?;
         self.action(Action::Repos(repos::Action::Close))?;
         self.until("the manager closed", |tab| !tab.ui.repos.open).await?;
+        self.until_overview("the status checks stopped", |_, model, _| stopped(model)).await?;
+        meanwhile()?;
         self.action(Action::Repos(repos::Action::Open))?;
         self.until_overview("every row checked again", |tab, model, _| {
             tab.ui.repos.open
@@ -189,7 +258,7 @@ impl Replay<'_> {
             }
         }
         let probes = self.overview_read(|_, model, _| model.cache().record(alder).map(|record| (record.probes, record.checks)))?;
-        if probes != Some((1, 1)) {
+        if !probes.is_some_and(|(probes, checks)| probes == 1 && checks >= 1) {
             return Err(format!("Alder was probed {probes:?} times").into());
         }
         if index_stamp(alder)? != index {
@@ -246,6 +315,7 @@ impl Replay<'_> {
         }
         fs::rename(&moved, hazel)?;
         self.until_overview("Hazel back in its place", |tab, _, cx| shown(tab, cx, hazel).is_some_and(|(row, _)| !row.missing)).await?;
+        self.calm("Hazel checked again", |model| model.cache().record(hazel).is_some_and(|record| record.summary().is_some())).await?;
         self.pass();
 
         self.start("OVW04");
@@ -256,9 +326,13 @@ impl Replay<'_> {
         if after.0 != processes || after.1.iter().zip(&before).any(|(now, then)| now.1 != then.1) {
             return Err(format!("Reopening the manager probed again: {processes} processes before, {after:?} after {before:?}").into());
         }
-        fs::write(alder.join("bark.txt"), "bark\n")?;
-        git(alder, &["add", "bark.txt"])?;
-        let before = self.reopen_manager(&listed).await?;
+        let before = self
+            .reopen_after(&listed, || {
+                fs::write(alder.join("bark.txt"), "bark\n")?;
+                git(alder, &["add", "bark.txt"])?;
+                Ok(())
+            })
+            .await?;
         let after = self.overview_read(|_, model, _| (model.cache().processes(), checks(model, &listed)))?;
         let probed: Vec<u32> = after.1.iter().zip(&before).map(|(now, then)| now.1 - then.1).collect();
         if after.0 != processes + 1 || probed != [1, 0, 0] {
@@ -423,8 +497,7 @@ impl Replay<'_> {
         if cells(&live) != (None, "main", Some("No upstream"), Some("Clean")) || !live.detail.iter().any(|line| line == "On branch main") {
             return Err(format!("Gum's row shows {live:?}").into());
         }
-        fs::write(gum.join("trail.txt"), WAYPOINT)?;
-        let before = self.reopen_manager(&listed).await?;
+        let before = self.reopen_after(&listed, || Ok(fs::write(gum.join("trail.txt"), WAYPOINT)?)).await?;
         let after = self.overview_read(|_, model, _| checks(model, &listed))?;
         if after.iter().zip(&before).any(|(now, then)| now.1 != then.1) || cells(&self.live(&gum)?).3 != Some("Clean") {
             return Err(format!("Reopening probed {after:?} after {before:?}, so the cached rows were not used").into());
@@ -450,6 +523,283 @@ impl Replay<'_> {
         self.action(Action::Repos(repos::Action::ForgetProjects))?;
         self.action(Action::Repos(repos::Action::Close))?;
         self.until("the manager closed after Refresh", |tab| !tab.ui.repos.open).await?;
+        self.pass();
+        self.overview_live(dir, many).await
+    }
+}
+
+impl Replay<'_> {
+    fn set_pace(&mut self, pace: Pace) -> Result<()> {
+        self.cx.update(|cx| {
+            let model = overview::model(cx);
+            model.update(cx, |overview, _| overview.set_pace(pace));
+        })?;
+        Ok(())
+    }
+
+    fn tally(&mut self, path: &Path) -> Result<Tally> {
+        self.overview_read(|_, model, _| tally(model, path))
+    }
+
+    async fn overview_live(&mut self, dir: &Path, many: &Path) -> Result<()> {
+        self.start("OVW09");
+        let base = dir.join("overview/live");
+        let origins = dir.join("overview/live-origins");
+        fs::create_dir_all(&base)?;
+        fs::create_dir_all(&origins)?;
+        let base = fs::canonicalize(&base)?;
+        let source = init(&origins, "Larch")?;
+        record(&source, "trail.txt", TRAIL, "Plant Larch")?;
+        record(&source, ".gitignore", "target/\n", "Leave the build folder out")?;
+        let larch = base.join("Larch");
+        git(&base, &["clone", "-q", &text(&source)?, &text(&larch)?])?;
+        configure(&larch)?;
+        let rowan = init(&base, "Rowan")?;
+        record(&rowan, "trail.txt", TRAIL, "Plant Rowan")?;
+        git(&rowan, &["tag", "-a", "-m", "First release", "v1.0"])?;
+        record(&rowan, "notes.txt", NOTE, "Note the ford")?;
+        git(&rowan, &["switch", "-q", "--detach", "v1.0"])?;
+        let listed = [larch.clone(), rowan.clone()];
+        self.action(Action::Repos(repos::Action::Open))?;
+        self.action(Action::Repos(repos::Action::UseProjects(base.clone())))?;
+        self.until("the live folder searched", |tab| tab.ui.repos.open && !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 2).await?;
+        self.calm("Larch and Rowan checked and watched", |model| {
+            model.watched().len() == 2 && listed.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()))
+        })
+        .await?;
+        let before = self.tally(&larch)?;
+        fs::write(larch.join("trail.txt"), WAYPOINT)?;
+        self.until_overview("Larch's edit seen without Refresh", |tab, _, cx| {
+            shown(tab, cx, &larch).is_some_and(|(_, live)| cells(&live).3 == Some("1 changed"))
+        })
+        .await?;
+        self.calm("Larch settled after the edit", |_| true).await?;
+        let after = self.tally(&larch)?;
+        if (after.processes, after.probes, after.counts) != (before.processes + 1, before.probes + 1, before.counts) {
+            return Err(format!("Seeing Larch's edit cost {before:?} to {after:?}").into());
+        }
+        let live = self.live(&larch)?;
+        if cells(&live) != (None, "main", Some("Up to date"), Some("1 changed")) {
+            return Err(format!("Larch's row shows {live:?} after the edit").into());
+        }
+        let fetched = self.overview_read(|_, model, _| model.cache().record(&larch).and_then(|record| record.fetched))?;
+        let before = self.tally(&larch)?;
+        fs::write(larch.join(".git/FETCH_HEAD"), format!("{}\t\tbranch 'main' of {}\n", oid(&larch, "HEAD")?, text(&source)?))?;
+        self.until_overview("the fetch time noticed", |_, model, _| {
+            model.cache().record(&larch).is_some_and(|record| record.checks > before.checks && record.fetched.is_some())
+        })
+        .await?;
+        self.calm("Larch settled after FETCH_HEAD", |_| true).await?;
+        let after = self.tally(&larch)?;
+        if fetched.is_some() || (after.processes, after.probes) != (before.processes, before.probes) {
+            return Err(format!("A new FETCH_HEAD alone cost {before:?} to {after:?}, fetched before {fetched:?}").into());
+        }
+        let before = self.tally(&rowan)?;
+        fs::write(rowan.join("trail.txt"), WAYPOINT)?;
+        self.until_overview("Rowan's edit seen without Refresh", |tab, _, cx| {
+            shown(tab, cx, &rowan).is_some_and(|(_, live)| cells(&live).3 == Some("1 changed"))
+        })
+        .await?;
+        self.calm("Rowan settled after the edit", |_| true).await?;
+        let after = self.tally(&rowan)?;
+        let live = self.live(&rowan)?;
+        if (after.processes, after.probes) != (before.processes + 1, before.probes + 1) || live.branch.0 != "Detached at v1.0" {
+            return Err(format!("Seeing Rowan's edit cost {before:?} to {after:?} and shows {live:?}").into());
+        }
+        self.pass();
+
+        self.start("OVW10");
+        let before = self.tally(&larch)?;
+        let traffic = self.overview_read(|_, model, _| model.traffic(&larch))?;
+        burst(&larch.join("target/debug/deps"), "unit")?;
+        self.calm("the build folder asked about once", |model| model.cache().record(&larch).is_some_and(|record| record.questions > before.questions))
+            .await?;
+        let asked = self.tally(&larch)?;
+        let learned = self.overview_read(|_, model, _| model.traffic(&larch))?;
+        if (asked.processes, asked.probes, asked.questions) != (before.processes + 1, before.probes, before.questions + 1) || learned.kept != traffic.kept {
+            return Err(format!("The first build cost {before:?} to {asked:?} with {traffic:?} to {learned:?}").into());
+        }
+        burst(&larch.join("target/debug/incremental"), "step")?;
+        self.until_overview("the second build seen", |_, model, _| model.traffic(&larch).ignored > learned.ignored).await?;
+        self.pause(CALM).await?;
+        self.calm("Larch settled after the second build", |_| true).await?;
+        let after = self.tally(&larch)?;
+        let quiet = self.overview_read(|_, model, _| model.traffic(&larch))?;
+        if after != asked || quiet.kept != learned.kept {
+            return Err(format!("The second build cost {asked:?} to {after:?} with {learned:?} to {quiet:?}").into());
+        }
+        fs::write(larch.join("trail.txt"), TRAIL)?;
+        self.until_overview("Larch clean again without Refresh", |tab, _, cx| {
+            shown(tab, cx, &larch).is_some_and(|(_, live)| cells(&live).3 == Some("Clean"))
+        })
+        .await?;
+        let after = self.tally(&larch)?;
+        if after.probes != asked.probes + 1 {
+            return Err(format!("Undoing Larch's edit after the builds cost {asked:?} to {after:?}").into());
+        }
+        self.calm("Larch settled after the builds", |_| true).await?;
+        self.pass();
+        self.overview_idle(dir, many, &larch, &rowan).await
+    }
+
+    async fn overview_idle(&mut self, dir: &Path, many: &Path, larch: &Path, rowan: &Path) -> Result<()> {
+        self.start("OVW11");
+        let services: Vec<PathBuf> = (1..=MANY).map(|number| many.join(format!("service-{number:02}"))).collect();
+        self.action(Action::Repos(repos::Action::UseProjects(many.to_owned())))?;
+        self.until("the services listed again", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == MANY).await?;
+        self.calm("the services checked and watched", |model| {
+            model.watched().len() == MANY && services.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()))
+        })
+        .await?;
+        self.cx.update(|cx| overview::activated(false, cx))?;
+        let idle = self.overview_read(|_, model, _| (model.active(), model.cache().limiter().cap()))?;
+        if idle != (false, overview::IDLE_LIMIT) {
+            return Err(format!("With the window in the background the checks are {idle:?}").into());
+        }
+        let before = self.overview_read(|_, model, _| checks(model, &services))?;
+        self.run_command("repo.refresh")?;
+        let mut busiest = 0;
+        let started = Instant::now();
+        loop {
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            let (running, done) = self.overview_read(|_, model, _| {
+                let done = checks(model, &services).iter().zip(&before).all(|(now, then)| now.1 > then.1);
+                (model.cache().limiter().running(), done && model.cache().pending() == 0)
+            })?;
+            busiest = busiest.max(running);
+            if done {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err("Refresh never finished in the background".into());
+            }
+            self.cx.background_executor().timer(Duration::from_millis(2)).await;
+        }
+        if busiest != overview::IDLE_LIMIT {
+            return Err(format!("{busiest} checks ran at once in the background").into());
+        }
+        let before = self.overview_read(|_, model, _| checks(model, &services))?;
+        self.cx.update(|cx| overview::activated(true, cx))?;
+        self.calm("every service swept on activation", |model| checks(model, &services).iter().zip(&before).all(|(now, then)| now.0 > then.0)).await?;
+        let after = self.overview_read(|_, model, _| (model.active(), model.cache().limiter().cap(), checks(model, &services)))?;
+        if (after.0, after.1) != (true, overview::LIMIT) || after.2.iter().zip(&before).any(|(now, then)| now.1 != then.1) {
+            return Err(format!("Coming back to the window probed {:?} after {before:?}", after.2).into());
+        }
+        self.pass();
+        self.overview_index(dir, larch, rowan).await
+    }
+
+    async fn overview_index(&mut self, dir: &Path, larch: &Path, rowan: &Path) -> Result<()> {
+        self.start("OVW12");
+        let base = dir.join("overview/clones");
+        let origins = dir.join("overview/clone-origins");
+        fs::create_dir_all(&base)?;
+        fs::create_dir_all(&origins)?;
+        let base = fs::canonicalize(&base)?;
+        let source = init(&origins, "Spruce")?;
+        let line = "FastKraken: git for the impatient, one waypoint after another along the ridge.\n".repeat(22);
+        for folder in 0..FILES / 100 {
+            let folder = source.join(format!("trail-{folder:02}"));
+            fs::create_dir(&folder)?;
+            for number in 0..100 {
+                fs::write(folder.join(format!("waypoint-{number:02}.txt")), format!("{number}\n{line}"))?;
+            }
+        }
+        git(&source, &["add", "-A"])?;
+        git(&source, &["commit", "-qm", "Map the ridge"])?;
+        self.set_pace(Pace { quiet: Duration::from_secs(1), ..Pace::default() })?;
+        let spruce = base.join("Spruce");
+        let into = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_nanos();
+        self.cx.background_executor().timer(Duration::from_nanos(1_000_000_000 - u64::from(into)) + Duration::from_millis(10)).await;
+        git(&base, &["clone", "-q", &text(&source)?, &text(&spruce)?])?;
+        let index = index_stamp(&spruce)?;
+        let porcelain = git(&spruce, &["--no-optional-locks", "status", "--porcelain=v1"])?;
+        let head = oid(&spruce, "HEAD")?;
+        self.action(Action::Repos(repos::Action::UseProjects(base.clone())))?;
+        self.until("the fresh clone found", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 1).await?;
+        self.until_overview("the fresh clone checked", |_, model, _| model.cache().record(&spruce).is_some_and(|record| record.summary().is_some())).await?;
+        let first = self.overview_read(|_, model, _| model.cache().record(&spruce).and_then(|record| record.took))?;
+        self.run_command("repo.refresh")?;
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        loop {
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            let health = self.overview_read(|_, model, _| model.cache().record(&spruce).map(|record| record.health.clone()))?;
+            let Some(health) = health else { return Err("The fresh clone has no record".into()) };
+            if seen.last() != Some(&health.index) {
+                seen.push(health.index);
+            }
+            if health.refreshes > 0 && health.index == Index::Normal && self.overview_read(|_, model, _| model.settled())? {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(format!("The fresh clone went through {seen:?}, first taking {first:?}, now {health:?}").into());
+            }
+            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
+        let health = self.overview_read(|_, model, _| model.cache().record(&spruce).map(|record| record.health.clone()))?.ok_or("The fresh clone has no record")?;
+        let slowest = health.full.max(first).unwrap_or_default();
+        if !seen.contains(&Index::Stale)
+            || health.refreshes != 1
+            || health.last.is_none_or(|last| last >= slowest)
+            || index_stamp(&spruce)? == index
+        {
+            return Err(format!("The fresh clone went through {seen:?}, first taking {first:?}, ending at {health:?}").into());
+        }
+        let live = self.live(&spruce)?;
+        if cells(&live) != (None, "main", Some("Up to date"), Some("Clean")) {
+            return Err(format!("The refreshed clone shows {live:?}").into());
+        }
+        git_is(&spruce, &["--no-optional-locks", "status", "--porcelain=v1"], &porcelain)?;
+        git_is(&spruce, &["rev-parse", "HEAD"], &format!("{head}\n"))?;
+        self.set_pace(Pace::default())?;
+        self.pass();
+        self.overview_lifetime(larch, rowan).await
+    }
+
+    async fn stops_watching(&mut self, way: &str, edited: &Path, listed: &[PathBuf]) -> Result<()> {
+        self.until_overview(&format!("the status checks stopped by {way}"), |_, model, _| stopped(model)).await?;
+        let before = self.overview_read(|_, model, _| (model.cache().processes(), checks(model, listed)))?;
+        let contents = fs::read_to_string(edited)?;
+        fs::write(edited, if contents == TRAIL { WAYPOINT } else { TRAIL })?;
+        self.pause(CALM * 2).await?;
+        let after = self.overview_read(|_, model, _| (model.cache().processes(), checks(model, listed), stopped(model)))?;
+        if (after.0, &after.1, after.2) != (before.0, &before.1, true) {
+            return Err(format!("After {way} an edit still led to checks: {before:?} then {after:?}").into());
+        }
+        Ok(())
+    }
+
+    async fn watching(&mut self, listed: &[PathBuf]) -> Result<()> {
+        self.calm("the manager watching again", |model| model.cache().running() && model.watched().len() == listed.len() && model.armed() && model.listening())
+            .await
+    }
+
+    async fn overview_lifetime(&mut self, larch: &Path, rowan: &Path) -> Result<()> {
+        self.start("OVW13");
+        let listed = [larch.to_owned(), rowan.to_owned()];
+        let edited = larch.join("trail.txt");
+        self.action(Action::Repos(repos::Action::UseProjects(larch.parent().ok_or("Larch has no folder")?.to_owned())))?;
+        self.until("the live folder listed again", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 2).await?;
+        self.watching(&listed).await?;
+        self.action(Action::Repos(repos::Action::Close))?;
+        self.stops_watching("Back", &edited, &listed).await?;
+        self.action(Action::Repos(repos::Action::Open))?;
+        self.watching(&listed).await?;
+        self.key("escape")?;
+        self.until("the manager closed by Esc", |tab| !tab.ui.repos.open).await?;
+        self.stops_watching("Esc", &edited, &listed).await?;
+        self.run_command("tab.new")?;
+        self.until("a second tab", |tab| tab.ui.repo.is_empty() && !tab.ui.repos.open).await?;
+        self.action(Action::Repos(repos::Action::Open))?;
+        self.watching(&listed).await?;
+        self.run_command("tab.close")?;
+        self.stops_watching("closing its tab", &edited, &listed).await?;
+        self.action(Action::Repos(repos::Action::Open))?;
+        self.watching(&listed).await?;
+        self.action(Action::Repos(repos::Action::OpenRepository(rowan.to_owned())))?;
+        self.until("Rowan open in the tab", |tab| tab.ui.repo == "Rowan" && !tab.ui.repos.open).await?;
+        self.stops_watching("opening a repository", &edited, &listed).await?;
         self.pass();
         Ok(())
     }

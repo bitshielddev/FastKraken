@@ -963,7 +963,7 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
         );
     let scroll = state.scroll.clone();
-    overview::want(listed.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect(), false, cx);
+    overview::members(listed.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect(), cx);
     let mut lines = Vec::new();
     let mut section = None;
     for row in listed {
@@ -1000,9 +1000,10 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                                 _ => None,
                             })
                             .collect();
-                        overview::want(visible, true, cx);
+                        overview::visible(visible, cx);
                         let model = overview::model(cx);
                         let now = view::now();
+                        let instant = std::time::Instant::now();
                         let state = &app.ui().repos;
                         range
                             .filter_map(|index| lines.get(index).map(|line| (index, line)))
@@ -1010,7 +1011,10 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                                 Line::Heading(text) => heading_line(index, text.clone()),
                                 Line::Row(row) => {
                                     let step = state.batch.as_ref().and_then(|batch| batch.step(&row.path).map(|step| (batch.kind, step)));
-                                    let shown = live(row, model.read(cx).cache().record(&row.path), step, now);
+                                    let overview = model.read(cx);
+                                    let record = overview.cache().record(&row.path);
+                                    let mut shown = live(row, record, step, now);
+                                    shown.detail.extend(record.map(|record| record.notes(instant, overview.pace())).unwrap_or_default());
                                     listed_row(row.clone(), index, shown, state.picked.contains(&row.path), cx)
                                 }
                             })

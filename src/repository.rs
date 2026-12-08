@@ -1744,6 +1744,12 @@ pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
 pub(crate) const UNANSWERED: &str = "Git did not answer in time, so it was stopped.";
 
 pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) -> Result<Vec<u8>> {
+    successful(answered(command, &[], deadline)?)
+}
+
+pub(crate) const INPUT_LIMIT: usize = 8 * 1024;
+
+pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time::Instant) -> Result<Output> {
     use std::{
         fs::File,
         os::{
@@ -1752,14 +1758,20 @@ pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) ->
         },
         time::{Duration, Instant},
     };
+    if input.len() > INPUT_LIMIT {
+        return Err("Too much input for Git".to_owned());
+    }
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|e| format!("Run bundled Git: {e}"))?;
     let group = child.id() as libc::pid_t;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
     let mut pipes = [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)].map(|pipe| pipe.map(File::from));
     for pipe in pipes.iter().flatten() {
         let fd = pipe.as_raw_fd();
@@ -1826,7 +1838,7 @@ pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) ->
         return Err(UNANSWERED.to_owned());
     };
     let [stdout, stderr] = said;
-    successful(Output { status, stdout, stderr })
+    Ok(Output { status, stdout, stderr })
 }
 
 pub(crate) fn run(command: &mut Command) -> std::io::Result<Output> {

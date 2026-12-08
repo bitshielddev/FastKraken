@@ -46,26 +46,31 @@ fn inside_module(relative: &Path) -> bool {
             || relative.components().any(|part| part.as_os_str() == "refs"))
 }
 
+pub(crate) fn inside_git(relative: &Path) -> u8 {
+    if relative == Path::new("index") {
+        return WORK;
+    }
+    if relative.as_os_str().is_empty()
+        || relative == Path::new("HEAD")
+        || relative == Path::new("packed-refs")
+        || relative == Path::new("logs/refs/stash")
+        || relative.starts_with("refs")
+        || (relative.starts_with("reftable") && relative.extension().is_none_or(|kind| kind != "lock"))
+        || operation_marker(relative)
+        || other_worktree(relative)
+    {
+        return WORK | REFS;
+    }
+    if inside_module(relative) {
+        return WORK;
+    }
+    0
+}
+
 fn changed_path(path: &Path, metadata: &[PathBuf]) -> u8 {
     for dir in metadata {
         if let Ok(relative) = path.strip_prefix(dir) {
-            if relative == Path::new("index") {
-                return WORK;
-            }
-            if relative.as_os_str().is_empty()
-                || relative == Path::new("HEAD")
-                || relative == Path::new("packed-refs")
-                || relative == Path::new("logs/refs/stash")
-                || relative.starts_with("refs")
-                || operation_marker(relative)
-                || other_worktree(relative)
-            {
-                return WORK | REFS;
-            }
-            if inside_module(relative) {
-                return WORK;
-            }
-            return 0;
+            return inside_git(relative);
         }
     }
     WORK
@@ -152,6 +157,9 @@ mod tests {
             0
         );
         assert_eq!(changed_path(Path::new("/working/notes.txt"), &roots), WORK);
+        assert_eq!(changed_path(&common.join("reftable/tables.list"), &roots), WORK | REFS);
+        assert_eq!(changed_path(&common.join("reftable/0x01-0x02-abcd.ref"), &roots), WORK | REFS);
+        assert_eq!(changed_path(&common.join("reftable/tables.list.lock"), &roots), 0);
     }
 
     #[test]

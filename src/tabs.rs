@@ -610,9 +610,11 @@ impl Workspace {
         cx.observe_window_appearance(window, |_, window, cx| crate::appearance::system_changed(window.appearance(), cx))
             .detach();
         cx.observe_window_activation(window, |_, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            if active {
                 crate::appearance::window_activated(cx);
             }
+            crate::overview::activated(active, cx);
         })
         .detach();
         if bench.is_none() {
