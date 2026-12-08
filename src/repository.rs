@@ -1733,6 +1733,10 @@ pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
     successful(run(command).map_err(|e| format!("Run bundled Git: {e}"))?)
 }
 
+pub(crate) fn unrecorded(command: &mut Command) -> Result<Vec<u8>> {
+    successful(command.output().map_err(|e| format!("Run bundled Git: {e}"))?)
+}
+
 pub(crate) fn run(command: &mut Command) -> std::io::Result<Output> {
     let link = crate::jobs::Link::current();
     let trace = link

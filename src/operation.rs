@@ -769,6 +769,28 @@ fn number(git_dir: &Path, name: &str) -> Result<Option<usize>> {
     Ok(read_line(git_dir, name)?.and_then(|line| line.parse().ok()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rebasing {
+    pub dir: &'static str,
+    pub branch: Option<String>,
+    pub step: Option<(usize, usize)>,
+}
+
+pub(crate) fn rebasing(git_dir: &Path) -> Result<Option<Rebasing>> {
+    let dir = if exists(git_dir, "rebase-merge")? {
+        "rebase-merge"
+    } else if exists(git_dir, "rebase-apply")? {
+        "rebase-apply"
+    } else {
+        return Ok(None);
+    };
+    let head_name = read_line(git_dir, &format!("{dir}/head-name"))?.unwrap_or_default();
+    let branch = head_name.strip_prefix("refs/heads/").filter(|name| !name.is_empty()).map(str::to_owned);
+    let (at, of) = if dir == "rebase-merge" { ("msgnum", "end") } else { ("next", "last") };
+    let step = number(git_dir, &format!("{dir}/{at}"))?.zip(number(git_dir, &format!("{dir}/{of}"))?);
+    Ok(Some(Rebasing { dir, branch, step }))
+}
+
 pub(crate) fn snapshot(repo: &Repository) -> Result<Option<Snapshot>> {
     let Some(kind) = repo.operation()? else {
         return Ok(None);
@@ -779,10 +801,10 @@ pub(crate) fn snapshot(repo: &Repository) -> Result<Option<Snapshot>> {
     let current = id.branch.as_deref().map_or_else(short_head, short_branch);
     let (branch, source, step) = match kind {
         Kind::Rebase => {
-            let dir = if exists(git_dir, "rebase-merge")? { "rebase-merge" } else { "rebase-apply" };
-            let head_name = read_line(git_dir, &format!("{dir}/head-name"))?.unwrap_or_default();
-            let branch = match head_name.strip_prefix("refs/heads/") {
-                Some(name) => name.to_owned(),
+            let Rebasing { dir, branch, step } =
+                rebasing(git_dir)?.unwrap_or(Rebasing { dir: "rebase-apply", branch: None, step: None });
+            let branch = match branch {
+                Some(name) => name,
                 None => match read_line(git_dir, &format!("{dir}/orig-head"))?.as_deref().and_then(|orig| orig.get(..8)) {
                     Some(short) => short.to_owned(),
                     None => current,
@@ -792,12 +814,10 @@ pub(crate) fn snapshot(repo: &Repository) -> Result<Option<Snapshot>> {
                 Some(onto) => Some(Named { label: name_of(repo, &onto)?, oid: onto }),
                 None => None,
             };
-            let (at, of) = if dir == "rebase-merge" { ("msgnum", "end") } else { ("next", "last") };
-            let step = number(git_dir, &format!("{dir}/{at}"))?.zip(number(git_dir, &format!("{dir}/{of}"))?);
             (branch, source, step)
         }
         Kind::Patches => {
-            let step = number(git_dir, "rebase-apply/next")?.zip(number(git_dir, "rebase-apply/last")?);
+            let step = rebasing(git_dir)?.and_then(|rebasing| rebasing.step);
             (current, None, step)
         }
         Kind::Merge => {

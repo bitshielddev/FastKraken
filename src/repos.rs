@@ -3,6 +3,7 @@ use crate::{
     commands::{Availability, Bar, Command, Group, Target, on_repo},
     kit,
     notice::Notice,
+    overview,
     prompt::{self, Answer, Field, Spec},
     repository::{Repository, checked},
     settings::{self, Memory},
@@ -11,11 +12,15 @@ use crate::{
     view::{self, Desk, Tone, Ui},
 };
 use crate::theme::px;
-use gpui::{App, Context, Div, EntityId, FontWeight, PathPromptOptions, Window, div, prelude::*, rgb};
+use gpui::{
+    App, Context, Div, EntityId, FontWeight, PathPromptOptions, UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list,
+};
 use std::{
     collections::BTreeSet,
     fs,
+    ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 pub(crate) const LIMIT: usize = 3;
@@ -24,6 +29,7 @@ const FOUND_LIMIT: usize = 400;
 const VISITED_LIMIT: usize = 20_000;
 const ROW: f32 = 34.;
 const LIST_HEIGHT: f32 = 420.;
+const WIDTH: f32 = 920.;
 pub(crate) const HEADING: &str = "Repositories";
 pub(crate) const BUSY: &str = "Wait for the repositories being fetched or pulled to finish, or stop them";
 
@@ -201,6 +207,8 @@ pub(crate) struct State {
     scanning: Option<u64>,
     tickets: u64,
     batch: Option<Batch>,
+    scroll: UniformListScrollHandle,
+    viewer: Option<overview::Viewer>,
 }
 
 impl State {
@@ -344,7 +352,7 @@ pub(crate) fn own_root(repo: &Repository, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn opened(path: &Path) -> Result<Repository, String> {
+pub(crate) fn opened(path: &Path) -> Result<Repository, String> {
     if !path.is_dir() {
         return Err("The folder is no longer there.".into());
     }
@@ -531,9 +539,13 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Open => {
             tab.ui.repos.open = true;
+            tab.ui.repos.viewer = Some(overview::view(cx));
             rescan_if_needed(tab, cx);
         }
-        Action::Close => tab.ui.repos.open = false,
+        Action::Close => {
+            tab.ui.repos.open = false;
+            tab.ui.repos.viewer = None;
+        }
         Action::Favourite(path, favourite) => {
             let mut kept = true;
             Memory::update(cx, |memory| kept = memory.set_favourite(&path, favourite));
@@ -687,6 +699,7 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
         cx,
         move || work(kind, &working, prune),
         move |tab, result, cx| {
+            overview::refresh(&path, cx);
             let Some(batch) = tab.ui.repos.batch.as_mut().filter(|batch| batch.ticket == ticket) else { return };
             batch.finish(&path, result);
             if batch.finished() {
@@ -709,14 +722,95 @@ fn announce(tab: &mut Tab, cx: &mut Context<Tab>) {
     tab.ui.notices.show(notice);
 }
 
-fn step_text(kind: Kind, step: &Step) -> (String, u32, Option<String>) {
-    match step {
-        Step::Waiting => ("Waiting".to_owned(), palette().text_3, None),
-        Step::Running => (format!("{}…", kind.doing()), palette().accent, None),
-        Step::Done(Ok(detail)) => (kind.done().to_owned(), palette().added, Some(detail.clone())),
-        Step::Done(Err(error)) => ("Failed".to_owned(), palette().deleted, Some(error.clone())),
-        Step::Skipped => ("Not started".to_owned(), palette().text_3, None),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ink {
+    Quiet,
+    Plain,
+    Busy,
+    Good,
+    Warn,
+    Bad,
+    Changed,
+}
+
+impl Ink {
+    fn token(self) -> u32 {
+        match self {
+            Self::Quiet => palette().text_3,
+            Self::Plain => palette().text_2,
+            Self::Busy => palette().accent,
+            Self::Good => palette().added,
+            Self::Warn => palette().conflict,
+            Self::Bad => palette().deleted,
+            Self::Changed => palette().modified,
+        }
     }
+}
+
+fn step_text(kind: Kind, step: &Step) -> (String, Ink, Option<String>) {
+    match step {
+        Step::Waiting => ("Waiting".to_owned(), Ink::Quiet, None),
+        Step::Running => (format!("{}…", kind.doing()), Ink::Busy, None),
+        Step::Done(Ok(detail)) => (kind.done().to_owned(), Ink::Good, Some(detail.clone())),
+        Step::Done(Err(error)) => ("Failed".to_owned(), Ink::Bad, Some(error.clone())),
+        Step::Skipped => ("Not started".to_owned(), Ink::Quiet, None),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Live {
+    pub(crate) state: Option<(String, Ink)>,
+    pub(crate) branch: (String, Ink),
+    pub(crate) sync: Option<(String, Ink)>,
+    pub(crate) changes: Option<(String, Ink)>,
+    pub(crate) detail: Vec<String>,
+}
+
+pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option<(Kind, &Step)>, now: i64) -> Live {
+    let mut live = Live { state: None, branch: ("Checking…".to_owned(), Ink::Quiet), sync: None, changes: None, detail: Vec::new() };
+    match record.and_then(|record| record.state.as_ref()) {
+        _ if row.missing => live.branch = ("No longer there".to_owned(), Ink::Quiet),
+        Some(overview::State::Missing) => live.branch = ("No longer there".to_owned(), Ink::Quiet),
+        Some(overview::State::Unopenable(error)) => {
+            live.branch = ("Not a repository".to_owned(), Ink::Bad);
+            live.detail.push(error.clone());
+        }
+        Some(overview::State::Failed(error)) => {
+            live.branch = ("Status failed".to_owned(), Ink::Bad);
+            live.detail.push(error.clone());
+        }
+        Some(overview::State::Ready(summary)) => {
+            live.state = summary.operation.as_ref().map(|operation| (operation.title(), Ink::Warn));
+            live.branch = (summary.branch(), Ink::Plain);
+            let gone = summary.sync.is_none();
+            live.sync = summary.sync().map(|text| (text, if gone { Ink::Warn } else { Ink::Plain }));
+            let ink = match summary.changes {
+                changes if changes.conflicted > 0 => Ink::Bad,
+                changes if changes.paths == 0 => Ink::Quiet,
+                _ => Ink::Changed,
+            };
+            live.changes = Some((summary.changed(), ink));
+            live.detail = summary.detail(now);
+        }
+        None => {}
+    }
+    if row.missing || matches!(record.and_then(|record| record.state.as_ref()), Some(overview::State::Missing)) {
+        live.detail.insert(0, "Nothing is there any more.".to_owned());
+    } else if let Some(fetched) = record.and_then(|record| record.fetched) {
+        live.detail.push(crate::autofetch::last_fetched(Some(fetched), now));
+    }
+    if row.open {
+        live.detail.push("Open in a tab".to_owned());
+    }
+    if let Some((kind, step)) = step {
+        let (text, ink, detail) = step_text(kind, step);
+        let pending = matches!(step, Step::Waiting | Step::Running);
+        if pending || live.state.is_none() {
+            live.state = Some((text, ink));
+        }
+        live.detail.extend(detail.map(|detail| detail.trim().to_owned()).filter(|detail| !detail.is_empty()));
+    }
+    live
 }
 
 fn heading(section: &Section, projects: Option<&Path>) -> String {
@@ -728,6 +822,11 @@ fn heading(section: &Section, projects: Option<&Path>) -> String {
             None => "In the projects folder".to_owned(),
         },
     }
+}
+
+enum Line {
+    Heading(String),
+    Row(Listed),
 }
 
 pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
@@ -824,30 +923,72 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .tip("Fast-forward each checked-out branch from its upstream. A branch with commits of its own is left for you to merge or rebase.")
                 .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
         );
-    let mut list = div().id("repos-list").max_h(px(LIST_HEIGHT)).overflow_y_scroll().py_1().flex().flex_col();
-    if listed.is_empty() {
-        list = list.child(
-            div()
-                .h(px(ROW * 2.))
-                .px_3()
-                .flex()
-                .items_center()
-                .child(kit::muted("Repositories you open, star or keep in your projects folder are listed here.")),
-        );
-    }
+    let scroll = state.scroll.clone();
+    overview::want(listed.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect(), false, cx);
+    let mut lines = Vec::new();
     let mut section = None;
-    for (index, row) in listed.into_iter().enumerate() {
+    for row in listed {
         if section.as_ref() != Some(&row.section) {
-            list = list.child(div().px_3().pt_2().pb_1().child(kit::label(heading(&row.section, projects.as_deref()))));
+            lines.push(Line::Heading(heading(&row.section, projects.as_deref())));
             section = Some(row.section.clone());
         }
-        let step = state.batch.as_ref().and_then(|batch| batch.step(&row.path).map(|step| (batch.kind, step.clone())));
-        let ticked = state.picked.contains(&row.path);
-        list = list.child(listed_row(row, index, step, ticked, cx));
+        lines.push(Line::Row(row));
     }
+    let list = if lines.is_empty() {
+        div()
+            .h(px(ROW * 2.))
+            .px_3()
+            .flex()
+            .items_center()
+            .child(kit::muted("Repositories you open, star or keep in your projects folder are listed here."))
+    } else {
+        let count = lines.len();
+        let lines = Rc::new(lines);
+        div()
+            .h(px((ROW * count as f32 + 8.).min(LIST_HEIGHT)))
+            .py_1()
+            .flex()
+            .flex_col()
+            .child(
+                uniform_list(
+                    "repos-list",
+                    count,
+                    cx.processor(move |app, range: Range<usize>, _, cx| {
+                        let visible = range
+                            .clone()
+                            .filter_map(|index| match lines.get(index) {
+                                Some(Line::Row(row)) if !row.missing => Some(row.path.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        overview::want(visible, true, cx);
+                        let model = overview::model(cx);
+                        let now = view::now();
+                        let state = &app.ui().repos;
+                        range
+                            .filter_map(|index| lines.get(index).map(|line| (index, line)))
+                            .map(|(index, line)| match line {
+                                Line::Heading(text) => heading_line(index, text.clone()),
+                                Line::Row(row) => {
+                                    let step = state.batch.as_ref().and_then(|batch| batch.step(&row.path).map(|step| (batch.kind, step)));
+                                    let shown = live(row, model.read(cx).cache().record(&row.path), step, now);
+                                    listed_row(row.clone(), index, shown, state.picked.contains(&row.path), cx)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(scroll.clone())
+                .flex_1()
+                .min_h_0(),
+            )
+            .child(kit::scrollbar("repos-scrollbar", &scroll))
+    };
     div().flex_1().min_h_0().flex().flex_col().items_center().pt(px(56.)).child(
         div()
-            .w(px(760.))
+            .w_full()
+            .max_w(px(WIDTH))
+            .px_6()
             .flex()
             .flex_col()
             .gap_3()
@@ -869,17 +1010,24 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
     )
 }
 
-fn listed_row<T: Desk>(row: Listed, index: usize, step: Option<(Kind, Step)>, picked: bool, cx: &Context<T>) -> gpui::Stateful<Div> {
-    let (status, ink, detail) = match &step {
-        Some((kind, step)) => step_text(*kind, step),
-        None if row.missing => ("No longer there".to_owned(), palette().text_3, None),
-        None if row.open => ("Open in a tab".to_owned(), palette().text_3, None),
-        None => (String::new(), palette().text_3, None),
-    };
-    let tip = match detail.filter(|detail| !detail.trim().is_empty()) {
-        Some(detail) => format!("{}\n{}", row.path.display(), detail.trim()),
-        None => row.path.display().to_string(),
-    };
+fn heading_line(index: usize, text: String) -> gpui::Stateful<Div> {
+    div().id(("repos-heading", index)).h(px(ROW)).px_3().pb_1().flex().items_end().child(kit::label(text))
+}
+
+fn cell(width: f32, text: Option<(String, Ink)>) -> Div {
+    let cell = div().w(px(width)).flex_shrink_0().min_w_0().flex();
+    match text {
+        Some((text, ink)) => cell.child(kit::fit(text).size(TEXT_SMALL).color(ink.token()).grow()),
+        None => cell,
+    }
+}
+
+fn listed_row<T: Desk>(row: Listed, index: usize, live: Live, picked: bool, cx: &Context<T>) -> gpui::Stateful<Div> {
+    let mut tip = row.path.display().to_string();
+    for line in &live.detail {
+        tip.push('\n');
+        tip.push_str(line);
+    }
     let path = row.path.clone();
     let pick = row.path.clone();
     let starring = view::Action::Repos(Action::Favourite(row.path.clone(), !row.favourite));
@@ -905,9 +1053,12 @@ fn listed_row<T: Desk>(row: Listed, index: usize, step: Option<(Kind, Step)>, pi
                 })),
         )
         .child(star(("repos-star", index), row.favourite, starring, cx))
-        .child(div().flex_shrink_0().max_w(px(240.)).min_w_0().flex().child(kit::fit(row.name).weight(FontWeight::MEDIUM)))
+        .child(div().flex_shrink_0().max_w(px(180.)).min_w_0().flex().child(kit::fit(row.name).weight(FontWeight::MEDIUM)))
         .child(kit::fit(row.parent).size(TEXT_SMALL).color(palette().text_3).cut(kit::Cut::Start).grow())
-        .child(div().flex_shrink_0().text_size(px(TEXT_SMALL)).text_color(rgb(ink)).child(status))
+        .child(cell(108., live.state))
+        .child(cell(150., Some(live.branch)))
+        .child(cell(56., live.sync))
+        .child(cell(84., live.changes))
         .child(kit::icon_btn(
             ("repos-rename", index),
             "pencil",

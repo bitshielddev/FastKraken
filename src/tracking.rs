@@ -450,13 +450,21 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, _: &mut Window, cx: &mut C
 }
 
 pub(crate) fn tooltip(item: &NamedRef) -> String {
-    let Some(upstream) = &item.upstream else {
+    let tracks = sentence(item.upstream.as_deref(), item.gone, item.ahead, item.behind);
+    match item.upstream.as_ref().filter(|_| item.gone) {
+        Some(_) => format!("{tracks}. Set another upstream, or push to create it again"),
+        None => tracks,
+    }
+}
+
+pub(crate) fn sentence(upstream: Option<&str>, gone: bool, ahead: usize, behind: usize) -> String {
+    let Some(upstream) = upstream else {
         return "Tracks no remote branch".to_owned();
     };
-    if item.gone {
-        return format!("Tracks {upstream}, which no longer exists. Set another upstream, or push to create it again");
+    if gone {
+        return format!("Tracks {upstream}, which no longer exists");
     }
-    match (item.ahead, item.behind) {
+    match (ahead, behind) {
         (0, 0) => format!("Tracks {upstream}, and matches it"),
         (ahead, 0) => format!("Tracks {upstream}. {} ahead", notice::commits(ahead)),
         (0, behind) => format!("Tracks {upstream}. {} behind", notice::commits(behind)),
