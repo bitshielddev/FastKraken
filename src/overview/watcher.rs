@@ -76,11 +76,24 @@ fn under(path: &[u8], prefix: &[u8]) -> bool {
 }
 
 fn git_bits(relative: &Path) -> u8 {
-    if crate::watch::inside_git(relative) != 0 || relative == Path::new("config") || relative == Path::new("FETCH_HEAD") {
+    if crate::watch::inside_module(relative) {
+        TREE
+    } else if crate::watch::inside_git(relative) != 0 || relative == Path::new("config") || relative == Path::new("FETCH_HEAD") {
         GIT
     } else {
         0
     }
+}
+
+fn nested(relative: &Path, git: bool) -> bool {
+    if git {
+        return crate::watch::inside_module(relative);
+    }
+    let parts: Vec<_> = relative.components().collect();
+    parts.iter().skip(1).position(|part| part.as_os_str() == ".git").is_some_and(|at| {
+        let inner: PathBuf = parts[at + 2..].iter().collect();
+        inner.as_os_str().is_empty() || crate::watch::inside_git(&inner) != 0
+    })
 }
 
 impl Member {
@@ -117,20 +130,11 @@ impl Member {
 }
 
 impl Router {
-    pub(crate) fn new(places: &[Place], previous: Option<&Router>) -> Self {
+    pub(crate) fn new(places: &[Place]) -> Self {
         let mut router = Self::default();
         for (index, place) in places.iter().enumerate() {
-            let kept = previous.and_then(|previous| previous.keys.iter().position(|key| *key == place.key));
-            let member = match kept {
-                Some(at) => Member {
-                    learned: previous.map(|previous| previous.members[at].learned.clone()).unwrap_or_default(),
-                    traffic: previous.map(|previous| previous.members[at].traffic).unwrap_or_default(),
-                    ..Member::default()
-                },
-                None => Member::default(),
-            };
             router.keys.push(place.key.clone());
-            router.members.push(member);
+            router.members.push(Member::default());
             router.prefixes.push((place.root.clone(), index, false));
             for git in &place.git {
                 router.prefixes.push((git.clone(), index, true));
@@ -139,6 +143,19 @@ impl Router {
         router.prefixes.sort_by(|left, right| right.0.components().count().cmp(&left.0.components().count()).then(left.0.cmp(&right.0)));
         router.prefixes.dedup();
         router
+    }
+
+    pub(crate) fn reshape(&mut self, places: &[Place]) {
+        let mut shaped = Self::new(places);
+        let mut inbox = std::mem::take(&mut self.inbox);
+        for (index, key) in shaped.keys.iter().enumerate() {
+            let Some(at) = self.keys.iter().position(|known| known == key) else { continue };
+            shaped.members[index] = std::mem::take(&mut self.members[at]);
+            if let Some(stir) = inbox.remove(&at) {
+                shaped.inbox.insert(index, stir);
+            }
+        }
+        *self = shaped;
     }
 
     pub(crate) fn traffic(&self, key: &Path) -> Traffic {
@@ -154,11 +171,30 @@ impl Router {
             .take_while(|(other, _, _)| other.as_os_str().as_bytes() == prefix)
             .map(|(_, member, git)| (*member, *git))
             .collect();
-        let rest = &bytes[prefix.len()..];
-        let relative = Path::new(OsStr::from_bytes(rest.strip_prefix(b"/").unwrap_or(rest)));
+        let inside = |prefix: &[u8]| {
+            let rest = &bytes[prefix.len()..];
+            PathBuf::from(OsStr::from_bytes(rest.strip_prefix(b"/").unwrap_or(rest)))
+        };
+        let relative = inside(prefix);
+        let mut reached: Vec<usize> = matched.iter().map(|(member, _)| *member).collect();
+        let mut enclosing = Vec::new();
+        for (outer, member, git) in &self.prefixes[at + matched.len()..] {
+            let outer = outer.as_os_str().as_bytes();
+            if reached.contains(member) || !under(bytes, outer) {
+                continue;
+            }
+            let relative = inside(outer);
+            if nested(&relative, *git) {
+                reached.push(*member);
+                enclosing.push((*member, *git, relative));
+            }
+        }
         let mut signal = false;
         for (member, git) in matched {
-            signal |= self.arrive(member, path, relative, git, folder, rescan, now);
+            signal |= self.arrive(member, path, &relative, git, folder, rescan, now);
+        }
+        for (member, git, relative) in enclosing {
+            signal |= self.arrive(member, path, &relative, git, folder, rescan, now);
         }
         signal
     }
@@ -167,9 +203,6 @@ impl Router {
         let member = &mut self.members[index];
         member.traffic.events += 1;
         let whole = rescan && !git && relative.as_os_str().is_empty();
-        if !rescan {
-            member.heard = Some(now);
-        }
         let bits = if whole {
             member.rescanned(now)
         } else if git {
@@ -205,6 +238,9 @@ impl Router {
                 Verdict::Kept => TREE,
                 Verdict::Unknown(_) if member.held.len() >= HELD => TREE,
                 Verdict::Unknown(unknown) => {
+                    if !rescan {
+                        member.heard = Some(now);
+                    }
                     let stir = self.inbox.entry(index).or_default();
                     stir.stirred = Some(now);
                     if !member.held.contains(&chain) {
@@ -221,6 +257,9 @@ impl Router {
         if bits == 0 {
             member.traffic.noise += 1;
             return false;
+        }
+        if !rescan && bits & TREE != 0 {
+            member.heard = Some(now);
         }
         member.traffic.kept += 1;
         let fresh = stir.bits | bits != stir.bits;
@@ -306,11 +345,15 @@ pub(crate) struct Watching {
 }
 
 pub(crate) fn watch(places: Vec<Place>, previous: Option<&Watching>) -> Result<(Watching, async_channel::Receiver<()>), String> {
-    let router = {
-        let before = previous.and_then(|previous| previous.router.lock().ok());
-        Router::new(&places, before.as_deref())
+    let router = match previous {
+        Some(previous) => {
+            if let Ok(mut router) = previous.router.lock() {
+                router.reshape(&places);
+            }
+            Arc::clone(&previous.router)
+        }
+        None => Arc::new(Mutex::new(Router::new(&places))),
     };
-    let router = Arc::new(Mutex::new(router));
     let (send, ready) = async_channel::bounded(1);
     let routing = Arc::clone(&router);
     let mut watcher = notify::recommended_watcher(move |event| {
@@ -344,9 +387,7 @@ mod tests {
                 place("/w/app", "/w/app", &["/w/app/.git"]),
                 place("/w/app/vendor/lib", "/w/app/vendor/lib", &["/w/app/vendor/lib/.git"]),
                 place("/w/review", "/w/review", &["/w/app/.git/worktrees/review", "/w/app/.git"]),
-            ],
-            None,
-        )
+            ])
     }
 
     fn taken(router: &mut Router) -> Vec<(String, u8, Vec<String>)> {
@@ -378,14 +419,37 @@ mod tests {
         arrive(&mut router, "/w/app/vendor/lib/.git/refs/heads/main");
         arrive(&mut router, "/w/app/.git/worktrees/review/HEAD");
         let shown = taken(&mut router);
-        assert_eq!(shown[0], ("/w/app".to_owned(), GIT, vec![]));
+        assert_eq!(shown[0], ("/w/app".to_owned(), GIT | TREE, vec![]));
         assert_eq!(shown[1], ("/w/app/vendor/lib".to_owned(), GIT, vec![]));
         assert_eq!(shown[2], ("/w/review".to_owned(), GIT, vec![]));
         assert!(arrive(&mut router, "/w/app/README"));
         assert!(arrive(&mut router, "/w/review/README"));
         assert_eq!(taken(&mut router), [("/w/app".to_owned(), TREE, vec![]), ("/w/review".to_owned(), TREE, vec![])]);
         let traffic = router.traffic(Path::new("/w/app"));
-        assert_eq!((traffic.noise, traffic.kept), (3, 5));
+        assert_eq!((traffic.noise, traffic.kept), (3, 6));
+        assert!(arrive(&mut router, "/w/app/vendor/lib/src/lib.rs"));
+        assert!(!arrive(&mut router, "/w/app/vendor/lib/.git/objects/ab/cdef"));
+        assert_eq!(taken(&mut router), [("/w/app/vendor/lib".to_owned(), 0, vec!["src".to_owned()])]);
+    }
+
+    #[test]
+    fn a_commit_in_a_submodule_is_a_change_for_the_repository_around_it() {
+        let mut router = Router::new(&[
+            place("/w/app", "/w/app", &["/w/app/.git"]),
+            place("/w/app/maps", "/w/app/maps", &["/w/app/.git/modules/maps"]),
+        ]);
+        assert!(arrive(&mut router, "/w/app/.git/modules/maps/refs/heads/main"));
+        assert_eq!(taken(&mut router), [("/w/app".to_owned(), TREE, vec![]), ("/w/app/maps".to_owned(), GIT, vec![])]);
+        assert!(arrive(&mut router, "/w/app/.git/modules/maps/HEAD"));
+        assert_eq!(taken(&mut router), [("/w/app".to_owned(), TREE, vec![]), ("/w/app/maps".to_owned(), GIT, vec![])]);
+        assert!(!arrive(&mut router, "/w/app/.git/modules/maps/objects/ab/cdef"));
+        assert!(!arrive(&mut router, "/w/app/.git/modules/maps/index.lock"));
+        assert!(arrive(&mut router, "/w/app/.git/modules/maps/index"));
+        assert_eq!(taken(&mut router), [("/w/app/maps".to_owned(), GIT, vec![])]);
+        let mut alone = Router::new(&[place("/w/app", "/w/app", &["/w/app/.git"])]);
+        assert!(arrive(&mut alone, "/w/app/.git/modules/vendor/lib/refs/heads/main"));
+        assert!(!arrive(&mut alone, "/w/app/.git/modules/vendor/lib/objects/pack/pack-1.pack"));
+        assert_eq!(taken(&mut alone), [("/w/app".to_owned(), TREE, vec![])]);
     }
 
     #[test]
@@ -441,12 +505,33 @@ mod tests {
         assert_eq!(asked[0].2, ["node_modules"]);
         let answer: HashSet<PathBuf> = [PathBuf::from("node_modules")].into();
         assert_eq!(router.learn(key, &[PathBuf::from("node_modules")], Some(&answer)).bits, 0);
-        let rebuilt = Router::new(&[place("/w/app", "/w/app", &["/w/app/.git"])], Some(&router));
-        let mut rebuilt = rebuilt;
+        router.reshape(&[place("/w/app", "/w/app", &["/w/app/.git"])]);
+        let mut rebuilt = router;
         assert!(!arrive(&mut rebuilt, "/w/app/node_modules/left-pad/index.js"));
         assert!(!rebuilt.route(Path::new("/w/app/node_modules/left-pad"), false, true, Instant::now()));
         assert!(rebuilt.route(Path::new("/w/app/anything"), false, true, Instant::now()));
         assert_eq!(taken(&mut rebuilt), [("/w/app".to_owned(), 0, vec!["anything".to_owned()])]);
+    }
+
+    #[test]
+    fn a_rebuilt_router_keeps_pending_questions_held_edits_and_what_it_had_not_handed_over() {
+        let mut router = router();
+        let key = Path::new("/w/app");
+        assert!(arrive(&mut router, "/w/app/src/main.rs"));
+        assert_eq!(taken(&mut router)[0].2, ["src"]);
+        assert!(arrive(&mut router, "/w/review/README"));
+        router.reshape(&[
+            place("/w/new", "/w/new", &["/w/new/.git"]),
+            place("/w/review", "/w/review", &["/w/app/.git/worktrees/review", "/w/app/.git"]),
+            place("/w/app", "/w/app", &["/w/app/.git"]),
+        ]);
+        assert_eq!(taken(&mut router), [("/w/review".to_owned(), TREE, vec![])]);
+        let answer: HashSet<PathBuf> = HashSet::new();
+        assert_eq!(router.learn(key, &[PathBuf::from("src")], Some(&answer)).bits, TREE);
+        assert!(arrive(&mut router, "/w/app/src/lib.rs"));
+        assert_eq!(taken(&mut router), [("/w/app".to_owned(), TREE, vec![])]);
+        assert!(arrive(&mut router, "/w/new/README"));
+        assert_eq!(taken(&mut router), [("/w/new".to_owned(), TREE, vec![])]);
     }
 
     #[test]
@@ -459,7 +544,18 @@ mod tests {
         router.learn(Path::new("/w/app"), &[PathBuf::from("target")], Some(&answer));
         let building = start + Duration::from_secs(10);
         assert!(!router.route(Path::new("/w/app/target/debug/b.o"), false, false, building));
+        assert!(!router.route(Path::new("/w/app/.git/index.lock"), false, false, building));
+        assert!(router.route(Path::new("/w/app/.git/index"), false, false, building));
+        taken(&mut router);
         let dropped = building + Duration::from_secs(1);
+        for root in ["/w/app", "/w/app/vendor/lib", "/w/review"] {
+            assert!(router.route(Path::new(root), false, true, dropped));
+        }
+        assert!(taken(&mut router).iter().all(|(_, bits, _)| *bits == GIT));
+        let edited = dropped + Duration::from_secs(1);
+        assert!(router.route(Path::new("/w/app/README"), false, false, edited));
+        taken(&mut router);
+        let dropped = edited + Duration::from_secs(1);
         for root in ["/w/app", "/w/app/vendor/lib", "/w/review"] {
             assert!(router.route(Path::new(root), false, true, dropped));
         }
@@ -481,7 +577,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(folder.path()).unwrap();
         std::fs::create_dir_all(root.join("target/debug")).unwrap();
-        let mut router = Router::new(&[Place { key: root.clone(), root: root.clone(), git: vec![root.join(".git")] }], None);
+        let mut router = Router::new(&[Place { key: root.clone(), root: root.clone(), git: vec![root.join(".git")] }]);
         assert!(router.route(&root.join("target"), false, false, Instant::now()));
         assert_eq!(router.take()[0].1.ask, [PathBuf::from("target")]);
         let answer: HashSet<PathBuf> = [PathBuf::from("target")].into();
@@ -501,6 +597,53 @@ mod tests {
             place("/w/review", "/w/review", &["/w/app/.git/worktrees/review", "/w/app/.git"]),
         ];
         assert_eq!(outermost(&places), [PathBuf::from("/w/app"), PathBuf::from("/w/review")]);
+    }
+
+    #[test]
+    fn builds_in_a_learned_ignored_folder_wake_no_repository_even_when_the_stream_drops_events() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(folder.path()).unwrap();
+        let places: Vec<Place> = (0..12)
+            .map(|number| {
+                let root = base.join(format!("service-{number:02}"));
+                std::fs::create_dir_all(root.join(".git")).unwrap();
+                std::fs::create_dir_all(root.join("target")).unwrap();
+                Place { key: root.clone(), root: root.clone(), git: vec![root.join(".git")] }
+            })
+            .collect();
+        let busy = places[0].root.clone();
+        let (watching, _ready) = watch(places, None).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        {
+            let mut router = watching.router.lock().unwrap();
+            router.take();
+            router.route(&busy.join("target/seed.o"), false, false, Instant::now().checked_sub(RECENT * 2).unwrap_or_else(Instant::now));
+            router.take();
+            let answer: HashSet<PathBuf> = [PathBuf::from("target")].into();
+            router.learn(&busy, &[PathBuf::from("target")], Some(&answer));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        for round in 0..3 {
+            let output = busy.join(format!("target/round-{round}"));
+            std::fs::create_dir(&output).unwrap();
+            for number in 0..1_000 {
+                std::fs::write(output.join(format!("unit-{number:04}.o")), "object\n").unwrap();
+            }
+            let mut heard = u64::MAX;
+            let settling = Instant::now();
+            while settling.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(250));
+                let now = watching.router.lock().unwrap().traffic(&busy).events;
+                if now == heard {
+                    break;
+                }
+                heard = now;
+            }
+            let stirs = watching.router.lock().unwrap().take();
+            assert!(stirs.iter().all(|(_, stir)| stir.bits & TREE == 0 && stir.ask.is_empty()), "round {round}: {stirs:?}");
+        }
+        let traffic = watching.router.lock().unwrap().traffic(&busy);
+        assert!(traffic.ignored > 0, "{traffic:?}");
     }
 
     #[test]

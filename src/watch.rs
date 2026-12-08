@@ -40,7 +40,7 @@ fn other_worktree(relative: &Path) -> bool {
     parts.len() <= 1 || (parts.len() == 2 && ["HEAD", "locked", "gitdir"].iter().any(|name| parts[1].as_os_str() == *name))
 }
 
-fn inside_module(relative: &Path) -> bool {
+pub(crate) fn inside_module(relative: &Path) -> bool {
     relative.starts_with("modules")
         && (relative.file_name().is_some_and(|name| name == "HEAD" || name == "packed-refs")
             || relative.components().any(|part| part.as_os_str() == "refs"))

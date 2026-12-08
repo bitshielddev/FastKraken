@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     collections::HashSet,
+    io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -194,14 +195,16 @@ pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadlin
     let mut output = status(repo, ask.untracked, count, deadline)?;
     let mut took = started.elapsed();
     let mut processes = 1;
-    if !count && uncounted(&output) && known == Some((0, 0)) {
+    let mut summary = parse(&output)?;
+    let retargeted = before.is_some_and(|before| before.upstream != summary.upstream);
+    if !count && uncounted(&output) && (known == Some((0, 0)) || retargeted) {
         count = true;
         let again = Instant::now();
         output = status(repo, ask.untracked, count, deadline)?;
         took = again.elapsed();
         processes += 1;
+        summary = parse(&output)?;
     }
-    let mut summary = parse(&output)?;
     if !count && summary.upstream.is_some() && summary.sync.is_none() && uncounted(&output) {
         summary.sync = known;
     }
@@ -229,6 +232,13 @@ pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadlin
     }
     let counted = count && summary.upstream.is_some();
     Ok(Probed { summary, processes, took, counted })
+}
+
+pub(crate) fn entries(repo: &Repository) -> Option<u32> {
+    let mut header = [0; 12];
+    std::fs::File::open(repo.git_dir().join("index")).ok()?.read_exact(&mut header).ok()?;
+    let (signature, rest) = header.split_at(4);
+    (signature == b"DIRC").then(|| u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]))
 }
 
 pub(crate) fn ignored(repo: &Repository, folders: &[PathBuf], deadline: Instant) -> Result<HashSet<PathBuf>> {
@@ -489,6 +499,34 @@ mod tests {
     }
 
     #[test]
+    fn a_new_upstream_is_counted_again_even_while_the_refs_stand_still() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "Start"]);
+        f.git(&["branch", "base"]);
+        f.git(&["switch", "-qc", "other"]);
+        for subject in ["North", "Ridge", "Valley"] {
+            f.git(&["commit", "--allow-empty", "-qm", subject]);
+        }
+        f.git(&["switch", "-q", "main"]);
+        for subject in ["Camp", "Ford"] {
+            f.git(&["commit", "--allow-empty", "-qm", subject]);
+        }
+        f.git(&["branch", "-q", "--set-upstream-to=base"]);
+        let first = run(&f.repo, None, Ask::default(), soon()).unwrap();
+        assert_eq!((first.summary.upstream.as_deref(), first.summary.sync), (Some("base"), Some((2, 0))));
+        let quick = Ask { count: false, ..Ask::default() };
+        let still = run(&f.repo, Some(&first.summary), quick, soon()).unwrap();
+        assert_eq!((still.summary.sync, still.counted, still.processes), (Some((2, 0)), false, 1));
+        f.git(&["branch", "-q", "--set-upstream-to=other"]);
+        let moved = run(&f.repo, Some(&still.summary), quick, soon()).unwrap();
+        assert_eq!((moved.summary.upstream.as_deref(), moved.summary.sync), (Some("other"), Some((2, 3))));
+        assert_eq!((moved.counted, moved.processes), (true, 2));
+        f.git(&["branch", "-q", "--unset-upstream"]);
+        let none = run(&f.repo, Some(&moved.summary), quick, soon()).unwrap();
+        assert_eq!((none.summary.upstream, none.summary.sync, none.processes), (None, None, 1));
+    }
+
+    #[test]
     fn a_probe_without_untracked_files_keeps_the_last_count_of_them() {
         let f = Fixture::new();
         f.git(&["commit", "--allow-empty", "-qm", "Start"]);
@@ -555,6 +593,8 @@ mod tests {
         let porcelain = f.git(&["status", "--porcelain=v1"]);
         std::thread::sleep(Duration::from_millis(20));
         let before = index_stamp(&f);
+        let touched = std::time::SystemTime::now() - Duration::from_secs(10);
+        fs::File::options().write(true).open(f.dir.join("one.txt")).unwrap().set_modified(touched).unwrap();
         fs::write(f.dir.join(".git/index.lock"), "").unwrap();
         assert!(refresh(&f.repo, soon()).unwrap_err().contains("using the index"));
         assert_eq!(index_stamp(&f), before);
@@ -564,6 +604,26 @@ mod tests {
         assert_eq!(f.git(&["status", "--porcelain=v1"]), porcelain);
         fs::write(f.dir.join(".git/MERGE_HEAD"), "").unwrap();
         assert!(refresh(&f.repo, soon()).unwrap_err().contains("in progress"));
+    }
+
+    #[test]
+    fn an_index_refresh_stopped_at_its_deadline_leaves_no_lock_behind() {
+        let f = Fixture::new();
+        fs::write(f.dir.join("slow.txt"), "slow\n").unwrap();
+        f.git(&["add", "slow.txt"]);
+        f.git(&["commit", "-qm", "Start"]);
+        fs::create_dir_all(f.dir.join(".git/info")).unwrap();
+        fs::write(f.dir.join(".git/info/attributes"), "slow.txt filter=slow\n").unwrap();
+        f.git(&["config", "filter.slow.clean", "sleep 20; cat"]);
+        let touched = std::time::SystemTime::now() - Duration::from_secs(10);
+        fs::File::options().write(true).open(f.dir.join("slow.txt")).unwrap().set_modified(touched).unwrap();
+        let started = Instant::now();
+        assert_eq!(refresh(&f.repo, started + Duration::from_millis(400)).unwrap_err(), crate::repository::UNANSWERED);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(!f.dir.join(".git/index.lock").exists());
+        f.git(&["config", "--unset", "filter.slow.clean"]);
+        refresh(&f.repo, soon()).unwrap();
+        assert!(f.git(&["status", "--porcelain=v1"]).is_empty());
     }
 
     #[test]
@@ -588,5 +648,26 @@ mod tests {
         let mut failing = std::process::Command::new("/bin/sh");
         failing.args(["-c", "echo refused >&2; exit 3"]);
         assert_eq!(unrecorded(&mut failing, soon()).unwrap_err(), "refused");
+
+        let lock = folder.path().join("index.lock");
+        let mut holding = std::process::Command::new("/bin/sh");
+        holding.args(["-c", &format!("touch '{0}'; trap 'rm -f \"{0}\"; exit 1' TERM; sleep 30 & wait", lock.display())]);
+        let started = Instant::now();
+        assert_eq!(unrecorded(&mut holding, started + Duration::from_millis(300)).unwrap_err(), crate::repository::UNANSWERED);
+        assert!(!lock.exists());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+        let deaf = folder.path().join("deaf");
+        let mut stubborn = std::process::Command::new("/bin/sh");
+        stubborn.args(["-c", &format!("trap '' TERM; echo $$ > '{}'; sleep 30", deaf.display())]);
+        let started = Instant::now();
+        assert_eq!(unrecorded(&mut stubborn, started + Duration::from_millis(300)).unwrap_err(), crate::repository::UNANSWERED);
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        let group: libc::pid_t = fs::read_to_string(&deaf).unwrap().trim().parse().unwrap();
+        let gone = Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(-group, 0) } == 0 && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(unsafe { libc::kill(-group, 0) }, 0);
     }
 }

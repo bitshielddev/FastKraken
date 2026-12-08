@@ -286,6 +286,13 @@ pub(crate) fn index_of(id: EntityId, cx: &App) -> Option<usize> {
     strip(cx).and_then(|strip| strip.tabs.iter().position(|shown| shown.id == id))
 }
 
+pub(crate) fn activation_changed(active: bool, cx: &mut App) {
+    if active {
+        crate::appearance::window_activated(cx);
+    }
+    crate::overview::activated(active, cx);
+}
+
 pub(crate) fn open_roots(cx: &App) -> Vec<PathBuf> {
     strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().filter_map(|shown| shown.root.clone()).collect())
 }
@@ -609,14 +616,7 @@ impl Workspace {
         let mut desk = Self { tabs: Vec::new(), watching: Vec::new(), front: 0, saved: None };
         cx.observe_window_appearance(window, |_, window, cx| crate::appearance::system_changed(window.appearance(), cx))
             .detach();
-        cx.observe_window_activation(window, |_, window, cx| {
-            let active = window.is_window_active();
-            if active {
-                crate::appearance::window_activated(cx);
-            }
-            crate::overview::activated(active, cx);
-        })
-        .detach();
+        cx.observe_window_activation(window, |_, window, cx| activation_changed(window.is_window_active(), cx)).detach();
         if bench.is_none() {
             crate::updates::arm(cx);
         }

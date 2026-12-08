@@ -1749,6 +1749,8 @@ pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) ->
 
 pub(crate) const INPUT_LIMIT: usize = 8 * 1024;
 
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time::Instant) -> Result<Output> {
     use std::{
         fs::File,
@@ -1830,11 +1832,15 @@ pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time:
         },
     };
     let Some(status) = status else {
+        let ended = |child: &mut std::process::Child, until: Instant| {
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        unsafe { libc::kill(-group, libc::SIGTERM) };
+        ended(&mut child, Instant::now() + STOPPING);
         unsafe { libc::kill(-group, libc::SIGKILL) };
-        let reaped = Instant::now() + Duration::from_secs(1);
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < reaped {
-            thread::sleep(Duration::from_millis(5));
-        }
+        ended(&mut child, Instant::now() + Duration::from_secs(1));
         return Err(UNANSWERED.to_owned());
     };
     let [stdout, stderr] = said;

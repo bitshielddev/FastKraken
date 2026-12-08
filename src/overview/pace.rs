@@ -4,6 +4,7 @@ pub(crate) const TREE: u8 = 1;
 pub(crate) const GIT: u8 = 2;
 
 pub(crate) const FLOOR: Duration = Duration::from_millis(50);
+pub(crate) const ENTRY: Duration = Duration::from_micros(6);
 const QUIET_LEAST: Duration = Duration::from_millis(250);
 const QUIET_MOST: Duration = Duration::from_secs(4);
 const START_LEAST: Duration = Duration::from_secs(2);
@@ -84,6 +85,10 @@ pub(crate) fn due(first: Instant, last: Instant, started: Option<Instant>, statu
     started.map_or(ready, |at| ready.max(at + gap(status, active)))
 }
 
+pub(crate) fn overslept(wait: Duration, slept: Duration) -> bool {
+    slept > wait * 2 + Duration::from_secs(1)
+}
+
 pub(crate) fn blend(before: Option<Duration>, took: Duration) -> Duration {
     match before {
         Some(before) => before.mul_f64(1. - WEIGHT) + took.mul_f64(WEIGHT),
@@ -111,12 +116,14 @@ pub(crate) struct Health {
     pub(crate) counted: Option<Instant>,
     pub(crate) refreshed: Option<Instant>,
     pub(crate) refreshes: u32,
+    pub(crate) entries: Option<u32>,
     slow: u8,
 }
 
 impl Health {
     pub(crate) fn slow(&self, took: Duration) -> bool {
-        took >= FLOOR.max(self.fastest.map_or(Duration::ZERO, |fastest| fastest * 3))
+        let sized = self.entries.map_or(Duration::ZERO, |entries| ENTRY * entries);
+        took >= FLOOR.max(self.fastest.map_or(Duration::ZERO, |fastest| fastest * 3)).max(sized)
     }
 
     pub(crate) fn status(&self) -> Duration {
@@ -144,9 +151,7 @@ impl Health {
 
     fn healthy(&mut self, took: Duration) {
         self.slow = 0;
-        if took < FLOOR {
-            self.fastest = Some(self.fastest.map_or(took, |fastest| fastest.min(took)));
-        }
+        self.fastest = Some(self.fastest.map_or(took, |fastest| fastest.min(took)));
     }
 
     pub(crate) fn landed(&mut self, took: Duration, untracked: bool, now: Instant) {
@@ -214,6 +219,16 @@ impl Health {
         self.refreshed = Some(now);
         self.refreshes += 1;
         self.index = Index::Refreshed;
+    }
+
+    pub(crate) fn postponed(&mut self, now: Instant) {
+        self.refreshed = Some(now);
+    }
+
+    pub(crate) fn failed(&mut self) {
+        if self.index == Index::Trial {
+            self.index = Index::Normal;
+        }
     }
 }
 
@@ -353,6 +368,74 @@ mod tests {
         huge.landed(ms(2_900), false, now);
         assert_eq!(huge.index, Index::Stale);
         assert_eq!(huge.repair(Some(now), &pace, now), Some(now + pace.repair));
+    }
+
+    #[test]
+    fn a_large_repository_with_a_sound_index_is_not_taken_for_a_stale_one() {
+        let pace = Pace::default();
+        let now = Instant::now();
+        let mut large = Health { entries: Some(100_000), ..Health::default() };
+        for took in [483, 158, 150, 161, 149] {
+            large.landed(ms(took), true, now);
+        }
+        assert_eq!((large.index, large.fastest), (Index::Normal, Some(ms(149))));
+        assert_eq!(large.repair(Some(now), &pace, now), None);
+        for _ in 0..2 {
+            large.landed(ms(5_100), true, now);
+        }
+        assert_eq!(large.index, Index::Trial);
+        large.landed(ms(2_480), false, now);
+        assert_eq!(large.index, Index::Stale);
+
+        let mut clone = Health { entries: Some(5_000), ..Health::default() };
+        for took in [93, 89] {
+            clone.landed(ms(took), true, now);
+        }
+        assert_eq!(clone.index, Index::Trial);
+        clone.landed(ms(85), false, now);
+        assert_eq!(clone.index, Index::Stale);
+        clone.refreshing(now);
+        clone.landed(ms(15), true, now);
+        assert_eq!((clone.index, clone.fastest), (Index::Normal, Some(ms(15))));
+
+        let mut costly = Health { entries: Some(4_000), ..Health::default() };
+        for took in [347, 352] {
+            costly.landed(ms(took), true, now);
+        }
+        costly.landed(ms(47), false, now);
+        assert_eq!(costly.index, Index::Untracked);
+    }
+
+    #[test]
+    fn a_trial_that_fails_starts_over_and_a_failed_refresh_waits_before_the_next() {
+        let pace = Pace::default();
+        let now = Instant::now();
+        let mut health = Health::default();
+        for _ in 0..2 {
+            health.landed(ms(120), true, now);
+        }
+        assert!(health.trial());
+        health.failed();
+        assert_eq!(health.index, Index::Normal);
+        health.landed(ms(120), true, now);
+        assert_eq!(health.index, Index::Normal);
+        health.landed(ms(120), true, now);
+        health.landed(ms(118), false, now);
+        assert_eq!(health.index, Index::Stale);
+        health.failed();
+        assert_eq!(health.index, Index::Stale);
+        health.postponed(now);
+        assert_eq!((health.index, health.refreshes), (Index::Stale, 0));
+        assert_eq!(health.repair(None, &pace, now), Some(now + pace.repair));
+    }
+
+    #[test]
+    fn a_timer_that_fires_long_after_its_time_means_the_mac_slept() {
+        assert!(!overslept(Duration::from_secs(60), Duration::from_secs(61)));
+        assert!(!overslept(Duration::from_secs(60), Duration::from_secs(121)));
+        assert!(overslept(Duration::from_secs(60), Duration::from_secs(122)));
+        assert!(overslept(ms(250), Duration::from_secs(2)));
+        assert!(!overslept(ms(250), ms(1_400)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    overview::{self, Index, Overview, Pace, Place},
+    overview::{self, Index, Overview, Pace, Place, pace},
     repos::{self, Ink, Listed},
     settings::Memory,
 };
@@ -651,7 +651,7 @@ impl Replay<'_> {
             model.watched().len() == MANY && services.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()))
         })
         .await?;
-        self.cx.update(|cx| overview::activated(false, cx))?;
+        self.cx.update(|cx| crate::tabs::activation_changed(false, cx))?;
         let idle = self.overview_read(|_, model, _| (model.active(), model.cache().limiter().cap()))?;
         if idle != (false, overview::IDLE_LIMIT) {
             return Err(format!("With the window in the background the checks are {idle:?}").into());
@@ -679,11 +679,26 @@ impl Replay<'_> {
             return Err(format!("{busiest} checks ran at once in the background").into());
         }
         let before = self.overview_read(|_, model, _| checks(model, &services))?;
-        self.cx.update(|cx| overview::activated(true, cx))?;
+        self.cx.update(|cx| crate::tabs::activation_changed(true, cx))?;
         self.calm("every service swept on activation", |model| checks(model, &services).iter().zip(&before).all(|(now, then)| now.0 > then.0)).await?;
         let after = self.overview_read(|_, model, _| (model.active(), model.cache().limiter().cap(), checks(model, &services)))?;
         if (after.0, after.1) != (true, overview::LIMIT) || after.2.iter().zip(&before).any(|(now, then)| now.1 != then.1) {
             return Err(format!("Coming back to the window probed {:?} after {before:?}", after.2).into());
+        }
+        let before = after.2;
+        self.cx.update(|cx| {
+            if let Some(model) = overview::shared(cx) {
+                let slept = std::time::SystemTime::now() - Duration::from_secs(600);
+                model.update(cx, |overview, cx| overview.tick(Duration::from_secs(60), slept, cx));
+            }
+        })?;
+        self.calm("every service swept after a timer that woke late", |model| {
+            checks(model, &services).iter().zip(&before).all(|(now, then)| now.0 > then.0)
+        })
+        .await?;
+        let after = self.overview_read(|_, model, _| checks(model, &services))?;
+        if after.iter().zip(&before).any(|(now, then)| now.1 != then.1) {
+            return Err(format!("Waking after sleep probed {after:?} after {before:?}").into());
         }
         self.pass();
         self.overview_index(dir, larch, rowan).await
@@ -715,6 +730,12 @@ impl Replay<'_> {
         let index = index_stamp(&spruce)?;
         let porcelain = git(&spruce, &["--no-optional-locks", "status", "--porcelain=v1"])?;
         let head = oid(&spruce, "HEAD")?;
+        self.run_command("tab.new")?;
+        self.until("a tab for the fresh clone", |tab| tab.ui.repo.is_empty() && !tab.ui.repos.open).await?;
+        self.open(&spruce)?;
+        self.until("the fresh clone open in its own tab", |tab| tab.ui.repo == "Spruce").await?;
+        self.run_command("tab.previous")?;
+        self.until("the manager in front again", |tab| tab.ui.repos.open).await?;
         self.action(Action::Repos(repos::Action::UseProjects(base.clone())))?;
         self.until("the fresh clone found", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 1).await?;
         self.until_overview("the fresh clone checked", |_, model, _| model.cache().record(&spruce).is_some_and(|record| record.summary().is_some())).await?;
@@ -722,17 +743,43 @@ impl Replay<'_> {
         self.run_command("repo.refresh")?;
         let started = Instant::now();
         let mut seen = Vec::new();
+        let health = |replay: &mut Self| -> Result<pace::Health> {
+            let health = replay.overview_read(|_, model, _| model.cache().record(&spruce).map(|record| record.health.clone()))?;
+            health.ok_or_else(|| "The fresh clone has no record".into())
+        };
         loop {
             self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
-            let health = self.overview_read(|_, model, _| model.cache().record(&spruce).map(|record| record.health.clone()))?;
-            let Some(health) = health else { return Err("The fresh clone has no record".into()) };
+            let health = health(self)?;
+            if seen.last() != Some(&health.index) {
+                seen.push(health.index);
+            }
+            if health.index == Index::Stale {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(format!("The fresh clone went through {seen:?}, first taking {first:?}, now {health:?}").into());
+            }
+            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
+        self.pause(Duration::from_millis(2_500)).await?;
+        let waiting = health(self)?;
+        if waiting.index != Index::Stale || waiting.refreshes != 0 || index_stamp(&spruce)? != index {
+            return Err(format!("The index was refreshed while a tab had the clone open: {waiting:?}").into());
+        }
+        self.run_command("tab.next")?;
+        self.until("the fresh clone's tab in front", |tab| tab.ui.repo == "Spruce").await?;
+        self.run_command("tab.close")?;
+        self.until("the manager in front after closing the clone", |tab| tab.ui.repos.open).await?;
+        loop {
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            let health = health(self)?;
             if seen.last() != Some(&health.index) {
                 seen.push(health.index);
             }
             if health.refreshes > 0 && health.index == Index::Normal && self.overview_read(|_, model, _| model.settled())? {
                 break;
             }
-            if started.elapsed() > Duration::from_secs(30) {
+            if started.elapsed() > Duration::from_secs(40) {
                 return Err(format!("The fresh clone went through {seen:?}, first taking {first:?}, now {health:?}").into());
             }
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
@@ -752,6 +799,7 @@ impl Replay<'_> {
         }
         git_is(&spruce, &["--no-optional-locks", "status", "--porcelain=v1"], &porcelain)?;
         git_is(&spruce, &["rev-parse", "HEAD"], &format!("{head}\n"))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.remove_recent(&spruce)))?;
         self.set_pace(Pace::default())?;
         self.pass();
         self.overview_lifetime(larch, rowan).await
