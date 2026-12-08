@@ -4,6 +4,7 @@ use crate::{
     repos::{self, Ink, Listed},
     settings::Memory,
 };
+use gpui::ScrollStrategy;
 use std::os::unix::fs::MetadataExt;
 
 const MANY: usize = 30;
@@ -182,7 +183,7 @@ impl Replay<'_> {
             return Err(format!("Alder's row shows {live:?}").into());
         }
         let said = live.detail.join("\n");
-        for line in ["Tracks origin/main. 1 commit ahead and 2 commits behind", "1 staged, 1 unstaged and 1 untracked. A new folder counts once", "1 stash"] {
+        for line in ["Tracks origin/main. 1 commit ahead and 2 commits behind", "1 staged, 1 unstaged and 1 untracked (a new folder counts once)", "1 stash"] {
             if !said.contains(line) {
                 return Err(format!("Alder's tooltip lacks {line:?}: {said}").into());
             }
@@ -204,7 +205,7 @@ impl Replay<'_> {
         })
         .await?;
         let live = self.live(birch)?;
-        if cells(&live) != (Some("Rebasing 1 of 2"), "topic", None, Some("1 conflict"))
+        if cells(&live) != (Some("Rebasing 1/2"), "topic", Some("—"), Some("1 conflict"))
             || live.state.as_ref().map(|(_, ink)| *ink) != Some(Ink::Warn)
             || live.changes.as_ref().map(|(_, ink)| *ink) != Some(Ink::Bad)
             || live.detail.first().map(String::as_str) != Some("Rebasing topic, stopped at step 1 of 2")
@@ -212,7 +213,7 @@ impl Replay<'_> {
             return Err(format!("Birch's row shows {live:?}").into());
         }
         let live = self.live(hazel)?;
-        if cells(&live) != (None, "Detached at v1.0", None, Some("Clean")) {
+        if cells(&live) != (None, "Detached at v1.0", Some("—"), Some("Clean")) {
             return Err(format!("Hazel's row shows {live:?}").into());
         }
         if !birch.join(".git/rebase-merge").is_dir() {
@@ -236,7 +237,7 @@ impl Replay<'_> {
         })
         .await?;
         let live = self.live(&gone)?;
-        if cells(&live) != (None, "No longer there", None, None) || live.detail.first().map(String::as_str) != Some("Nothing is there any more.") {
+        if cells(&live) != (None, "No longer there", None, None) || live.detail.first().map(String::as_str) != Some(repos::GONE) {
             return Err(format!("The missing folder's row shows {live:?}").into());
         }
         let after = self.overview_read(|_, model, _| (model.cache().processes(), model.cache().record(&gone).is_none()))?;
@@ -336,6 +337,13 @@ impl Replay<'_> {
         self.pass();
 
         self.start("OVW07");
+        let lines = self.tab.read_with(self.cx, |tab, cx| {
+            let rows = repos::rows(&tab.ui, cx);
+            let mut sections: Vec<&repos::Section> = rows.iter().map(|row| &row.section).collect();
+            sections.dedup();
+            rows.len() + sections.len()
+        })?;
+        self.tab.read_with(self.cx, |tab, _| tab.ui.repos.scroll().scroll_to_item(lines - 1, ScrollStrategy::Bottom))?;
         self.action(Action::Repos(repos::Action::Open))?;
         let mut busiest = 0;
         let started = Instant::now();
@@ -365,17 +373,83 @@ impl Replay<'_> {
         if busiest > overview::LIMIT || peak > overview::LIMIT {
             return Err(format!("{busiest} checks ran at once, {peak} at the busiest").into());
         }
-        let (seen, hidden) = (&order[..8], &order[20..]);
+        let (hidden, seen) = (&order[..10], &order[MANY - 8..]);
         if order.len() != MANY || seen.iter().any(|first| hidden.iter().any(|later| first > later)) {
-            return Err(format!("The services were checked in the order {order:?}").into());
+            return Err(format!("The services were checked in the order {order:?}, scrolled to the end").into());
         }
         let live = self.live(&paths[MANY - 1])?;
-        if cells(&live) != (None, "main", None, Some("Clean")) {
+        if cells(&live) != (None, "main", Some("No upstream"), Some("Clean")) || live.sync.as_ref().map(|(_, ink)| *ink) != Some(Ink::Quiet) {
             return Err(format!("The last service shows {live:?}").into());
         }
+        self.tab.read_with(self.cx, |tab, _| tab.ui.repos.scroll().scroll_to_item(0, ScrollStrategy::Top))?;
         self.action(Action::Repos(repos::Action::ForgetProjects))?;
         self.action(Action::Repos(repos::Action::Close))?;
         self.until("the manager closed at the end", |tab| !tab.ui.repos.open).await?;
+        self.pass();
+        self.overview_refresh(dir, &many).await
+    }
+
+    async fn overview_refresh(&mut self, dir: &Path, many: &Path) -> Result<()> {
+        self.start("OVW08");
+        let base = dir.join("overview/fresh");
+        let origins = dir.join("overview/fresh-origins");
+        fs::create_dir_all(&base)?;
+        fs::create_dir_all(&origins)?;
+        let base = fs::canonicalize(&base)?;
+        let empty = origins.join("Fir.git");
+        git(&origins, &["init", "-q", "--bare", "-b", "main", &text(&empty)?])?;
+        let fir = base.join("Fir");
+        git(&base, &["clone", "-q", &text(&empty)?, &text(&fir)?])?;
+        let gum = init(&base, "Gum")?;
+        record(&gum, "trail.txt", TRAIL, "Plant Gum")?;
+        let listed = [fir.clone(), gum.clone()];
+        self.action(Action::Repos(repos::Action::Open))?;
+        self.action(Action::Repos(repos::Action::UseProjects(base.clone())))?;
+        self.until("the new folder searched", |tab| tab.ui.repos.open && !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 2).await?;
+        self.until_overview("Fir and Gum checked", |_, model, _| {
+            listed.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()))
+        })
+        .await?;
+        let live = self.live(&fir)?;
+        let tracks = live.detail.iter().any(|line| line.starts_with("Tracks origin/") && line.ends_with(". Nothing is committed here yet"));
+        if !live.branch.0.ends_with(", no commits yet")
+            || live.sync != Some(("—".to_owned(), Ink::Quiet))
+            || live.changes.as_ref().map(|(text, _)| text.as_str()) != Some("Clean")
+            || !tracks
+        {
+            return Err(format!("The clone of an empty repository shows {live:?}").into());
+        }
+        let live = self.live(&gum)?;
+        if cells(&live) != (None, "main", Some("No upstream"), Some("Clean")) || !live.detail.iter().any(|line| line == "On branch main") {
+            return Err(format!("Gum's row shows {live:?}").into());
+        }
+        fs::write(gum.join("trail.txt"), WAYPOINT)?;
+        let before = self.reopen_manager(&listed).await?;
+        let after = self.overview_read(|_, model, _| checks(model, &listed))?;
+        if after.iter().zip(&before).any(|(now, then)| now.1 != then.1) || cells(&self.live(&gum)?).3 != Some("Clean") {
+            return Err(format!("Reopening probed {after:?} after {before:?}, so the cached rows were not used").into());
+        }
+        self.run_command("repo.refresh")?;
+        self.until_overview("Gum checked again after Refresh", |_, model, _| {
+            model.cache().pending() == 0
+                && checks(model, &listed).iter().zip(&after).all(|(now, then)| now.1 == then.1 + 1)
+        })
+        .await?;
+        let live = self.live(&gum)?;
+        if cells(&live) != (None, "main", Some("No upstream"), Some("1 changed")) {
+            return Err(format!("After Refresh Gum's row shows {live:?}").into());
+        }
+        let recorded: Vec<String> = crate::activity::entries()
+            .iter()
+            .filter(|entry| entry.dir.starts_with(&base) || entry.dir.starts_with(many))
+            .map(|entry| entry.command_line())
+            .collect();
+        if !recorded.is_empty() {
+            return Err(format!("Checking the rows was recorded in the activity log: {recorded:?}").into());
+        }
+        self.action(Action::Repos(repos::Action::ForgetProjects))?;
+        self.action(Action::Repos(repos::Action::Close))?;
+        self.until("the manager closed after Refresh", |tab| !tab.ui.repos.open).await?;
         self.pass();
         Ok(())
     }

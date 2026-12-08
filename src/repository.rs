@@ -563,7 +563,15 @@ impl Repository {
         Self::open_with_engine(path, Engine::installed(git)?)
     }
 
+    pub(crate) fn open_unrecorded(path: &Path, deadline: std::time::Instant) -> Result<Self> {
+        Self::open_through(path, Engine::bundled()?, &|command| unrecorded(command, deadline))
+    }
+
     fn open_with_engine(path: &Path, engine: Engine) -> Result<Self> {
+        Self::open_through(path, engine, &|command| checked(command))
+    }
+
+    fn open_through(path: &Path, engine: Engine, execute: &dyn Fn(&mut Command) -> Result<Vec<u8>>) -> Result<Self> {
         let directory = if path.is_file() {
             path.parent().unwrap_or(path)
         } else {
@@ -571,7 +579,7 @@ impl Repository {
         };
         let running = chosen_engine().unwrap_or_else(|| engine.clone());
         let query = |flags: &[&str]| -> Result<Vec<u8>> {
-            checked(
+            execute(
                 running
                     .command(directory)
                     .args(["--no-optional-locks", "rev-parse", "--path-format=absolute"])
@@ -1733,8 +1741,92 @@ pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
     successful(run(command).map_err(|e| format!("Run bundled Git: {e}"))?)
 }
 
-pub(crate) fn unrecorded(command: &mut Command) -> Result<Vec<u8>> {
-    successful(command.output().map_err(|e| format!("Run bundled Git: {e}"))?)
+pub(crate) const UNANSWERED: &str = "Git did not answer in time, so it was stopped.";
+
+pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) -> Result<Vec<u8>> {
+    use std::{
+        fs::File,
+        os::{
+            fd::{AsRawFd, OwnedFd},
+            unix::process::CommandExt,
+        },
+        time::{Duration, Instant},
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Run bundled Git: {e}"))?;
+    let group = child.id() as libc::pid_t;
+    let mut pipes = [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)].map(|pipe| pipe.map(File::from));
+    for pipe in pipes.iter().flatten() {
+        let fd = pipe.as_raw_fd();
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+    }
+    let mut said = [Vec::new(), Vec::new()];
+    let mut buffer = [0; 16 * 1024];
+    let mut late = false;
+    while pipes.iter().any(Option::is_some) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            late = true;
+            break;
+        }
+        let mut polled = pipes.each_ref().map(|pipe| libc::pollfd {
+            fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let wait = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, wait) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            late = true;
+            break;
+        }
+        for (index, poll) in polled.iter().enumerate() {
+            let Some(pipe) = pipes[index].as_mut().filter(|_| poll.revents != 0) else { continue };
+            let ended = loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => break true,
+                    Ok(read) => said[index].extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break false,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break true,
+                }
+            };
+            if ended {
+                pipes[index] = None;
+            }
+        }
+    }
+    let mut pause = Duration::from_micros(100);
+    let status = match late {
+        true => None,
+        false => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(5));
+                }
+                _ => break None,
+            }
+        },
+    };
+    let Some(status) = status else {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let reaped = Instant::now() + Duration::from_secs(1);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < reaped {
+            thread::sleep(Duration::from_millis(5));
+        }
+        return Err(UNANSWERED.to_owned());
+    };
+    let [stdout, stderr] = said;
+    successful(Output { status, stdout, stderr })
 }
 
 pub(crate) fn run(command: &mut Command) -> std::io::Result<Output> {

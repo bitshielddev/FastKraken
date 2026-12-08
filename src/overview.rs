@@ -16,12 +16,15 @@ use std::{
 
 pub(crate) const LIMIT: usize = 3;
 pub(crate) const STALE: Duration = Duration::from_secs(10 * 60);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
+const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     Missing,
     Unopenable(String),
     Failed(String),
+    Unanswered,
     Ready(Summary),
 }
 
@@ -40,6 +43,8 @@ pub(crate) struct Record {
     queued: bool,
     flying: bool,
     again: bool,
+    forced: bool,
+    stuck: bool,
 }
 
 impl Record {
@@ -104,24 +109,33 @@ struct Checked {
     probed: bool,
 }
 
-fn same_folder(path: &Path, repo: &Repository) -> bool {
-    fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == repo.opened_identity()[0])
+fn same_repository(path: &Path, repo: &Repository) -> bool {
+    let identity = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    let [root, git_dir, common_dir] = repo.opened_identity();
+    identity(path) == Some(root) && identity(repo.git_dir()) == Some(git_dir) && identity(repo.common_dir()) == Some(common_dir)
 }
 
-fn check(path: &Path, known: Known, now: Instant, open: impl FnOnce(&Path) -> Result<Repository, String>) -> Checked {
+fn check(
+    path: &Path,
+    known: Known,
+    now: Instant,
+    deadline: Instant,
+    open: impl FnOnce(&Path) -> Result<Repository, String>,
+) -> Checked {
     let mut checked = Checked::default();
     if !path.is_dir() {
         checked.state = Some(State::Missing);
         return checked;
     }
-    let repo = match known.repo.filter(|repo| same_folder(path, repo)) {
+    let late = || Instant::now() >= deadline;
+    let repo = match known.repo.filter(|repo| same_repository(path, repo)) {
         Some(repo) => repo,
         None => {
             checked.processes += 1;
             match open(path) {
                 Ok(repo) => repo,
                 Err(error) => {
-                    checked.state = Some(State::Unopenable(error));
+                    checked.state = Some(if late() { State::Unanswered } else { State::Unopenable(error) });
                     return checked;
                 }
             }
@@ -137,17 +151,17 @@ fn check(path: &Path, known: Known, now: Instant, open: impl FnOnce(&Path) -> Re
         return checked;
     }
     checked.probed = true;
-    match probe::run(&repo, known.summary.as_ref()) {
+    match probe::run(&repo, known.summary.as_ref(), deadline) {
         Ok(probed) => {
             checked.processes += probed.processes;
             checked.took = Some(probed.took);
             let upstream = probed.summary.upstream.as_deref();
-            checked.fingerprint = Some(if upstream == hint.as_deref() { before } else { Fingerprint::read(&repo, upstream) });
+            checked.fingerprint = Some(if upstream == hint.as_deref() { before } else { before.tracking(&repo, upstream) });
             checked.state = Some(State::Ready(probed.summary));
         }
         Err(error) => {
             checked.processes += 1;
-            checked.state = Some(State::Failed(error));
+            checked.state = Some(if late() { State::Unanswered } else { State::Failed(error) });
         }
     }
     checked.repo = Some(repo);
@@ -190,7 +204,7 @@ impl Cache {
         let mut front = Vec::new();
         for path in paths {
             let record = self.records.entry(path.clone()).or_default();
-            if record.flying || record.seen == Some(showing) {
+            if record.flying || record.stuck || record.seen == Some(showing) {
                 continue;
             }
             if first {
@@ -220,7 +234,20 @@ impl Cache {
         }
     }
 
-    fn next(&mut self) -> Option<(PathBuf, Known)> {
+    fn force(&mut self, paths: Vec<PathBuf>) {
+        for path in &paths {
+            let record = self.records.entry(path.clone()).or_default();
+            record.forced = true;
+            if record.flying {
+                record.again = true;
+            } else {
+                record.seen = None;
+            }
+        }
+        self.want(paths, false);
+    }
+
+    fn next(&mut self) -> Option<(PathBuf, Known, u64)> {
         if self.queue.is_empty() || !self.limiter.take() {
             return None;
         }
@@ -234,16 +261,22 @@ impl Cache {
             repo: record.repo.clone(),
             fingerprint: record.fingerprint.clone(),
             summary: record.summary().cloned(),
-            probed: record.probed,
+            probed: record.probed.filter(|_| !record.forced),
         };
-        Some((path, known))
+        record.forced = false;
+        Some((path, known, self.turns))
     }
 
     fn land(&mut self, path: &Path, checked: Checked, now: Instant) {
-        self.limiter.give();
         self.processes += checked.processes as u64;
         let showing = self.showing;
-        let Some(record) = self.records.get_mut(path) else { return };
+        let Some(record) = self.records.get_mut(path) else {
+            self.limiter.give();
+            return;
+        };
+        if !std::mem::take(&mut record.stuck) {
+            self.limiter.give();
+        }
         record.flying = false;
         record.seen = Some(showing);
         record.checks += 1;
@@ -265,6 +298,21 @@ impl Cache {
         }
     }
 
+    fn expire(&mut self, path: &Path, turn: u64) -> bool {
+        let showing = self.showing;
+        let Some(record) = self.records.get_mut(path) else { return false };
+        if !record.flying || record.stuck || record.turn != turn {
+            return false;
+        }
+        record.flying = false;
+        record.stuck = true;
+        record.again = false;
+        record.seen = Some(showing);
+        record.state = Some(State::Unanswered);
+        self.limiter.give();
+        true
+    }
+
     fn clear(&mut self) {
         for path in self.queue.drain(..) {
             if let Some(record) = self.records.get_mut(&path) {
@@ -278,6 +326,7 @@ impl Cache {
 pub(crate) struct Overview {
     cache: Cache,
     viewers: Vec<Weak<()>>,
+    pumping: bool,
 }
 
 struct Shared(Entity<Overview>);
@@ -314,12 +363,23 @@ pub(crate) fn view<T: 'static>(cx: &mut Context<T>) -> Viewer {
 }
 
 pub(crate) fn want(paths: Vec<PathBuf>, first: bool, cx: &mut App) {
-    if paths.is_empty() {
-        return;
+    let model = model(cx);
+    let idle = model.update(cx, |overview, _| {
+        if !paths.is_empty() {
+            overview.cache.want(paths, first);
+        }
+        !std::mem::replace(&mut overview.pumping, true)
+    });
+    if idle {
+        cx.defer(move |cx| model.update(cx, |overview, cx| overview.pump(cx)));
     }
-    model(cx).update(cx, |overview, cx| {
-        overview.cache.want(paths, first);
-        overview.pump(cx);
+}
+
+pub(crate) fn force(paths: Vec<PathBuf>, cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        overview.cache.force(paths);
+        cx.notify();
     });
 }
 
@@ -338,22 +398,36 @@ impl Overview {
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
+        self.pumping = false;
         self.viewers.retain(|viewer| viewer.strong_count() > 0);
         if self.viewers.is_empty() {
             self.cache.clear();
             return;
         }
-        while let Some((path, known)) = self.cache.next() {
+        while let Some((path, known, turn)) = self.cache.next() {
+            let deadline = Instant::now() + DEADLINE;
             let looked = path.clone();
-            let task = cx
-                .background_executor()
-                .spawn(async move { check(&looked, known, Instant::now(), crate::repos::opened) });
+            let task = cx.background_executor().spawn(async move {
+                check(&looked, known, Instant::now(), deadline, |path| crate::repos::opened_quietly(path, deadline))
+            });
+            let landing = path.clone();
             cx.spawn(async move |overview, cx| {
                 let checked = task.await;
                 let _ = overview.update(cx, |overview, cx| {
-                    overview.cache.land(&path, checked, Instant::now());
+                    overview.cache.land(&landing, checked, Instant::now());
                     overview.pump(cx);
                     cx.notify();
+                });
+            })
+            .detach();
+            let timer = cx.background_executor().timer(DEADLINE + GRACE);
+            cx.spawn(async move |overview, cx| {
+                timer.await;
+                let _ = overview.update(cx, |overview, cx| {
+                    if overview.cache.expire(&path, turn) {
+                        overview.pump(cx);
+                        cx.notify();
+                    }
                 });
             })
             .detach();
@@ -363,7 +437,7 @@ impl Overview {
 
 impl Operation {
     pub(crate) fn title(&self) -> String {
-        let step = self.step.map(|(at, of)| format!(" {at} of {of}")).unwrap_or_default();
+        let step = self.step.map(|(at, of)| format!(" {at}/{of}")).unwrap_or_default();
         match self.kind {
             Kind::Rebase => format!("Rebasing{step}"),
             Kind::Patches => format!("Applying patches{step}"),
@@ -399,20 +473,39 @@ impl Summary {
         }
     }
 
-    pub(crate) fn sync(&self) -> Option<String> {
-        self.upstream.as_ref()?;
+    pub(crate) fn checked_out(&self) -> Option<String> {
+        if self.operation.as_ref().is_some_and(|operation| operation.branch.is_some()) {
+            return None;
+        }
+        Some(match &self.place {
+            Place::Branch(name) => format!("On branch {name}"),
+            Place::Unborn(name) => format!("On branch {name}, with no commits yet"),
+            Place::Detached(_) => self.branch(),
+        })
+    }
+
+    pub(crate) fn gone(&self) -> bool {
+        self.upstream.is_some() && self.sync.is_none() && !matches!(self.place, Place::Unborn(_))
+    }
+
+    pub(crate) fn sync(&self) -> String {
         match self.sync {
-            None => Some("Upstream gone".to_owned()),
-            Some((0, 0)) => None,
-            Some((ahead, 0)) => Some(format!("↑{ahead}")),
-            Some((0, behind)) => Some(format!("↓{behind}")),
-            Some((ahead, behind)) => Some(format!("↑{ahead} ↓{behind}")),
+            Some((0, 0)) => "Up to date".to_owned(),
+            Some((ahead, 0)) => format!("↑{ahead}"),
+            Some((0, behind)) => format!("↓{behind}"),
+            Some((ahead, behind)) => format!("↑{ahead} ↓{behind}"),
+            None if self.gone() => "Upstream gone".to_owned(),
+            None if self.upstream.is_none() && !matches!(self.place, Place::Detached(_)) => "No upstream".to_owned(),
+            None => "—".to_owned(),
         }
     }
 
     pub(crate) fn tracking(&self) -> String {
+        if let (Place::Unborn(_), Some(upstream)) = (&self.place, &self.upstream) {
+            return format!("Tracks {upstream}. Nothing is committed here yet");
+        }
         let (ahead, behind) = self.sync.unwrap_or_default();
-        crate::tracking::sentence(self.upstream.as_deref(), self.sync.is_none(), ahead, behind)
+        crate::tracking::sentence(self.upstream.as_deref(), self.gone(), ahead, behind)
     }
 
     pub(crate) fn changed(&self) -> String {
@@ -443,7 +536,7 @@ impl Summary {
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
         };
         if changes.untracked > 0 {
-            said.push_str(". A new folder counts once");
+            said.push_str(" (a new folder counts once)");
         }
         said
     }
@@ -467,6 +560,7 @@ impl Summary {
         if let Some(operation) = &self.operation {
             lines.push(operation.sentence());
         }
+        lines.extend(self.checked_out());
         if !matches!(self.place, Place::Detached(_)) || self.upstream.is_some() {
             lines.push(self.tracking());
         }
@@ -501,7 +595,11 @@ mod tests {
     }
 
     fn started(cache: &mut Cache) -> Vec<PathBuf> {
-        std::iter::from_fn(|| cache.next().map(|(path, _)| path)).collect()
+        std::iter::from_fn(|| cache.next().map(|(path, _, _)| path)).collect()
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + DEADLINE
     }
 
     #[test]
@@ -534,7 +632,7 @@ mod tests {
         let mut cache = Cache::default();
         cache.show();
         cache.want(paths(&["/a"]), false);
-        let (path, _) = cache.next().unwrap();
+        let (path, _, _) = cache.next().unwrap();
         cache.refresh(&path);
         cache.land(&path, Checked { state: Some(State::Missing), processes: 2, ..Checked::default() }, Instant::now());
         assert_eq!(cache.processes(), 2);
@@ -564,7 +662,7 @@ mod tests {
     }
 
     fn checked_now(f: &Fixture, record: &mut Record, at: Instant) -> usize {
-        let checked = check(&f.dir, known(Some(record)), at, |_| Ok(f.repo.clone()));
+        let checked = check(&f.dir, known(Some(record)), at, soon(), |_| Ok(f.repo.clone()));
         let processes = checked.processes;
         let mut cache = Cache::default();
         cache.records.insert(f.dir.clone(), std::mem::take(record));
@@ -595,33 +693,115 @@ mod tests {
         assert_eq!(checked_now(&f, &mut record, now + STALE), 1);
         assert_eq!(record.probes, 4);
         let other = Fixture::new();
-        let elsewhere = check(&other.dir, known(Some(&record)), now, |_| Err("Not a repository".into()));
+        let elsewhere = check(&other.dir, known(Some(&record)), now, soon(), |_| Err("Not a repository".into()));
         assert_eq!((elsewhere.processes, elsewhere.state), (1, Some(State::Unopenable("Not a repository".into()))));
-        let gone = check(&f.dir.join("gone"), known(Some(&record)), now, |_| unreachable!());
+        let gone = check(&f.dir.join("gone"), known(Some(&record)), now, soon(), |_| unreachable!());
         assert_eq!((gone.processes, gone.state), (0, Some(State::Missing)));
+    }
+
+    #[test]
+    fn a_forced_check_sees_edited_files_and_a_lost_git_folder_reopens_the_repository() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "Start"]);
+        let mut record = Record::default();
+        let now = Instant::now();
+        assert_eq!(checked_now(&f, &mut record, now), 3);
+        fs::write(f.dir.join("draft.txt"), "draft\n").unwrap();
+        assert_eq!(checked_now(&f, &mut record, now), 0);
+        assert_eq!(record.summary().map(Summary::changed).as_deref(), Some("Clean"));
+        let mut cache = Cache::default();
+        cache.records.insert(f.dir.clone(), record);
+        cache.show();
+        cache.force(vec![f.dir.clone()]);
+        let (path, forced, _) = cache.next().unwrap();
+        assert!(forced.probed.is_none());
+        let checked = check(&path, forced, now, soon(), |_| unreachable!());
+        assert_eq!(checked.processes, 1);
+        cache.land(&path, checked, now);
+        assert_eq!(cache.record(&path).and_then(Record::summary).map(|summary| summary.changes.untracked), Some(1));
+        assert_eq!(started(&mut cache), Vec::<PathBuf>::new());
+
+        let inner = f.dir.join("inner");
+        fs::create_dir(&inner).unwrap();
+        let named = ["-c", "user.name=Cedar", "-c", "user.email=cedar@example.invalid"];
+        f.git(&["-C", inner.to_str().unwrap(), "init", "-q", "-b", "trunk"]);
+        f.git(&[&named[..], &["-C", inner.to_str().unwrap(), "commit", "--allow-empty", "-qm", "Inner"]].concat());
+        let open = |path: &Path| {
+            let repo = f.open(path);
+            crate::repos::own_root(&repo, path).map(|_| repo)
+        };
+        let first = check(&inner, known(None), now, soon(), open);
+        let repo = first.repo.clone();
+        assert_eq!(first.state.as_ref().and_then(|state| match state {
+            State::Ready(summary) => Some(summary.branch()),
+            _ => None,
+        }), Some("trunk".to_owned()));
+        fs::remove_dir_all(inner.join(".git")).unwrap();
+        let stale = Known { repo, fingerprint: first.fingerprint, summary: None, probed: Some(now) };
+        let after = check(&inner, stale, now, soon(), open);
+        assert_eq!(after.processes, 1);
+        assert!(matches!(after.state, Some(State::Unopenable(ref error)) if error.contains("not a repository of its own")), "{:?}", after.state);
+    }
+
+    #[test]
+    fn a_check_that_never_answers_gives_its_place_back_once_and_waits_until_it_lands() {
+        let mut cache = Cache::default();
+        cache.show();
+        cache.want(paths(&["/a", "/b", "/c", "/d"]), false);
+        let first: Vec<(PathBuf, u64)> = std::iter::from_fn(|| cache.next().map(|(path, _, turn)| (path, turn))).collect();
+        assert_eq!(first.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), paths(&["/a", "/b", "/c"]));
+        let (a, turn) = first[0].clone();
+        assert!(!cache.expire(&a, turn + 10));
+        assert!(cache.expire(&a, turn));
+        assert!(!cache.expire(&a, turn));
+        assert_eq!(cache.record(&a).and_then(|record| record.state.clone()), Some(State::Unanswered));
+        assert_eq!(cache.limiter().running(), 2);
+        assert_eq!(started(&mut cache), paths(&["/d"]));
+        for done in ["/b", "/c"] {
+            cache.land(Path::new(done), Checked::default(), Instant::now());
+        }
+        cache.show();
+        cache.want(paths(&["/a", "/b"]), true);
+        cache.force(paths(&["/a"]));
+        assert_eq!(started(&mut cache), paths(&["/b"]));
+        assert_eq!(cache.limiter().running(), 2);
+        cache.land(&a, Checked { state: Some(State::Missing), ..Checked::default() }, Instant::now());
+        assert_eq!(cache.limiter().running(), 2);
+        assert_eq!(cache.record(&a).and_then(|record| record.state.clone()), Some(State::Missing));
+        cache.show();
+        cache.want(paths(&["/a"]), true);
+        assert_eq!(started(&mut cache), paths(&["/a"]));
+        assert_eq!(cache.limiter().peak(), LIMIT);
     }
 
     #[test]
     fn the_row_texts_name_the_branch_sync_changes_and_operation() {
         let mut shown = summary();
-        assert_eq!((shown.branch(), shown.sync(), shown.changed()), ("main".to_owned(), None, "Clean".to_owned()));
+        assert_eq!((shown.branch(), shown.sync(), shown.changed()), ("main".to_owned(), "Up to date".to_owned(), "Clean".to_owned()));
         assert_eq!(shown.tracking(), "Tracks origin/main, and matches it");
+        assert_eq!(shown.detail(0)[..2], ["On branch main".to_owned(), "Tracks origin/main, and matches it".to_owned()]);
         shown.sync = Some((2, 0));
-        assert_eq!(shown.sync().as_deref(), Some("↑2"));
+        assert_eq!(shown.sync(), "↑2");
         shown.sync = Some((1, 3));
-        assert_eq!(shown.sync().as_deref(), Some("↑1 ↓3"));
+        assert_eq!(shown.sync(), "↑1 ↓3");
         assert_eq!(shown.tracking(), "Tracks origin/main. 1 commit ahead and 3 commits behind");
         shown.sync = None;
-        assert_eq!(shown.sync().as_deref(), Some("Upstream gone"));
+        assert!(shown.gone());
+        assert_eq!(shown.sync(), "Upstream gone");
+        shown.place = Place::Unborn("main".into());
+        assert!(!shown.gone());
+        assert_eq!((shown.sync(), shown.tracking()), ("—".to_owned(), "Tracks origin/main. Nothing is committed here yet".to_owned()));
         shown.upstream = None;
-        assert_eq!((shown.sync(), shown.tracking()), (None, "Tracks no remote branch".to_owned()));
+        assert_eq!((shown.sync(), shown.tracking()), ("No upstream".to_owned(), "Tracks no remote branch".to_owned()));
+        shown.place = Place::Branch("main".into());
+        assert_eq!(shown.sync(), "No upstream");
         shown.changes = Changes { staged: 1, unstaged: 2, untracked: 1, conflicted: 0, paths: 4 };
         assert_eq!(shown.changed(), "4 changed");
-        assert_eq!(shown.changes(), "1 staged, 2 unstaged and 1 untracked. A new folder counts once");
+        assert_eq!(shown.changes(), "1 staged, 2 unstaged and 1 untracked (a new folder counts once)");
         shown.changes.conflicted = 2;
         assert_eq!(shown.changed(), "2 conflicts");
         shown.place = Place::Detached(None);
-        assert_eq!(shown.branch(), "Detached at 12345678");
+        assert_eq!((shown.branch(), shown.sync()), ("Detached at 12345678".to_owned(), "—".to_owned()));
         shown.place = Place::Detached(Some("v2.3.0".into()));
         assert_eq!(shown.branch(), "Detached at v2.3.0");
         shown.place = Place::Unborn("main".into());
@@ -629,8 +809,9 @@ mod tests {
         shown.place = Place::Detached(None);
         shown.operation = Some(Operation { kind: Kind::Rebase, branch: Some("fix/token-expiry".into()), step: Some((2, 5)) });
         assert_eq!(shown.branch(), "fix/token-expiry");
+        assert_eq!(shown.checked_out(), None);
         let operation = shown.operation.clone().unwrap();
-        assert_eq!(operation.title(), "Rebasing 2 of 5");
+        assert_eq!(operation.title(), "Rebasing 2/5");
         assert_eq!(operation.sentence(), "Rebasing fix/token-expiry, stopped at step 2 of 5");
         let merge = Operation { kind: Kind::Merge, branch: None, step: None };
         assert_eq!((merge.title(), merge.sentence()), ("Merging".to_owned(), "A merge is in progress".to_owned()));

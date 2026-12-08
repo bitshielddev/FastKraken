@@ -54,7 +54,7 @@ const SECOND_WAVE: &[&str] = &[
     "EXT10", "EXT11", "EXT12",
 ];
 
-const OVERVIEW: &[&str] = &["OVW01", "OVW02", "OVW03", "OVW04", "OVW05", "OVW06", "OVW07"];
+const OVERVIEW: &[&str] = &["OVW01", "OVW02", "OVW03", "OVW04", "OVW05", "OVW06", "OVW07", "OVW08"];
 
 const GAP_WAVES: &[(u8, &[&str])] =
     &[

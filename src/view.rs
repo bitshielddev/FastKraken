@@ -398,9 +398,15 @@ pub(crate) const COMMANDS: &[crate::commands::Command] = {
             Group::Repository,
             |_, _| "Refresh".into(),
             |ui, target, _| {
-                if on_repo(ui, target) { Availability::unless(busy(ui)) } else { Availability::Hidden }
+                if on_repo(ui, target) {
+                    Availability::unless(busy(ui))
+                } else if *target == Target::Repo && crate::repos::managing(ui) {
+                    Availability::Enabled
+                } else {
+                    Availability::Hidden
+                }
             },
-            |_, _| Some(Action::Refresh),
+            |ui, _| Some(if crate::repos::managing(ui) { Action::Repos(crate::repos::Action::Refresh) } else { Action::Refresh }),
         )
         .words(&["reload", "rescan"])
         .icon("fetch")

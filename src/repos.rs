@@ -29,7 +29,7 @@ const FOUND_LIMIT: usize = 400;
 const VISITED_LIMIT: usize = 20_000;
 const ROW: f32 = 34.;
 const LIST_HEIGHT: f32 = 420.;
-const WIDTH: f32 = 920.;
+const WIDTH: f32 = 960.;
 pub(crate) const HEADING: &str = "Repositories";
 pub(crate) const BUSY: &str = "Wait for the repositories being fetched or pulled to finish, or stop them";
 
@@ -127,6 +127,7 @@ pub(crate) enum Action {
     UseProjects(PathBuf),
     ForgetProjects,
     Rescan,
+    Refresh,
     Run(Kind),
     Stop,
     Rename(PathBuf),
@@ -228,6 +229,10 @@ impl State {
         self.batch.as_ref()
     }
 
+    pub(crate) fn scroll(&self) -> &UniformListScrollHandle {
+        &self.scroll
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.batch.as_ref().is_some_and(|batch| !batch.finished())
     }
@@ -289,6 +294,10 @@ pub(crate) fn listed(memory: &Memory, found: &[PathBuf], open: &[PathBuf], exist
     rows
 }
 
+pub(crate) fn managing(ui: &Ui) -> bool {
+    ui.repo.is_empty() && ui.opening.is_none() && ui.repos.open
+}
+
 pub(crate) fn rows(ui: &Ui, cx: &App) -> Vec<Listed> {
     let Some(memory) = settings::memory(cx) else { return Vec::new() };
     listed(memory, &ui.repos.found, &tabs::open_roots(cx), Path::exists)
@@ -344,7 +353,7 @@ fn walk(folder: &Path, depth: usize, found: &mut Vec<PathBuf>, visited: &mut usi
 }
 
 pub(crate) fn own_root(repo: &Repository, path: &Path) -> Result<(), String> {
-    let wanted = fs::canonicalize(path).map_err(|_| "The folder is no longer there.".to_owned())?;
+    let wanted = fs::canonicalize(path).map_err(|_| GONE.to_owned())?;
     let root = fs::canonicalize(&repo.root).unwrap_or_else(|_| repo.root.clone());
     if root != wanted {
         return Err(format!("The folder is now inside {}, not a repository of its own.", repo.root.display()));
@@ -352,13 +361,23 @@ pub(crate) fn own_root(repo: &Repository, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn opened(path: &Path) -> Result<Repository, String> {
+pub(crate) const GONE: &str = "The folder is no longer there.";
+
+fn opened_with(path: &Path, open: impl FnOnce(&Path) -> Result<Repository, String>) -> Result<Repository, String> {
     if !path.is_dir() {
-        return Err("The folder is no longer there.".into());
+        return Err(GONE.into());
     }
-    let repo = Repository::open(path).map_err(|error| format!("It is not a Git repository FastKraken can open: {error}"))?;
+    let repo = open(path).map_err(|error| format!("It is not a Git repository FastKraken can open: {error}"))?;
     own_root(&repo, path)?;
     Ok(repo)
+}
+
+pub(crate) fn opened(path: &Path) -> Result<Repository, String> {
+    opened_with(path, Repository::open)
+}
+
+pub(crate) fn opened_quietly(path: &Path, deadline: std::time::Instant) -> Result<Repository, String> {
+    opened_with(path, |path| Repository::open_unrecorded(path, deadline))
 }
 
 pub(crate) fn fetch_repository(repo: &Repository, prune: bool) -> Result<String, String> {
@@ -590,6 +609,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 start_scan(tab, folder, cx);
             }
         }
+        Action::Refresh if tab.ui.repos.open => {
+            let paths = rows(&tab.ui, cx).into_iter().filter(|row| !row.missing).map(|row| row.path).collect();
+            overview::force(paths, cx);
+        }
+        Action::Refresh => {}
         Action::Run(kind) => run(tab, kind, cx),
         Action::Stop => {
             if let Some(batch) = tab.ui.repos.batch.as_mut().filter(|batch| !batch.finished()) {
@@ -771,6 +795,10 @@ pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option
     match record.and_then(|record| record.state.as_ref()) {
         _ if row.missing => live.branch = ("No longer there".to_owned(), Ink::Quiet),
         Some(overview::State::Missing) => live.branch = ("No longer there".to_owned(), Ink::Quiet),
+        Some(overview::State::Unanswered) => {
+            live.branch = ("Not answering".to_owned(), Ink::Warn);
+            live.detail.push(format!("Git did not answer within {} seconds, so the check was stopped.", overview::DEADLINE.as_secs()));
+        }
         Some(overview::State::Unopenable(error)) => {
             live.branch = ("Not a repository".to_owned(), Ink::Bad);
             live.detail.push(error.clone());
@@ -782,8 +810,12 @@ pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option
         Some(overview::State::Ready(summary)) => {
             live.state = summary.operation.as_ref().map(|operation| (operation.title(), Ink::Warn));
             live.branch = (summary.branch(), Ink::Plain);
-            let gone = summary.sync.is_none();
-            live.sync = summary.sync().map(|text| (text, if gone { Ink::Warn } else { Ink::Plain }));
+            let ink = match summary.sync {
+                _ if summary.gone() => Ink::Warn,
+                Some((ahead, behind)) if ahead + behind > 0 => Ink::Plain,
+                _ => Ink::Quiet,
+            };
+            live.sync = Some((summary.sync(), ink));
             let ink = match summary.changes {
                 changes if changes.conflicted > 0 => Ink::Bad,
                 changes if changes.paths == 0 => Ink::Quiet,
@@ -795,7 +827,7 @@ pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option
         None => {}
     }
     if row.missing || matches!(record.and_then(|record| record.state.as_ref()), Some(overview::State::Missing)) {
-        live.detail.insert(0, "Nothing is there any more.".to_owned());
+        live.detail.insert(0, GONE.to_owned());
     } else if let Some(fetched) = record.and_then(|record| record.fetched) {
         live.detail.push(crate::autofetch::last_fetched(Some(fetched), now));
     }
@@ -842,6 +874,13 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .gap_2()
         .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(HEADING))
         .child(kit::grow())
+        .child(
+            kit::btn("repos-refresh", "Refresh")
+                .ghost()
+                .hint("⌘R")
+                .tip("Check every listed repository again, including files edited since the last check.")
+                .on(view::Action::Repos(Action::Refresh), cx),
+        )
         .child(kit::btn("repos-back", "Back").ghost().icon("x").hint("Esc").on(view::Action::Repos(Action::Close), cx));
     let folder_row = match &projects {
         Some(folder) => {
@@ -1055,9 +1094,9 @@ fn listed_row<T: Desk>(row: Listed, index: usize, live: Live, picked: bool, cx: 
         .child(star(("repos-star", index), row.favourite, starring, cx))
         .child(div().flex_shrink_0().max_w(px(180.)).min_w_0().flex().child(kit::fit(row.name).weight(FontWeight::MEDIUM)))
         .child(kit::fit(row.parent).size(TEXT_SMALL).color(palette().text_3).cut(kit::Cut::Start).grow())
-        .child(cell(108., live.state))
+        .child(cell(124., live.state))
         .child(cell(150., Some(live.branch)))
-        .child(cell(56., live.sync))
+        .child(cell(92., live.sync))
         .child(cell(84., live.changes))
         .child(kit::icon_btn(
             ("repos-rename", index),
