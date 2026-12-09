@@ -262,6 +262,7 @@ pub(crate) enum Request {
     Name(EntityId, Option<String>),
     Overview { page: Option<crate::repos::Page>, toggle: bool },
     CloseOverview(bool),
+    CheckForeground(PathBuf),
 }
 
 pub(crate) const CLOSED_KEPT: usize = 20;
@@ -312,6 +313,11 @@ pub(crate) fn activation_changed(active: bool, cx: &mut App) {
         crate::appearance::window_activated(cx);
     }
     crate::overview::activated(active, cx);
+}
+
+pub(crate) fn foreground_root(cx: &App) -> Option<&Path> {
+    let strip = strip(cx)?;
+    strip.tabs.get(strip.front)?.root.as_deref()
 }
 
 pub(crate) fn root_at(index: usize, cx: &App) -> Option<PathBuf> {
@@ -656,6 +662,7 @@ fn forward(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     mirror(tab, cx);
     let refs = tab.stale.take().unwrap_or(false);
     tab.refresh(refs, cx);
+    crate::pulls::foreground(tab, cx);
     if is_overview(tab) {
         crate::repos::brought(tab, cx);
     }
@@ -921,6 +928,13 @@ impl Workspace {
             }
             Request::Overview { page, toggle } => self.overview(page, toggle, window, cx),
             Request::CloseOverview(confirmed) => self.close_overview(confirmed, window, cx),
+            Request::CheckForeground(path) => {
+                self.front().update(cx, |tab, cx| {
+                    if tab.repo.as_ref().is_some_and(|repo| repo.root == path) {
+                        tab.load_status(cx);
+                    }
+                });
+            }
         }
     }
 
@@ -1185,7 +1199,12 @@ impl Workspace {
         let tabs: Vec<Shown> = self.tabs.iter().map(|tab| Shown::of(tab, cx)).collect();
         if strip.tabs != tabs || strip.front != self.front {
             let desk = strip.desk.clone();
+            let front_changed = strip.tabs.get(strip.front).and_then(|tab| tab.root.as_ref())
+                != tabs.get(self.front).and_then(|tab| tab.root.as_ref());
             cx.set_global(Strip { tabs, front: self.front, desk });
+            if front_changed {
+                crate::overview::front_changed(cx);
+            }
             cx.notify();
         }
         let roots: Vec<PathBuf> =

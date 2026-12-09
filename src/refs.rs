@@ -277,6 +277,7 @@ pub struct State {
     pub filter: Entity<CommitInput>,
     pub find: Entity<CommitInput>,
     pub items: Vec<NamedRef>,
+    pub(crate) overview_pointing: Option<u64>,
     pub remotes: Vec<String>,
     pub github: Vec<String>,
     pub addresses: std::collections::BTreeMap<String, crate::remotes::Addresses>,
@@ -312,6 +313,7 @@ impl State {
             filter: field("Filter", false),
             find: field("Find a branch", false),
             items: Vec::new(),
+            overview_pointing: None,
             remotes: Vec::new(),
             github: Vec::new(),
             addresses: Default::default(),
@@ -666,6 +668,7 @@ fn remote_names(repo: &Repository) -> Result<Vec<String>, String> {
 pub fn refresh(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
     let epoch = tab.epoch;
+    let share = tab.front && crate::overview::before_report(&repo.root, cx).is_some();
     tab.ui.refs.ticket += 1;
     let ticket = tab.ui.refs.ticket;
     Tab::work(
@@ -673,15 +676,19 @@ pub fn refresh(tab: &mut Tab, cx: &mut Context<Tab>) {
         move || {
             let addresses = crate::remotes::addresses(&repo).unwrap_or_default();
             let defaults = crate::pull_request::defaults(&repo).unwrap_or_default();
-            Ok::<_, String>((list(&repo)?, remote_names(&repo)?, crate::connect::unbound_among(&repo, addresses.clone()), addresses, defaults))
+            let pointing = share.then(|| crate::overview::foreground::pointing(&repo));
+            let items = list(&repo)?;
+            let pointing = pointing.filter(|before| *before == crate::overview::foreground::pointing(&repo));
+            Ok::<_, String>((items, pointing, remote_names(&repo)?, crate::connect::unbound_among(&repo, addresses.clone()), addresses, defaults))
         },
         move |tab, result, cx| {
             if tab.epoch != epoch || tab.ui.refs.ticket != ticket {
                 return;
             }
             match result {
-                Ok((items, remotes, github, addresses, defaults)) => {
+                Ok((items, pointing, remotes, github, addresses, defaults)) => {
                     tab.ui.refs.items = items;
+                    tab.ui.refs.overview_pointing = pointing;
                     tab.ui.refs.remotes = remotes;
                     tab.ui.refs.github = github;
                     tab.ui.refs.addresses = addresses;

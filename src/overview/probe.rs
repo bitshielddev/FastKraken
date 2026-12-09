@@ -81,23 +81,8 @@ pub(crate) struct Probed {
     pub(crate) counted: bool,
 }
 
-fn ahead_behind(counts: &str) -> Option<(usize, usize)> {
-    let (ahead, behind) = counts.trim().split_once(' ')?;
-    Some((ahead.strip_prefix('+')?.parse().ok()?, behind.strip_prefix('-')?.parse().ok()?))
-}
-
 pub(crate) fn parse(output: &[u8]) -> Result<Summary> {
     let (status, _) = Repository::parse_status(output)?;
-    let mut sync = None;
-    let mut stashes = 0;
-    for header in output.split(|&b| b == 0).take_while(|entry| entry.starts_with(b"# ")) {
-        let header = String::from_utf8_lossy(header);
-        if let Some(counts) = header.strip_prefix("# branch.ab ") {
-            sync = ahead_behind(counts);
-        } else if let Some(count) = header.strip_prefix("# stash ") {
-            stashes = count.trim().parse().unwrap_or(0);
-        }
-    }
     let conflicted = status.staged.iter().filter(|file| file.status == "Conflicted").count();
     let untracked = status.unstaged.iter().filter(|file| file.status == "Untracked").count();
     let changes = Changes {
@@ -112,13 +97,13 @@ pub(crate) fn parse(output: &[u8]) -> Result<Summary> {
         Some(_) if status.head.is_none() => Place::Unborn(status.branch),
         Some(_) => Place::Branch(status.branch),
     };
-    let sync = status.upstream.as_ref().and(sync);
+    let sync = status.upstream.as_ref().and(status.sync);
     Ok(Summary {
         head: status.head,
         place,
         upstream: status.upstream,
         sync,
-        stashes,
+        stashes: status.stashes,
         stashed: None,
         unpublished: false,
         changes,
@@ -172,7 +157,7 @@ fn resolved(common_dir: &Path, packed: &[(String, String)], name: &str) -> Optio
     None
 }
 
-fn unpublished(repo: &Repository, summary: &Summary) -> bool {
+pub(super) fn unpublished(repo: &Repository, summary: &Summary) -> bool {
     let Place::Branch(name) = &summary.place else { return false };
     let Some(head) = summary.head.as_deref().filter(|_| summary.upstream.is_none()) else { return false };
     let common = repo.common_dir();
@@ -224,7 +209,7 @@ fn tagged(decorations: &str) -> Option<String> {
     decorations.split(", ").find_map(|name| name.strip_prefix("tag: ")).map(str::to_owned)
 }
 
-fn recent(repo: &Repository, deadline: Instant) -> Result<(Vec<Recent>, Option<String>)> {
+pub(super) fn recent(repo: &Repository, head: &str, deadline: Instant) -> Result<(Vec<Recent>, Option<String>)> {
     let output = unrecorded(
         repo.read_command().args([
             "log",
@@ -234,7 +219,7 @@ fn recent(repo: &Repository, deadline: Instant) -> Result<(Vec<Recent>, Option<S
             "--decorate-refs=refs/tags/",
             "-z",
             "--format=%H%x00%an%x00%at%x00%D%x00%s",
-            "HEAD",
+            head,
             "--",
         ]),
         deadline,
@@ -299,8 +284,8 @@ pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadlin
     let moved = before.is_none_or(|before| before.head != summary.head);
     let detached = matches!(summary.place, Place::Detached(_)) && summary.operation.is_none();
     let named = detached && (moved || ask.name);
-    if summary.head.is_some() && (moved || named) {
-        let (commits, tag) = recent(repo, deadline)?;
+    if let Some(head) = summary.head.as_deref().filter(|_| moved || named) {
+        let (commits, tag) = recent(repo, head, deadline)?;
         processes += 1;
         summary.commits = commits;
         if named {

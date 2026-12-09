@@ -179,6 +179,8 @@ pub struct Status {
     pub unstaged: Vec<ChangedFile>,
     pub changed_paths: usize,
     pub operation: Option<crate::operation::Kind>,
+    pub(crate) sync: Option<(usize, usize)>,
+    pub(crate) stashes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -937,14 +939,21 @@ impl Repository {
     }
 
     pub fn status(&self) -> Result<Status> {
-        let output = checked(self.read_command().args([
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--no-ahead-behind",
-            "--untracked-files=all",
-            "-z",
-        ]))?;
+        self.status_with(false, false)
+    }
+
+    pub(crate) fn status_for_overview(&self, count: bool) -> Result<Status> {
+        self.status_with(true, count)
+    }
+
+    fn status_with(&self, stash: bool, count: bool) -> Result<Status> {
+        let mut command = self.read_command();
+        command.args(["status", "--porcelain=v2", "--branch"]);
+        command.arg(if count { "--ahead-behind" } else { "--no-ahead-behind" });
+        if stash {
+            command.arg("--show-stash");
+        }
+        let output = checked(command.args(["--untracked-files=all", "-z"]))?;
         let (mut result, unmerged) = Self::parse_status(&output)?;
         if result.branch == "(detached)" {
             result.head_ref = self.head_reference()?;
@@ -979,6 +988,13 @@ impl Repository {
                 };
             } else if let Some(name) = entry.strip_prefix(b"# branch.upstream ") {
                 result.upstream = Some(String::from_utf8_lossy(name).into_owned());
+            } else if let Some(counts) = entry.strip_prefix(b"# branch.ab ") {
+                if let Some((ahead, behind)) = std::str::from_utf8(counts).ok().and_then(|counts| counts.split_once(' ')) {
+                    result.sync = ahead.strip_prefix('+').and_then(|n| n.parse().ok())
+                        .zip(behind.strip_prefix('-').and_then(|n| n.parse().ok()));
+                }
+            } else if let Some(count) = entry.strip_prefix(b"# stash ") {
+                result.stashes = std::str::from_utf8(count).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
             } else if let Some(id) = entry.strip_prefix(b"# branch.oid ") {
                 if id != b"(initial)" {
                     result.head = Some(String::from_utf8_lossy(id).into_owned());

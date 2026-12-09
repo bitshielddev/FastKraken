@@ -109,6 +109,8 @@ pub(crate) struct State {
     ticket: u64,
     checks_ticket: u64,
     fetching: bool,
+    deferred: bool,
+    requested: bool,
     pub(crate) due: bool,
     last: Option<Instant>,
 }
@@ -116,6 +118,28 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn loaded(&self) -> bool {
         self.last.is_some() && !self.fetching
+    }
+
+    fn defer(&mut self, parked: bool) -> bool {
+        self.deferred = parked;
+        parked
+    }
+
+    fn begin(&mut self, manual: bool, parked: bool) -> bool {
+        if !manual && self.defer(parked) {
+            return false;
+        }
+        if self.fetching {
+            self.due = true;
+            self.requested |= manual;
+            return false;
+        }
+        self.fetching = true;
+        self.deferred = false;
+        self.requested = false;
+        self.due = false;
+        self.ticket += 1;
+        true
     }
 }
 
@@ -602,7 +626,11 @@ pub(crate) fn refs_loaded(tab: &mut Tab, cx: &mut Context<Tab>) {
     let state = &tab.ui.pulls;
     let stale = state.last.is_none_or(|last| last.elapsed() >= EVERY);
     if state.due || stale {
-        poll(tab, cx);
+        poll(tab, false, cx);
+        return;
+    }
+    let parked = background_covered(tab, cx);
+    if tab.ui.pulls.defer(parked) {
         return;
     }
     let wanted = current(&tab.ui).map(|(remote, pull)| (remote.to_owned(), pull.head_sha.clone()));
@@ -611,6 +639,30 @@ pub(crate) fn refs_loaded(tab: &mut Tab, cx: &mut Context<Tab>) {
         checks(tab, cx);
     }
     recheck(tab, cx);
+}
+
+fn background_covered(tab: &Tab, cx: &gpui::App) -> bool {
+    !tab.front && tab.repo.as_ref().is_some_and(|repo| crate::overview::covers_hosting(repo, cx))
+}
+
+pub(crate) fn foreground(tab: &mut Tab, cx: &mut Context<Tab>) {
+    if tab.ui.pulls.deferred && !tab.ui.pulls.fetching {
+        refs_loaded(tab, cx);
+    }
+}
+
+fn check_timer(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let state = &tab.ui.pulls;
+    if state.fetching {
+        return;
+    }
+    if state.deferred {
+        if !background_covered(tab, cx) {
+            refs_loaded(tab, cx);
+        }
+    } else if state.bound && state.last.is_some_and(|last| last.elapsed() >= EVERY) {
+        poll(tab, false, cx);
+    }
 }
 
 pub(crate) fn arm(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -625,10 +677,7 @@ pub(crate) fn arm(tab: &mut Tab, cx: &mut Context<Tab>) {
                 if tab.epoch != epoch {
                     return false;
                 }
-                let state = &tab.ui.pulls;
-                if state.bound && !state.fetching && state.last.is_some_and(|last| last.elapsed() >= EVERY) {
-                    poll(tab, cx);
-                }
+                check_timer(tab, cx);
                 true
             });
             if !matches!(going, Ok(true)) {
@@ -785,16 +834,14 @@ fn tell(tab: &mut Tab) {
     }
 }
 
-pub(crate) fn poll(tab: &mut Tab, cx: &mut Context<Tab>) {
-    let Some(repo) = tab.repo.clone() else { return };
+fn poll(tab: &mut Tab, manual: bool, cx: &mut Context<Tab>) {
+    let Some(repo) = &tab.repo else { return };
+    let parked = !manual && background_covered(tab, cx);
     let state = &mut tab.ui.pulls;
-    if state.fetching {
-        state.due = true;
+    if !state.begin(manual, parked) {
         return;
     }
-    state.fetching = true;
-    state.due = false;
-    state.ticket += 1;
+    let repo = repo.clone();
     let ticket = state.ticket;
     let epoch = tab.epoch;
     let known: Known = state
@@ -838,9 +885,13 @@ pub(crate) fn poll(tab: &mut Tab, cx: &mut Context<Tab>) {
             crate::photos::pull_authors(authors.iter().map(|(login, url)| (login.as_str(), url.as_str())), cx);
             tell(tab);
             if tab.ui.pulls.due {
-                poll(tab, cx);
+                let requested = tab.ui.pulls.requested;
+                poll(tab, requested, cx);
             } else {
-                checks(tab, cx);
+                let parked = !manual && background_covered(tab, cx);
+                if !tab.ui.pulls.defer(parked) {
+                    checks(tab, cx);
+                }
             }
             cx.notify();
         },
@@ -965,7 +1016,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     }
     tab.ui.menu = None;
     match action {
-        Action::Refresh => poll(tab, cx),
+        Action::Refresh => poll(tab, true, cx),
         Action::Reveal { remote, number } => reveal(tab, remote, number, window, cx),
         Action::Checkout { remote, number } => checkout(tab, remote, number, window, cx),
         Action::AddFork { name, url } => add_fork(tab, name, url, cx),
@@ -1116,6 +1167,26 @@ mod tests {
     use super::*;
     use crate::repository::tests::Fixture;
     use std::fs;
+
+    #[test]
+    fn covered_background_tabs_defer_their_poll_and_keep_manual_refreshes() {
+        let mut state = State::default();
+        assert!(!state.begin(false, true));
+        assert!(!state.fetching && state.deferred);
+        assert_eq!(state.ticket, 0);
+
+        assert!(state.begin(false, false));
+        assert!(state.fetching && !state.deferred);
+        assert_eq!(state.ticket, 1);
+
+        assert!(!state.begin(true, true));
+        assert!(state.due && state.requested);
+        state.fetching = false;
+        let requested = state.requested;
+        assert!(state.begin(requested, true));
+        assert!(state.fetching && !state.due && !state.requested);
+        assert_eq!(state.ticket, 2);
+    }
 
     fn pull(number: u64, head: &str, repo: &str, state: PullState) -> PullRequest {
         PullRequest {

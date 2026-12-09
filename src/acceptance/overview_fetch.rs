@@ -355,6 +355,34 @@ impl Replay<'_> {
         }
         self.until("Brook's own fetch finished", move |tab| tab.ui.jobs.background().is_none() && tab.ui.autofetch.fetched.is_some_and(|at| at >= started)).await?;
         self.pass();
+        self.overview_foreground(&root).await
+    }
+
+    async fn overview_foreground(&mut self, root: &Path) -> Result<()> {
+        self.start("OVW55");
+        self.fetching(false)?;
+        self.action(Action::Repos(repos::Action::Toggle))?;
+        self.until("the Overview open again", tabs::is_overview).await?;
+        self.calm("the engine finishes its earlier work", |model| model.settled()).await?;
+        self.action(Action::Repos(repos::Action::OpenRepository(root.to_owned())))?;
+        self.until("Brook's working tab is back in front", |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == root)).await?;
+        let probes = self.overview_read(|_, model, _| model.cache().record(root).map(|record| record.probes))?;
+        let notes = root.join("local-notes");
+        fs::create_dir(&notes)?;
+        fs::write(notes.join("one.txt"), "One")?;
+        fs::write(notes.join("two.txt"), "Two")?;
+        self.until_overview("the tab reports its changes without a separate status probe", |tab, model, _| {
+            tab.ui.changed_paths == 2 && model.cache().record(root).is_some_and(|record| {
+                Some(record.probes) == probes && record.summary().is_some_and(|summary| summary.changes.paths == 1 && summary.changes.untracked == 1)
+            })
+        }).await?;
+        self.action(Action::Tabs(tabs::Action::Show(0)))?;
+        self.until("the Overview in front", tabs::is_overview).await?;
+        fs::remove_dir_all(notes)?;
+        self.until_overview("the Overview resumes checking after Brook goes behind it", |_, model, _| {
+            model.cache().record(root).is_some_and(|record| Some(record.probes) > probes && record.summary().is_some_and(|summary| summary.changes.paths == 0))
+        }).await?;
+        self.pass();
         Ok(())
     }
 }

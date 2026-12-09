@@ -532,21 +532,26 @@ impl Tab {
         let Some(repo) = self.repo.clone() else {
             return;
         };
+        let before = self.front.then(|| overview::before_report(&repo.root, cx)).flatten();
+        let tracking = before.as_ref().and_then(|_| overview::foreground::tracking(&self.ui));
         self.status_ticket += 1;
         let ticket = self.status_ticket;
         let epoch = self.epoch;
         self.loading_status = true;
         Self::work(
             cx,
-            move || (repo.status(), identity::of(&repo)),
-            move |tab, (result, identity), cx| {
+            move || {
+                let (status, observed) = match before {
+                    Some(before) => overview::foreground::read(&repo, before, tracking),
+                    None => (repo.status(), None),
+                };
+                (status, observed, identity::of(&repo))
+            },
+            move |tab, (result, observed, identity), cx| {
                 if tab.epoch != epoch || ticket != tab.status_ticket {
                     return;
                 }
                 tab.loading_status = false;
-                if tab.front {
-                    overview::release(cx);
-                }
                 if tab.ui.busy() {
                     tab.status_dirty = true;
                     return;
@@ -558,6 +563,9 @@ impl Tab {
                 identity::landed(tab, identity, cx);
                 match result {
                     Ok(status) => {
+                        if let (true, Some(repo), Some(observed)) = (tab.front, tab.repo.as_ref(), observed) {
+                            overview::report(repo, observed, cx);
+                        }
                         tab.ui.branch = status.branch;
                         tab.ui.detached = status.detached;
                         if tab.ui.operation.mark(status.operation) {
@@ -642,6 +650,9 @@ impl Tab {
                         cx.notify();
                     }
                     Err(err) => tab.error(err, cx),
+                }
+                if tab.front {
+                    overview::release(cx);
                 }
             },
         );
