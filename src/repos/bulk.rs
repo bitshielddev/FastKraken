@@ -1,3 +1,4 @@
+use super::features;
 use crate::{
     branch, guard::Seen, notice, operation, overview::{Place, Summary, probe},
     remotes::{self, Upstream},
@@ -21,6 +22,7 @@ pub(crate) enum Request {
     Push,
     Switch(String),
     Restore(SwitchBack),
+    Feature(features::Action, String),
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +78,7 @@ impl Destination {
 enum Move {
     Sync { branch: String, upstream: Upstream, tip: String, address: u64 },
     Switch(Destination),
+    Feature(features::Plan),
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +98,7 @@ pub(crate) struct Applied {
     pub(crate) before: String,
     pub(crate) after: String,
     pub(crate) switch_back: Option<SwitchBack>,
+    pub(crate) page: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +159,7 @@ pub(crate) fn eligible(request: &Request, summary: &Summary) -> bool {
     match request {
         Request::Pull | Request::Push => syncable(request, summary).is_ok(),
         Request::Switch(name) => !matches!(&summary.place, Place::Branch(current) if current == name),
-        Request::Restore(_) => true,
+        Request::Restore(_) | Request::Feature(_, _) => true,
     }
 }
 
@@ -344,7 +348,7 @@ fn selecting(repo: &Repository, request: &Request, status: &Status) -> Result<(M
             let label = back.before.head_ref.as_deref().map_or_else(|| notice::short(oid).to_owned(), crate::guard::display);
             (target, format!("Switch back to {label}."))
         }
-        Request::Pull | Request::Push => unreachable!(),
+        Request::Pull | Request::Push | Request::Feature(_, _) => unreachable!(),
     };
     overlap(repo, &status.paths, target.oid(), "Your changes overlap files on the target branch")?;
     Ok((Move::Switch(target), detail))
@@ -356,6 +360,10 @@ fn prepare(repo: &Repository, request: &Request) -> Result<Prepared> {
     let (moving, detail) = match request {
         Request::Pull | Request::Push => syncing(repo, request, &status, head)?,
         Request::Switch(_) | Request::Restore(_) => selecting(repo, request, &status)?,
+        Request::Feature(action, name) => {
+            let (plan, detail) = features::prepare(repo, *action, name, head)?;
+            (Move::Feature(plan), detail)
+        }
     };
     Ok(Prepared {
         request: request.clone(), identity: repo.opened_identity(), common: repo.common_dir().to_owned(),
@@ -397,6 +405,11 @@ pub(crate) fn execute(path: &Path, plan: &Prepared) -> std::result::Result<Appli
             target.switch(&repo).map_err(Problem::Failed)?;
             (current.detail, Some(target))
         }
+        Move::Feature(plan) => {
+            let (detail, page) = features::execute(&repo, &current.seen, plan).map_err(Problem::Failed)?;
+            let (before, after) = plan.tips();
+            return Ok(Applied { detail, before, after, switch_back: None, page });
+        }
     };
     let (before, after) = match &current.moving {
         Move::Sync { tip, .. } if matches!(current.request, Request::Push) => (tip.clone(), head),
@@ -410,7 +423,7 @@ pub(crate) fn execute(path: &Path, plan: &Prepared) -> std::result::Result<Appli
         before: current.seen,
         after: target.after(after.clone()),
     });
-    Ok(Applied { detail, before, after, switch_back })
+    Ok(Applied { detail, before, after, switch_back, page: None })
 }
 
 #[cfg(test)]

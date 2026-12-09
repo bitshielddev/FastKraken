@@ -29,6 +29,9 @@ use std::{
 
 pub(crate) mod bulk;
 mod bulk_view;
+pub(crate) mod activity;
+pub(crate) mod features;
+pub(crate) mod features_view;
 pub(crate) mod panel;
 pub(crate) mod table;
 
@@ -78,9 +81,18 @@ pub(crate) const COMMANDS: &[Command] = &[
         Group::Manage,
         |_, _| "Tick the focused repository".into(),
         |ui, target, _| {
-            if *target == Target::Repo && managing(ui) && ui.repos.focus.is_some() { Availability::Enabled } else { Availability::Hidden }
+            let focused = match ui.repos.segment {
+                Segment::Repositories => ui.repos.focus.is_some(),
+                Segment::Features => ui.repos.features.focused().is_some(),
+                Segment::Activity => false,
+            };
+            if *target == Target::Repo && managing(ui) && focused { Availability::Enabled } else { Availability::Hidden }
         },
-        |ui, _| ui.repos.focus.clone().map(|path| view::Action::Repos(Action::Pick(path))),
+        |ui, _| match ui.repos.segment {
+            Segment::Repositories => ui.repos.focus.clone().map(|path| view::Action::Repos(Action::Pick(path))),
+            Segment::Features => Some(view::Action::Repos(Action::Features(features_view::Action::TickFocused))),
+            Segment::Activity => None,
+        },
     )
     .words(&["tick", "untick", "select repository", "check"])
     .icon("check")
@@ -91,9 +103,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         Group::Manage,
         |_, _| "Tick every repository shown".into(),
         |ui, target, _| {
-            if *target == Target::Repo && managing(ui) && ui.repos.page != Page::New { Availability::Enabled } else { Availability::Hidden }
+            if *target == Target::Repo && managing(ui) && ui.repos.page != Page::New && ui.repos.segment != Segment::Activity {
+                Availability::Enabled
+            } else {
+                Availability::Hidden
+            }
         },
-        |_, _| Some(view::Action::Repos(Action::TickAll)),
+        |ui, _| match ui.repos.segment {
+            Segment::Repositories => Some(view::Action::Repos(Action::TickAll)),
+            Segment::Features => Some(view::Action::Repos(Action::Features(features_view::Action::TickAll))),
+            Segment::Activity => None,
+        },
     )
     .words(&["select all", "tick all", "check all"])
     .icon("check")
@@ -144,7 +164,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "overview.filter",
         Group::View,
-        |_, _| "Filter repositories".into(),
+        |ui, _| if ui.repos.segment == Segment::Activity { "Filter commit subjects".into() } else { "Filter repositories".into() },
         |ui, target, _| {
             if *target == Target::Repo && managing(ui) && ui.repos.page != Page::New { Availability::Enabled } else { Availability::Hidden }
         },
@@ -154,6 +174,21 @@ pub(crate) const COMMANDS: &[Command] = &[
     .icon("search")
     .keys("cmd-f")
     .scope("Overview"),
+    Command::new(
+        "overview.activity-copy",
+        Group::View,
+        |_, _| "Copy selected commit SHA".into(),
+        |ui, target, _| {
+            if *target == Target::Repo && managing(ui) && ui.repos.segment == Segment::Activity && ui.repos.activity.has_focus() {
+                Availability::Enabled
+            } else {
+                Availability::Hidden
+            }
+        },
+        |_, _| Some(view::Action::Repos(Action::Activity(activity::Action::Copy))),
+    )
+    .keys("cmd-c")
+    .scope(KEYED),
     Command::new(
         "repo.manage",
         Group::Repository,
@@ -199,7 +234,7 @@ pub(crate) const COMMANDS: &[Command] = &[
 ];
 
 fn ticked_when(ui: &Ui, target: &Target, cx: &App) -> Availability {
-    if *target != Target::Repo || !managing(ui) || ui.repos.page == Page::New {
+    if *target != Target::Repo || !managing(ui) || ui.repos.page == Page::New || ui.repos.segment != Segment::Repositories {
         return Availability::Hidden;
     }
     if ui.repos.running() {
@@ -226,6 +261,8 @@ pub(crate) enum Kind {
     Push,
     Switch,
     Restore,
+    CreateFeature,
+    OpenPullRequests,
 }
 
 impl Kind {
@@ -236,6 +273,8 @@ impl Kind {
             Self::Push => "Push",
             Self::Switch => "Switch",
             Self::Restore => "Switch back",
+            Self::CreateFeature => "Create branch",
+            Self::OpenPullRequests => "Open pull requests",
         }
     }
 
@@ -246,6 +285,8 @@ impl Kind {
             Self::Push => "Pushing",
             Self::Switch => "Switching",
             Self::Restore => "Switching back",
+            Self::CreateFeature => "Creating branches",
+            Self::OpenPullRequests => "Preparing pull requests",
         }
     }
 
@@ -256,6 +297,8 @@ impl Kind {
             Self::Push => "Pushed",
             Self::Switch => "Switched",
             Self::Restore => "Switched back",
+            Self::CreateFeature => "Created branches in",
+            Self::OpenPullRequests => "Opened pull-request pages for",
         }
     }
 
@@ -266,6 +309,8 @@ impl Kind {
             Self::Push => "push",
             Self::Switch => "switch",
             Self::Restore => "switch back",
+            Self::CreateFeature => "create a branch in",
+            Self::OpenPullRequests => "open pull requests for",
         }
     }
 }
@@ -276,6 +321,8 @@ pub(crate) enum Action {
     Toggle,
     Close,
     Show(Page),
+    Segment(Segment),
+    Activity(activity::Action),
     Focus(PathBuf),
     Unfocus,
     OpenFocused,
@@ -315,6 +362,7 @@ pub(crate) enum Action {
     Reveal(PathBuf),
     SignIn(PathBuf),
     OpenChecks(PathBuf),
+    Features(features_view::Action),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +472,21 @@ pub(crate) enum Page {
     Collection(u64),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Segment {
+    #[default]
+    Repositories,
+    Features,
+    Activity,
+}
+
+impl Segment {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::Repositories
+    }
+}
+
 impl Page {
     pub(crate) fn pinned(self, front: bool) -> settings::Pinned {
         let (shown, collection) = match self {
@@ -434,7 +497,7 @@ impl Page {
             Self::Library(Some(Source::Projects)) => ("projects", None),
             Self::Collection(id) => ("collection", Some(id)),
         };
-        settings::Pinned { shown: shown.to_owned(), collection, front }
+        settings::Pinned { shown: shown.to_owned(), collection, front, segment: Segment::Repositories }
     }
 
     pub(crate) fn of(pinned: &settings::Pinned) -> Option<Self> {
@@ -467,6 +530,9 @@ pub(crate) struct State {
     memory: Option<Subscription>,
     following: Option<Subscription>,
     page: Page,
+    segment: Segment,
+    activity: activity::State,
+    pub(crate) features: features_view::State,
     focus: Option<PathBuf>,
     stamps: HashMap<u64, Stamp>,
     looking: Option<(u64, u64)>,
@@ -505,6 +571,9 @@ impl State {
             memory: None,
             following: None,
             page: Page::default(),
+            segment: Segment::Repositories,
+            activity: activity::State::default(),
+            features: features_view::State::new(cx),
             focus: None,
             stamps: HashMap::new(),
             looking: None,
@@ -581,6 +650,14 @@ impl State {
 
     pub(crate) fn page(&self) -> Page {
         self.page
+    }
+
+    pub(crate) fn pinned(&self, front: bool) -> settings::Pinned {
+        settings::Pinned { segment: self.segment, ..self.page.pinned(front) }
+    }
+
+    pub(crate) fn activity(&self) -> &activity::State {
+        &self.activity
     }
 
     pub(crate) fn focus(&self) -> Option<&Path> {
@@ -720,6 +797,7 @@ pub(crate) fn watched(memory: &Memory, lead: Option<u64>) -> Vec<PathBuf> {
 
 pub(crate) fn relist(tab: &mut Tab, cx: &mut Context<Tab>) {
     relisted(tab, cx);
+    show_segment(tab, cx);
 }
 
 fn relisted(tab: &mut Tab, cx: &mut Context<Tab>) -> Vec<PathBuf> {
@@ -742,6 +820,42 @@ fn relisted(tab: &mut Tab, cx: &mut Context<Tab>) -> Vec<PathBuf> {
 pub(crate) fn brought(tab: &mut Tab, cx: &mut Context<Tab>) {
     let shown = relisted(tab, cx);
     overview::glance(&shown, cx);
+    show_segment(tab, cx);
+}
+
+pub(crate) fn set_segment(tab: &mut Tab, segment: Segment, cx: &mut Context<Tab>) {
+    tab.ui.repos.segment = if matches!(tab.ui.repos.page, Page::Collection(_)) { segment } else { Segment::Repositories };
+    show_segment(tab, cx);
+    cx.notify();
+}
+
+fn show_segment(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let showing = tab.front && matches!(tab.ui.repos.page, Page::Collection(_));
+    if !showing || tab.ui.repos.segment != Segment::Features {
+        overview::watch_feature(None, BTreeMap::new(), cx);
+    }
+    if !showing {
+        activity::hide(tab);
+        features_view::hide(tab);
+        if !matches!(tab.ui.repos.page, Page::Collection(_)) {
+            tab.ui.repos.segment = Segment::Repositories;
+        }
+        return;
+    }
+    match tab.ui.repos.segment {
+        Segment::Repositories => {
+            activity::hide(tab);
+            features_view::hide(tab);
+        }
+        Segment::Features => {
+            activity::hide(tab);
+            features_view::show(tab, cx);
+        }
+        Segment::Activity => {
+            features_view::hide(tab);
+            activity::show(tab, cx);
+        }
+    }
 }
 
 pub(crate) fn members(ui: &Ui, shown: &[PathBuf], cx: &App) -> (Vec<PathBuf>, usize) {
@@ -867,7 +981,7 @@ pub(crate) fn fetch_repository(repo: &Repository, prune: bool) -> Result<String,
 pub(crate) fn checked_out(repo: &Repository, kind: Kind) -> Result<(String, String), String> {
     let (branchless, nothing) = match kind {
         Kind::Push => ("there is no branch to push", "there is nothing to push"),
-        Kind::Pull | Kind::Fetch | Kind::Switch | Kind::Restore => ("there is no branch to pull into", "there is nothing to pull into"),
+        Kind::Pull | Kind::Fetch | Kind::Switch | Kind::Restore | Kind::CreateFeature | Kind::OpenPullRequests => ("there is no branch to pull into", "there is nothing to pull into"),
     };
     let attached = checked(repo.read_command().args(["symbolic-ref", "--quiet", "HEAD"]))
         .map_err(|_| format!("HEAD is detached, so {branchless}."))?;
@@ -900,7 +1014,7 @@ fn work(kind: Kind, path: &Path, prune: bool) -> Result<String, String> {
             let (branch, head) = checked_out(&repo, Kind::Push)?;
             crate::sync::push_checked_out(&repo, &branch, &head)
         }
-        Kind::Switch | Kind::Restore => Err("Review the switches before starting them.".to_owned()),
+        Kind::Switch | Kind::Restore | Kind::CreateFeature | Kind::OpenPullRequests => Err("Review the branch actions before starting them.".to_owned()),
     }
 }
 
@@ -1074,13 +1188,22 @@ pub(crate) fn begin(tab: &mut Tab, page: Option<Page>, cx: &mut Context<Tab>) {
     state.viewer = Some(overview::view(cx));
     state.memory = Some(settings::observe_memory(cx, |tab, cx| relist(tab, cx)));
     let model = overview::model(cx);
-    tab.ui.repos.following = Some(cx.observe(&model, |tab, _, cx| panel::follow(tab, cx)));
+    tab.ui.repos.following = Some(cx.observe(&model, |tab, _, cx| {
+        match tab.ui.repos.segment {
+            Segment::Repositories => panel::follow(tab, cx),
+            Segment::Features if tab.front => features_view::show(tab, cx),
+            Segment::Activity if tab.front => activity::follow(tab, cx),
+            _ => {},
+        }
+    }));
     rescan_if_needed(tab, cx);
     let page = page.unwrap_or_else(|| opening_page(cx));
     set_page(tab, page, cx);
 }
 
 pub(crate) fn end(tab: &mut Tab) {
+    activity::hide(tab);
+    features_view::hide(tab);
     let state = &mut tab.ui.repos;
     if let Some(batch) = state.batch.as_mut() {
         batch.stop();
@@ -1114,6 +1237,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Toggle => request(tab, None, true, cx),
         Action::Show(page) if managing(&tab.ui) => show_page(tab, page, cx),
         Action::Show(page) => request(tab, Some(page), false, cx),
+        Action::Segment(segment) => set_segment(tab, segment, cx),
+        Action::Activity(action) if tab.ui.repos.segment == Segment::Activity => activity::dispatch(tab, action, cx),
+        Action::Activity(_) => {}
         Action::Close => {
             tabs::ask(cx, tabs::Request::CloseOverview(false));
         }
@@ -1127,6 +1253,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             tab.ui.repos.anchor = None;
             panel::follow(tab, cx);
         }
+        Action::OpenFocused if tab.ui.repos.segment == Segment::Activity => activity::dispatch(tab, activity::Action::OpenFocused, cx),
         Action::OpenFocused => match tab.ui.repos.focus.clone() {
             Some(path) => dispatch(tab, Action::OpenRepository(path), window, cx),
             None => tab.refuse("Choose a repository in the list first".to_owned(), cx),
@@ -1194,6 +1321,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 start_scan(tab, folder, cx);
             }
         }
+        Action::Refresh if tab.ui.repos.segment == Segment::Activity => activity::dispatch(tab, activity::Action::Refresh, cx),
         Action::Refresh if tab.ui.repos.open => {
             let paths = rows(&tab.ui, cx).into_iter().filter(|row| !row.missing).map(|row| row.path).collect();
             overview::force(paths, cx);
@@ -1208,6 +1336,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Restore => bulk_view::restore(tab, cx),
         Action::Report(on) => {
+            if on && tab.ui.repos.segment == Segment::Activity {
+                set_segment(tab, Segment::Repositories, cx);
+            }
             if on && !managing(&tab.ui) {
                 tabs::ask(cx, tabs::Request::Overview { page: None, toggle: false });
             } else {
@@ -1235,6 +1366,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             *shown = (*shown != Some(path.clone())).then_some(path);
         }
         Action::SignIn(path) => sign_in(tab, path, cx),
+        Action::Features(action) => features_view::dispatch(tab, action, window, cx),
         Action::OpenChecks(path) => {
             let page = overview::shared(cx).and_then(|model| model.read(cx).cache().record(&path)
                 .and_then(overview::Record::hosted).and_then(overview::hosted::Observation::checks_page));
@@ -1268,6 +1400,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let all = shown.lines.iter().filter_map(table::Line::row).filter(|row| !row.row.missing).map(|row| row.row.path.clone());
             tab.ui.repos.picked.extend(all);
         }
+        Action::FocusFilter if tab.ui.repos.segment == Segment::Features => features_view::focus_filter(tab, window, cx),
         Action::FocusFilter => {
             if !tab.ui.repos.drawn.get().sidebar {
                 tab.ui.repos.overlay = true;
@@ -1526,6 +1659,9 @@ fn run_paths(tab: &mut Tab, kind: Kind, paths: Vec<PathBuf>, selected: bool, cx:
 }
 
 pub(crate) fn behind(tab: &mut Tab, cx: &mut Context<Tab>) {
+    activity::hide(tab);
+    features_view::hide(tab);
+    overview::watch_feature(None, BTreeMap::new(), cx);
     tab.ui.repos.hovering = false;
     hold(tab, cx);
 }
@@ -1574,6 +1710,7 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 fn finish_turn(tab: &mut Tab, path: &Path, cx: &mut Context<Tab>) {
+    features_view::changed(tab, path, cx);
     overview::refresh(path, cx);
     let Some(batch) = tab.ui.repos.batch.as_mut() else { return };
     if batch.finished() {
@@ -1854,14 +1991,18 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let pull = if collection { bulk_view::count(Kind::Pull, &selected, cx) } else { picked };
     let push = if collection { bulk_view::count(Kind::Push, &selected, cx) } else { 0 };
     let views = kit::segmented()
-        .child(kit::segment("overview-repositories", "Repositories", Some("list"), true, view::Action::Repos(Action::Show(state.page)), cx))
-        .child(later("overview-features", "Features", "Features come in a later version."))
-        .child(later("overview-activity", "Activity", "Activity comes in a later version."));
+        .child(kit::segment("overview-repositories", "Repositories", Some("list"), state.segment == Segment::Repositories,
+            view::Action::Repos(Action::Segment(Segment::Repositories)), cx))
+        .when(collection, |views| views
+            .child(kit::segment("overview-features", "Features", Some("branch"), state.segment == Segment::Features,
+                view::Action::Repos(Action::Segment(Segment::Features)), cx))
+            .child(kit::segment("overview-activity", "Activity", None, state.segment == Segment::Activity,
+                view::Action::Repos(Action::Segment(Segment::Activity)), cx)));
     let progress = state.batch.as_ref().filter(|batch| !batch.finished()).map(|batch| {
         let done = batch.rows.iter().filter(|(_, step)| matches!(step, Step::Done(_))).count();
         format!("{} {} of {}…", batch.kind.doing(), done + batch.running.min(1), batch.rows.len())
     });
-    let toggle = (!state.drawn().sidebar).then(|| {
+    let toggle = (state.segment == Segment::Repositories && !state.drawn().sidebar).then(|| {
         let tip = if state.overlay { "Hide the sidebar" } else { "Show the sidebar with the filter, the Show filters and the collections" };
         view::held(kit::icon_btn("overview-sidebar-toggle", "list", tip, view::Action::Repos(Action::Overlay(!state.overlay)), cx))
     });
@@ -1884,10 +2025,10 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
             .ghost()
             .icon("fetch")
             .hint("⌘R")
-            .tip("Check the shown repositories again, including files edited since the last check.")
+            .tip(if state.segment == Segment::Activity { "Read the default branches again." } else { "Check the shown repositories again, including files edited since the last check." })
             .on(view::Action::Repos(Action::Refresh), cx),
     ));
-    if state.running() || state.preview.is_some() {
+    if state.running() || state.preview.is_some() || state.segment != Segment::Repositories {
         return bar;
     }
     bar.child(view::held(
@@ -1926,23 +2067,12 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     )
 }
 
-fn later(id: &'static str, label: &'static str, tip: &'static str) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(TARGET))
-        .px(px(11.))
-        .flex()
-        .items_center()
-        .rounded(px(4.))
-        .text_size(px(12.5))
-        .text_color(rgb(palette().text_3))
-        .opacity(0.5)
-        .tooltip(kit::tip(tip))
-        .child(label)
-}
-
 pub(crate) fn page<T: Desk>(app: &T, window: f32, cx: &mut Context<T>) -> Div {
-    table::page(app, window, cx)
+    match app.ui().repos.segment {
+        Segment::Repositories => table::page(app, window, cx),
+        Segment::Features => features_view::page(app, window, cx),
+        Segment::Activity => activity::page(app, window, cx),
+    }
 }
 
 fn side_label(text: &'static str) -> Div {
@@ -2159,9 +2289,22 @@ fn start_page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
 }
 
 pub(crate) fn key(tab: &mut Tab, action: crate::navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
+    if tab.ui.repos.segment == Segment::Features {
+        features_view::key(tab, action, window, cx);
+        return;
+    }
+    if tab.ui.repos.segment == Segment::Activity {
+        if action == crate::navigate::Action::Choose {
+            activity::dispatch(tab, activity::Action::OpenFocused, cx);
+        }
+        return;
+    }
     use crate::navigate::{Action as Nav, Move};
     if action == Nav::Choose {
         dispatch(tab, Action::OpenFocused, window, cx);
+        return;
+    }
+    if tab.ui.repos.segment != Segment::Repositories {
         return;
     }
     let shown = table::shown(&tab.ui, cx);
@@ -2634,9 +2777,9 @@ mod tests {
             assert!(pinned.front);
             assert_eq!(Page::of(&pinned), Some(page));
         }
-        let odd = settings::Pinned { shown: "colour".into(), collection: None, front: false };
+        let odd = settings::Pinned { shown: "colour".into(), ..settings::Pinned::default() };
         assert_eq!(Page::of(&odd), None);
-        assert_eq!(Page::of(&settings::Pinned { shown: "collection".into(), collection: None, front: true }), None);
+        assert_eq!(Page::of(&settings::Pinned { shown: "collection".into(), front: true, ..settings::Pinned::default() }), None);
     }
 
     #[test]

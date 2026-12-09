@@ -38,6 +38,8 @@ pub(crate) struct Collection {
     pub(crate) hidden: Vec<Vec<u8>>,
     #[serde(deserialize_with = "storage::lenient_list", skip_serializing_if = "Vec::is_empty")]
     pub(crate) top: Vec<Vec<u8>>,
+    #[serde(deserialize_with = "storage::lenient_list", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) feature_pins: Vec<String>,
 }
 
 fn bytes(path: &Path) -> Vec<u8> {
@@ -276,6 +278,11 @@ pub(crate) fn sanitized(list: Vec<Collection>) -> Vec<Collection> {
         let members = collection.paths.clone();
         collection.top = unique(collection.top.into_iter().filter(|kept| members.contains(kept)).collect(), MEMBERS);
         collection.hidden = unique(collection.hidden.into_iter().filter(|hidden| !members.contains(hidden)).collect(), HIDDEN);
+        let mut pins = std::collections::BTreeSet::new();
+        collection.feature_pins.retain(|name| {
+            crate::refs::name_problem(crate::refs::Kind::Branch, name, []).is_none() && pins.insert(name.clone())
+        });
+        collection.feature_pins.truncate(MEMBERS);
         kept.push(collection);
     }
     kept
@@ -315,19 +322,21 @@ fn merged_entry(before: Option<&Value>, ours: &Value, theirs: &Value) -> Value {
         let value = match key.as_str() {
             "paths" => merged_list(earlier, value, theirs.get(key), MEMBERS),
             "hidden" => merged_list(earlier, value, theirs.get(key), HIDDEN),
-            "top" => merged_list(earlier, value, theirs.get(key), MEMBERS),
+            "top" | "feature_pins" => merged_list(earlier, value, theirs.get(key), MEMBERS),
             _ if earlier == Some(value) => theirs.get(key).unwrap_or(value).clone(),
             _ => value.clone(),
         };
         merged.insert(key.clone(), value);
     }
-    if !ours.contains_key("top")
-        && let Some(earlier) = before.and_then(|before| before.get("top"))
-    {
-        match merged_list(Some(earlier), &Value::Array(Vec::new()), theirs.get("top"), MEMBERS) {
-            Value::Array(kept) if kept.is_empty() => merged.remove("top"),
-            kept => merged.insert("top".to_owned(), kept),
-        };
+    for key in ["top", "feature_pins"] {
+        if !ours.contains_key(key)
+            && let Some(earlier) = before.and_then(|before| before.get(key))
+        {
+            match merged_list(Some(earlier), &Value::Array(Vec::new()), theirs.get(key), MEMBERS) {
+                Value::Array(kept) if kept.is_empty() => merged.remove(key),
+                kept => merged.insert(key.to_owned(), kept),
+            };
+        }
     }
     Value::Object(merged)
 }

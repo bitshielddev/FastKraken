@@ -37,7 +37,8 @@ enum Work {
 
 impl Work {
     fn can_sign_in(&self) -> bool {
-        matches!(self, Self::Fetch | Self::Reviewed { request: bulk::Request::Pull | bulk::Request::Push, .. })
+        matches!(self, Self::Fetch)
+            || matches!(self, Self::Reviewed { request, .. } if requires_network(request))
     }
 
     fn confirmed(&self) -> Option<&Result<bulk::Prepared, String>> {
@@ -70,6 +71,11 @@ pub(crate) struct Run {
     allow_sign_in: bool,
 }
 
+fn requires_network(request: &bulk::Request) -> bool {
+    matches!(request, bulk::Request::Pull | bulk::Request::Push
+        | bulk::Request::Feature(super::features::Action::Push | super::features::Action::PullRequest, _))
+}
+
 pub(crate) fn count(kind: Kind, selected: &[PathBuf], cx: &App) -> usize {
     let Some(request) = request(kind) else { return selected.len() };
     let Some(model) = overview::shared(cx) else { return 0 };
@@ -100,7 +106,7 @@ fn request(kind: Kind) -> Option<bulk::Request> {
     match kind {
         Kind::Pull => Some(bulk::Request::Pull),
         Kind::Push => Some(bulk::Request::Push),
-        Kind::Fetch | Kind::Switch | Kind::Restore => None,
+        Kind::Fetch | Kind::Switch | Kind::Restore | Kind::CreateFeature | Kind::OpenPullRequests => None,
     }
 }
 
@@ -167,7 +173,7 @@ fn available(tab: &mut Tab, cx: &mut Context<Tab>) -> bool {
     true
 }
 
-fn check(tab: &mut Tab, kind: Kind, paths: Vec<(PathBuf, bulk::Request)>, cx: &mut Context<Tab>) {
+pub(super) fn check(tab: &mut Tab, kind: Kind, paths: Vec<(PathBuf, bulk::Request)>, cx: &mut Context<Tab>) {
     if paths.is_empty() || !available(tab, cx) {
         return;
     }
@@ -183,7 +189,7 @@ fn check(tab: &mut Tab, kind: Kind, paths: Vec<(PathBuf, bulk::Request)>, cx: &m
         }
         let record = cache.and_then(|cache| cache.record(&path));
         let common = record.and_then(overview::Record::repository).map(|repo| repo.common_dir().to_owned());
-        let sign_in = matches!(request, bulk::Request::Pull | bulk::Request::Push)
+        let sign_in = requires_network(&request)
             .then(|| record.and_then(sign_in))
             .flatten();
         let name = display_name(&path, cx).unwrap_or_else(|| folder_name(&path));
@@ -238,6 +244,8 @@ pub(crate) fn describe(review: &Review) -> Spec {
         Kind::Push => "Pushes only commits on branches ahead of their upstream. Nothing is forced.",
         Kind::Switch | Kind::Restore => "Git checks the worktree again before switching. Nothing is stashed.",
         Kind::Fetch => "Updates remote-tracking references.",
+        Kind::CreateFeature => "Creates the branch from the current checkout in each repository.",
+        Kind::OpenPullRequests => "Opens the GitHub compare page for each ready repository.",
     };
     let mut spec = Spec::new(format!("{} {}", kind.label(), repositories(review.rows.len())), format!("{} repositories", kind.label()))
         .line(description);
@@ -352,7 +360,7 @@ pub(crate) fn execute(tab: &mut Tab, path: PathBuf, ticket: u64, candidate: Cand
         link.enter(|| {
             let mut result = match candidate.work {
                 Work::Fetch => super::opened(&working).and_then(|repo| super::fetch_repository(&repo, prune))
-                    .map(|detail| bulk::Applied { detail, before: String::new(), after: String::new(), switch_back: None })
+                    .map(|detail| bulk::Applied { detail, before: String::new(), after: String::new(), switch_back: None, page: None })
                     .map_err(bulk::Problem::Failed),
                 Work::Reviewed { result: Ok(ref prepared), .. } => bulk::execute(&working, prepared),
                 Work::Reviewed { result: Err(problem), .. } => Err(bulk::Problem::Changed(problem)),
@@ -422,6 +430,7 @@ fn land(
         }
         _ => None,
     };
+    let mut open_page = None;
     let fetch_record = (matches!(candidate.work, Work::Fetch) && stopped.is_none() && sign_in.is_none())
         .then(|| result.as_ref().map(|_| ()).map_err(ToString::to_string));
     *step = if let Some(reason) = stopped {
@@ -433,6 +442,7 @@ fn land(
         match result {
             Ok(applied) => {
                 let detail = applied.detail.clone();
+                open_page = applied.page.clone();
                 run.applied.insert(path.clone(), applied);
                 Step::Done(Ok(detail))
             }
@@ -447,6 +457,9 @@ fn land(
         overview::report_fetch(&path, fetch_record, cx);
     }
     super::finish_turn(tab, &path, cx);
+    if let Some(page) = open_page {
+        crate::handoff::open_url(cx, &page);
+    }
 }
 
 pub(crate) fn finish_session(tab: &mut Tab, cx: &mut Context<Tab>) {

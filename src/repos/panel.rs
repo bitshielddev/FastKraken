@@ -608,7 +608,7 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
             Kind::Fetch => ("overview-panel-fetch", "Fetch", "fetch"),
             Kind::Pull => ("overview-panel-pull", "Pull", "arrow-down"),
             Kind::Push => ("overview-panel-push", "Push", "arrow-up"),
-            Kind::Switch | Kind::Restore => continue,
+            Kind::Switch | Kind::Restore | Kind::CreateFeature | Kind::OpenPullRequests => continue,
         };
         footer = footer.child(kit::btn(id, label).small().icon(icon).enabled(offer.blocked.is_none()).tip(offer.tip).on(one(offer.kind), cx));
     }

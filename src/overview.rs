@@ -15,7 +15,7 @@ use pace::{Health, TREE};
 pub(crate) use probe::{Operation, Place, Summary};
 pub(crate) use rank::{Attention, Condition, Section, Verdict};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -369,6 +369,11 @@ impl Cache {
         self.records.get(path).map(Box::as_ref)
     }
 
+    pub(crate) fn feature_hosting(&self, path: &Path, name: &str) -> Option<&hosted::Observation> {
+        self.record(path).filter(|record| record.listed && !record.library)?;
+        self.hosting.feature_hosting(path, name)
+    }
+
     pub(crate) fn limiter(&self) -> &Limiter {
         &self.limiter
     }
@@ -470,6 +475,7 @@ impl Cache {
                 record.listed = false;
                 if !kept.contains(path) {
                     record.hosting = None;
+                    self.hosting.remove_feature(path);
                 }
                 record.live = false;
                 record.library = false;
@@ -480,6 +486,9 @@ impl Cache {
             record.listed = true;
             record.live = at < limit;
             record.library = at >= live;
+            if record.library {
+                self.hosting.remove_feature(path);
+            }
             if running && record.live && !watched.contains(path) {
                 record.wake(now, pace);
             }
@@ -1377,6 +1386,16 @@ pub(crate) fn replay_hosting(cx: &mut App) -> bool {
     })
 }
 
+pub(crate) fn watch_feature(name: Option<&str>, targets: BTreeMap<PathBuf, hosted::FeatureTarget>, cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        if overview.cache.hosting.watch_feature(name, targets, Instant::now()) {
+            overview.arm(cx);
+            cx.notify();
+        }
+    });
+}
+
 pub(crate) fn covers_hosting(repo: &Repository, cx: &App) -> bool {
     shared(cx).is_some_and(|model| {
         let cache = &model.read(cx).cache;
@@ -1739,10 +1758,10 @@ impl Overview {
     }
 
     fn poll_hosting(&mut self, now: Instant, cx: &mut Context<Self>) {
-        if self.cache.hosting.running || self.cache.hosting.due.is_none_or(|at| at > now) || (crate::acceptance::replaying() && !self.cache.hosting.replay) {
+        if self.cache.hosting.running || self.cache.hosting.next_due().is_none_or(|at| at > now) || (crate::acceptance::replaying() && !self.cache.hosting.replay) {
             return;
         }
-        self.cache.hosting.due = None;
+        self.cache.hosting.clear_due();
         let memory = crate::settings::memory(cx);
         let mut memberships = HashMap::<PathBuf, Vec<u64>>::new();
         if let Some(memory) = memory {
@@ -1760,6 +1779,7 @@ impl Overview {
                 branch: hosting_branch(summary).map(str::to_owned),
                 upstream: summary.upstream.clone(),
                 collections: memberships.remove(path).unwrap_or_default(),
+                feature: self.cache.hosting.feature_target(path).cloned(),
             })
         }).collect();
         if inputs.is_empty() {
@@ -1767,6 +1787,7 @@ impl Overview {
             return;
         }
         let round = self.cache.hosting.round;
+        let feature_round = self.cache.hosting.feature_round();
         self.cache.hosting.running = true;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cache.hosting.cancel = Some(cancel.clone());
@@ -1784,7 +1805,12 @@ impl Overview {
                 overview.cache.hosting.running = false;
                 overview.cache.hosting.cancel = None;
                 overview.cache.hosting.poll = poll;
-                overview.hosting_landed(found, cx);
+                let records = &overview.cache.records;
+                overview.cache.hosting.land_feature(feature_round, found.features, Instant::now(), crate::view::now(), |path, observed| {
+                    records.get(path).filter(|record| record.listed && !record.library).and_then(|record| record.repository())
+                        .is_some_and(|repo| observed.matches_config(repo))
+                });
+                overview.hosting_landed(found.checkouts, cx);
             });
         }).detach();
     }
@@ -1814,7 +1840,7 @@ impl Overview {
             let failed = found.checks().is_some_and(|checks| checks.state == crate::github::RunState::Failed);
             if failed && let Some(sha) = found.sha() {
                 let first = self.cache.hosting.first_failure(&path, sha);
-                if first && toasts && !showing_overview && crate::tabs::foreground_root(cx) != Some(path.as_path()) {
+                if first && toasts && self.active && !showing_overview && crate::tabs::foreground_root(cx) != Some(path.as_path()) {
                     let name = crate::settings::memory(cx).and_then(|memory| memory.name_of(&path))
                         .map(str::to_owned).unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
                     let notice = crate::notice::Notice::new(crate::view::Tone::Error, format!("Checks failed in {name}"), found.checks_text().unwrap_or_default());
@@ -1984,7 +2010,7 @@ impl Overview {
             None => self.cache.wake(now, &self.pace, self.active).into_iter()
                 .chain(self.rewatch)
                 .chain(self.cache.lane.wake.filter(|_| self.cache.running))
-                .chain(self.cache.hosting.due.filter(|_| self.cache.running && !self.cache.hosting.running && (!crate::acceptance::replaying() || self.cache.hosting.replay)))
+                .chain(self.cache.hosting.next_due().filter(|_| self.cache.running && !self.cache.hosting.running && (!crate::acceptance::replaying() || self.cache.hosting.replay)))
                 .min(),
         };
         let Some(at) = due else {

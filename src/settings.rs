@@ -214,6 +214,8 @@ pub(crate) struct Memory {
     pub(crate) overview: Option<Pinned>,
     #[serde(deserialize_with = "storage::lenient_list")]
     pub(crate) fetched: Vec<crate::overview::fetch::Fetched>,
+    #[serde(deserialize_with = "storage::lenient_list")]
+    pub(crate) activity: Vec<crate::repos::activity::Saved>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -225,6 +227,9 @@ pub(crate) struct Pinned {
     pub(crate) collection: Option<u64>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) front: bool,
+    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(skip_serializing_if = "crate::repos::Segment::is_default")]
+    pub(crate) segment: crate::repos::Segment,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -742,6 +747,7 @@ fn merged<T: Serialize>(
             ("repositories", Some(theirs)) => repositories(&value, before, theirs),
             ("collections", Some(theirs)) => crate::collections::merged(&value, before, theirs),
             ("fetched", Some(theirs)) => crate::overview::fetch::merged(&value, theirs),
+            ("activity", Some(theirs)) => crate::repos::activity::merged(&value, theirs),
             (_, Some(theirs)) if before == Some(&value) => theirs.clone(),
             _ => value,
         };
@@ -811,7 +817,9 @@ mod tests {
             tab_names: vec![Named { path: b"/tmp/Cedar".to_vec(), name: "Review".into() }],
             projects: Some(b"/tmp/projects".to_vec()),
             collections: Vec::new(),
-            overview: Some(Pinned { shown: "collection".into(), collection: Some(7), front: true }),
+            overview: Some(Pinned {
+                shown: "collection".into(), collection: Some(7), front: true, segment: crate::repos::Segment::Activity,
+            }),
             fetched: vec![crate::overview::fetch::Fetched {
                 dir: b"/tmp/Cedar/.git".to_vec(),
                 at: Some(1_795_000_100),
@@ -820,6 +828,7 @@ mod tests {
                 failures: 1,
                 noted: 1_795_000_160,
             }],
+            activity: Vec::new(),
         };
         crate::collections::make(&mut memory.collections, 7, "Cedar platform", Some(Path::new("/tmp/cedar")), &[PathBuf::from("/tmp/cedar/api")]).unwrap();
         memory.add_recent(Path::new("/tmp/Oak"), 1_795_000_000);

@@ -398,7 +398,7 @@ pub(crate) struct Shown {
     pub(crate) stale: bool,
     pub(crate) pinned: bool,
     pub(crate) needs: Option<(usize, bool)>,
-    pub(crate) checks_failed: bool,
+    pub(crate) attention: Option<(crate::overview::rank::Tint, String)>,
     pub(crate) held: Vec<PathBuf>,
 }
 
@@ -494,12 +494,7 @@ impl Shown {
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
             needs: pinned.then(|| needs(open.ui.repos.shown(), cx)).flatten(),
-            checks_failed: open.repo.as_ref().is_some_and(|repo| {
-                crate::overview::shared(cx).is_some_and(|model| {
-                    model.read(cx).cache().record(&repo.root).and_then(crate::overview::Record::hosted)
-                        .is_some_and(|row| !row.stale(crate::view::now()) && row.checks().is_some_and(|checks| checks.state == crate::github::RunState::Failed))
-                })
-            }),
+            attention: open.repo.as_ref().and_then(|repo| repository_attention(&repo.root, cx)),
             held: match &open.repo {
                 Some(repo) if crate::autofetch::held(&open.ui.jobs, open.ui.operation.active()) => vec![repo.common_dir().to_owned(), repo.root.clone()],
                 Some(_) => Vec::new(),
@@ -508,6 +503,17 @@ impl Shown {
             pinned,
         }
     }
+}
+
+fn repository_attention(path: &Path, cx: &App) -> Option<(crate::overview::rank::Tint, String)> {
+    let model = crate::overview::shared(cx)?;
+    let model = model.read(cx);
+    let record = model.cache().record(path).filter(|record| model.cache().running() && record.listed)?;
+    if !record.attention.counted(model.pace().confirm) {
+        return None;
+    }
+    let verdict = record.verdict(path, false, crate::view::now())?;
+    (verdict.section() == crate::overview::Section::Needs).then(|| (verdict.condition.tint(), verdict.reason))
 }
 
 fn needs(shown: Option<u64>, cx: &App) -> Option<(usize, bool)> {
@@ -804,6 +810,9 @@ impl Workspace {
         for (index, tab) in self.tabs.iter().enumerate() {
             tab.update(cx, |tab, _| tab.front = index == front);
         }
+        if let Some(pinned) = &pinned {
+            self.tabs[0].update(cx, |tab, cx| crate::repos::set_segment(tab, pinned.segment, cx));
+        }
         if base == 1 && front != 0 {
             crate::overview::hold(cx);
             self.tabs[0].update(cx, |tab, cx| crate::repos::relist(tab, cx));
@@ -847,7 +856,9 @@ impl Workspace {
             }
             Request::Open { path, then } => {
                 if let Some(index) = self.holding(&path, cx) {
-                    return self.bring(index, window, cx);
+                    self.bring(index, window, cx);
+                    self.tabs[index].update(cx, |tab, cx| then(tab, cx));
+                    return;
                 }
                 let front = self.front().clone();
                 let behind = engaged(front.read(cx));
@@ -1239,7 +1250,7 @@ impl Workspace {
                 .or_else(|| self.saved.as_ref().and_then(|saved| saved.1.clone()).filter(|root| roots.contains(root))),
             shown => shown.repo.as_ref().map(|repo| repo.root.clone()),
         };
-        let pinned = self.tabs.first().map(|tab| tab.read(cx)).filter(|tab| is_overview(tab)).map(|tab| tab.ui.repos.page().pinned(self.front == 0));
+        let pinned = self.tabs.first().map(|tab| tab.read(cx)).filter(|tab| is_overview(tab)).map(|tab| tab.ui.repos.pinned(self.front == 0));
         let session = (roots, front, named, pinned);
         if self.saved.as_ref() != Some(&session) {
             if self.saved.is_some() {
@@ -1440,10 +1451,13 @@ fn button<T: Desk>(index: usize, offset: usize, shown: &Shown, front: bool, cx: 
     } else {
         None
     };
-    let mark = mark.or_else(|| shown.checks_failed.then(|| {
-        div().size(px(7.)).rounded_full().bg(rgb(palette().deleted))
+    let mark = mark.or_else(|| shown.attention.as_ref().map(|(tint, _)| {
+        div().size(px(7.)).rounded_full().bg(rgb(crate::repos::table::tint(*tint)))
     }));
-    let tip = if shown.checks_failed { format!("{tip}\nGitHub checks failed") } else { tip };
+    let tip = match &shown.attention {
+        Some((_, reason)) => format!("{tip}\n{reason}"),
+        None => tip,
+    };
     let close = kit::icon_btn(
         ("tab-close", index),
         "x",
