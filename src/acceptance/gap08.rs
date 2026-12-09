@@ -248,7 +248,9 @@ impl Replay<'_> {
             return Err(format!("The graph is {content} px of lanes with the layout {layout:?}").into());
         }
         let widths = self.drawn_columns()?;
-        if (widths.graph, widths.author, widths.date, widths.sha) != (TWELVE_LANES, 140., 84., 66.) || widths.description < columns::DESCRIPTION_MIN {
+        if (widths.graph, widths.author, widths.changes, widths.date, widths.sha) != (TWELVE_LANES, 0., 120., 84., 0.)
+            || widths.description < columns::DESCRIPTION_MIN
+        {
             return Err(format!("The columns are drawn as {widths:?}").into());
         }
 
@@ -260,10 +262,10 @@ impl Replay<'_> {
             ("columns.graph", "Graph", Some(true), false),
             ("columns.description", "Description", Some(true), true),
             ("columns.bodies", "Commit body preview", Some(false), false),
-            ("columns.author", "Author", Some(true), false),
-            ("columns.changes", "Changes", Some(false), false),
+            ("columns.author", "Author", Some(false), false),
+            ("columns.changes", "Changes", Some(true), false),
             ("columns.date", "Date", Some(true), false),
-            ("columns.sha", "SHA", Some(true), false),
+            ("columns.sha", "SHA", Some(false), false),
             ("graph.jump-pinned", "Jump to the pinned branch", None, false),
             ("columns.reset", "Reset columns", None, false),
         ]
@@ -275,41 +277,41 @@ impl Replay<'_> {
         }
         let untick = rows
             .into_iter()
-            .find(|row| row.0 == "columns.author")
+            .find(|row| row.0 == "columns.changes")
             .and_then(|row| row.4)
-            .ok_or("The Author row has no action")?;
+            .ok_or("The Changes row has no action")?;
         self.action(untick)?;
         self.action(Action::Columns(columns::Action::Resize(Column::Date, 120.)))?;
-        self.until("the Author column hidden and Date widened", |tab| {
+        self.until("the Changes column hidden and Date widened", |tab| {
             tab.ui.menu.is_none()
-                && !tab.ui.graph_columns.layout.shows(Column::Author)
+                && !tab.ui.graph_columns.layout.shows(Column::Changes)
                 && tab.ui.graph_columns.layout.date == 120.
         })
         .await?;
         let widths = self.drawn_columns()?;
-        if (widths.author, widths.date, widths.sha) != (0., 120., 66.) {
-            return Err(format!("With Author hidden the columns are drawn as {widths:?}").into());
+        if (widths.author, widths.changes, widths.date, widths.sha) != (0., 0., 120., 0.) {
+            return Err(format!("With Changes hidden the columns are drawn as {widths:?}").into());
         }
         let stored = self.saved_columns()?;
-        if stored["hidden"] != serde_json::json!(["author"]) || stored["date"] != 120. {
+        if stored["hidden"] != serde_json::json!(["changes"]) || stored["date"] != 120. {
             return Err(format!("settings.json holds the columns {stored}").into());
         }
 
         self.relaunch().await?;
-        self.until("Column-camp reopened with Author still hidden", |tab| {
+        self.until("Column-camp reopened with Changes still hidden", |tab| {
             tab.ui.repo == "Column-camp"
                 && tab.ui.history.len() == LANE_COUNT + 2
-                && !tab.ui.graph_columns.layout.shows(Column::Author)
+                && !tab.ui.graph_columns.layout.shows(Column::Changes)
                 && tab.ui.graph_columns.layout.date == 120.
         })
         .await?;
         let widths = self.drawn_columns()?;
-        if (widths.graph, widths.author, widths.date, widths.sha) != (TWELVE_LANES, 0., 120., 66.) {
+        if (widths.graph, widths.changes, widths.date, widths.sha) != (TWELVE_LANES, 0., 120., 0.) {
             return Err(format!("After the relaunch the columns are drawn as {widths:?}").into());
         }
-        let author = self.column_menu()?.into_iter().find(|row| row.0 == "columns.author").map(|row| row.2);
-        if author != Some(Some(false)) {
-            return Err(format!("After the relaunch the Author row is ticked {author:?}").into());
+        let changes = self.column_menu()?.into_iter().find(|row| row.0 == "columns.changes").map(|row| row.2);
+        if changes != Some(Some(false)) {
+            return Err(format!("After the relaunch the Changes row is ticked {changes:?}").into());
         }
         self.action(Action::Dismiss)?;
 
@@ -356,7 +358,7 @@ impl Replay<'_> {
         self.action(reset)?;
         self.until("the standard columns back", |tab| tab.ui.graph_columns.layout == Layout::default()).await?;
         let widths = self.drawn_columns()?;
-        if (widths.graph, widths.author, widths.date, widths.sha) != (TWELVE_LANES, 140., 84., 66.) {
+        if (widths.graph, widths.author, widths.changes, widths.date, widths.sha) != (TWELVE_LANES, 0., 120., 84., 0.) {
             return Err(format!("After the reset the columns are drawn as {widths:?}").into());
         }
         let stored = self.saved_columns()?;

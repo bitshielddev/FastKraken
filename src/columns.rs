@@ -40,7 +40,7 @@ impl Column {
     pub(crate) const RIGHT: [Column; 4] = [Column::Author, Column::Changes, Column::Date, Column::Sha];
 
     pub(crate) fn optional(self) -> bool {
-        self == Column::Changes
+        matches!(self, Column::Author | Column::Sha)
     }
 
     pub(crate) fn title(self) -> &'static str {
@@ -68,7 +68,7 @@ impl Column {
     fn standard(self) -> f32 {
         match self {
             Column::Author => 140.,
-            Column::Changes => 90.,
+            Column::Changes => 120.,
             Column::Date => 84.,
             Column::Sha => 66.,
             Column::Graph | Column::Description => 0.,
@@ -595,96 +595,108 @@ mod tests {
         Layout::default()
     }
 
+    fn without_changes() -> Layout {
+        Layout { hidden: vec![Column::Changes], shown: vec![Column::Author, Column::Sha], ..Layout::default() }
+    }
+
     #[test]
     fn wide_centres_draw_every_column_at_its_chosen_width() {
-        let widths = layout().resolve(1000., AUTO);
+        let widths = without_changes().resolve(1000., AUTO);
         assert_eq!((widths.graph, widths.author, widths.date, widths.sha), (AUTO, 140., 84., 66.));
         assert_eq!(widths.description, 1000. - AUTO - 140. - 84. - 66.);
     }
 
     #[test]
     fn hidden_columns_take_no_room_and_description_never_hides() {
-        let hidden = layout().toggled(Column::Author).toggled(Column::Sha).toggled(Column::Description);
-        assert_eq!(hidden.hidden, [Column::Author, Column::Sha]);
+        let hidden = layout().toggled(Column::Changes).toggled(Column::Date).toggled(Column::Description);
+        assert_eq!(hidden.hidden, [Column::Changes, Column::Date]);
         assert!(hidden.shows(Column::Description));
         let widths = hidden.resolve(800., AUTO);
-        assert_eq!((widths.author, widths.sha), (0., 0.));
-        assert_eq!(widths.description, 800. - AUTO - 84.);
-        let shown = hidden.toggled(Column::Author);
-        assert_eq!(shown.hidden, [Column::Sha]);
+        assert_eq!((widths.changes, widths.date), (0., 0.));
+        assert_eq!(widths.description, 800. - AUTO);
+        let shown = hidden.toggled(Column::Changes);
+        assert_eq!(shown.hidden, [Column::Date]);
     }
 
     #[test]
     fn narrow_centres_shrink_columns_to_their_minimums_before_description_gives_way() {
-        let wide = layout().resolve(AUTO + 140. + 84. + 66. + DESCRIPTION_MIN, AUTO);
+        let wide = without_changes().resolve(AUTO + 140. + 84. + 66. + DESCRIPTION_MIN, AUTO);
         assert_eq!(wide.description, DESCRIPTION_MIN);
         assert_eq!(wide.author, 140.);
-        let squeezed = layout().resolve(500., AUTO);
+        let squeezed = without_changes().resolve(500., AUTO);
         assert!((squeezed.description - DESCRIPTION_MIN).abs() < 0.01, "{squeezed:?}");
         assert!(squeezed.author < 140. && squeezed.author > 28., "{squeezed:?}");
         let fixed = squeezed.graph + squeezed.author + squeezed.date + squeezed.sha;
         assert!((fixed - (500. - DESCRIPTION_MIN)).abs() < 0.01);
-        let tight = layout().resolve(250., AUTO);
+        let tight = without_changes().resolve(250., AUTO);
         assert_eq!((tight.graph, tight.author, tight.date, tight.sha), (GRAPH_MIN, 28., 56., 52.));
         assert_eq!(tight.description, 250. - GRAPH_MIN - 28. - 56. - 52.);
-        let none = layout().resolve(100., AUTO);
+        let none = without_changes().resolve(100., AUTO);
         assert_eq!(none.description, 0.);
     }
 
     #[test]
     fn dragging_a_divider_follows_the_pointer_within_the_room_left() {
         let available = 1000.;
-        let graph = layout().dragged(Column::Graph, 202., available, AUTO);
+        let graph = without_changes().dragged(Column::Graph, 202., available, AUTO);
         assert_eq!(graph.graph, Some(200.));
-        let widths = layout().resolve(available, AUTO);
+        let widths = without_changes().resolve(available, AUTO);
         let sha_left = available + ROW_EDGE - widths.sha;
-        let sha = layout().dragged(Column::Sha, sha_left - 30., available, AUTO);
+        let sha = without_changes().dragged(Column::Sha, sha_left - 30., available, AUTO);
         assert_eq!(sha.sha, 96.);
         let date_left = available + ROW_EDGE - widths.sha - widths.date;
-        let date = layout().dragged(Column::Date, date_left + 10., available, AUTO);
+        let date = without_changes().dragged(Column::Date, date_left + 10., available, AUTO);
         assert_eq!(date.date, 74.);
-        assert_eq!(layout().dragged(Column::Author, 0., available, AUTO).author, 400.);
-        let author = layout().dragged(Column::Author, 0., 600., AUTO);
+        assert_eq!(without_changes().dragged(Column::Author, 0., available, AUTO).author, 400.);
+        let author = without_changes().dragged(Column::Author, 0., 600., AUTO);
         assert_eq!(author.author, 600. - DESCRIPTION_MIN - AUTO - 84. - 66.);
-        let tiny = layout().dragged(Column::Graph, -50., available, AUTO);
+        let tiny = without_changes().dragged(Column::Graph, -50., available, AUTO);
         assert_eq!(tiny.graph, Some(GRAPH_MIN));
-        assert_eq!(layout().dragged(Column::Description, 300., available, AUTO), layout());
+        assert_eq!(without_changes().dragged(Column::Description, 300., available, AUTO), without_changes());
     }
 
     #[test]
     fn stored_layouts_are_cleaned_and_unknown_columns_dropped() {
         let read: Layout = serde_json::from_str(
-            r#"{"hidden": ["sha", "description", "changes", "sha"], "graph": 9000, "author": -4, "date": 100}"#,
+            r#"{"hidden": ["date", "description", "sha", "changes", "date"], "shown": ["date", "author"], "graph": 9000, "author": -4, "date": 100}"#,
         )
         .unwrap();
         let clean = read.sanitized();
-        assert_eq!(clean.hidden, [Column::Sha]);
+        assert_eq!(clean.hidden, [Column::Changes, Column::Date]);
+        assert_eq!(clean.shown, [Column::Author]);
         assert_eq!(clean.graph, Some(GRAPH_MAX));
         assert_eq!((clean.author, clean.date, clean.sha), (28., 100., 66.));
         let saved = serde_json::to_value(&clean).unwrap();
-        assert_eq!(saved["hidden"], serde_json::json!(["sha"]));
+        assert_eq!(saved["hidden"], serde_json::json!(["changes", "date"]));
+        assert_eq!(saved["shown"], serde_json::json!(["author"]));
     }
 
     #[test]
-    fn the_changes_column_is_off_until_chosen_and_sits_between_author_and_date() {
-        assert!(!layout().shows(Column::Changes));
-        let before: Layout = serde_json::from_str(r#"{"hidden": [], "author": 150}"#).unwrap();
-        assert!(!before.sanitized().shows(Column::Changes));
-        let chosen = layout().toggled(Column::Changes);
-        assert_eq!(chosen.shown, [Column::Changes]);
-        assert!(chosen.hidden.is_empty() && chosen.shows(Column::Changes));
+    fn changes_is_shown_and_author_and_sha_wait_until_chosen() {
+        let fresh = layout();
+        assert!(fresh.shows(Column::Changes) && !fresh.shows(Column::Author) && !fresh.shows(Column::Sha));
+        let widths = fresh.resolve(1000., AUTO);
+        assert_eq!((widths.author, widths.changes, widths.date, widths.sha), (0., 120., 84., 0.));
+        assert_eq!(widths.description, 1000. - AUTO - 120. - 84.);
+        let before: Layout = serde_json::from_str(r#"{"hidden": ["date"], "shown": ["changes"], "author": 150}"#).unwrap();
+        let upgraded = before.sanitized();
+        assert!(upgraded.shows(Column::Changes) && !upgraded.shows(Column::Author) && !upgraded.shows(Column::Sha));
+        assert_eq!(upgraded.hidden, [Column::Date]);
+        assert!(upgraded.shown.is_empty());
+        let chosen = fresh.toggled(Column::Sha).toggled(Column::Author);
+        assert_eq!(chosen.shown, [Column::Author, Column::Sha]);
+        assert!(chosen.hidden.is_empty());
         let widths = chosen.resolve(1000., AUTO);
-        assert_eq!(widths.changes, 90.);
-        assert_eq!(widths.description, 1000. - AUTO - 140. - 90. - 84. - 66.);
-        assert_eq!(layout().resolve(1000., AUTO).changes, 0.);
+        assert_eq!((widths.author, widths.changes, widths.date, widths.sha), (140., 120., 84., 66.));
         let date_left = 1000. + ROW_EDGE - widths.sha - widths.date;
         let changes_left = date_left - widths.changes;
-        assert_eq!(chosen.dragged(Column::Changes, changes_left - 20., 1000., AUTO).changes, 110.);
+        assert_eq!(chosen.dragged(Column::Changes, changes_left - 20., 1000., AUTO).changes, 140.);
         assert_eq!(Column::RIGHT, [Column::Author, Column::Changes, Column::Date, Column::Sha]);
-        assert!(!chosen.toggled(Column::Changes).shows(Column::Changes));
-        let odd: Layout = serde_json::from_str(r#"{"shown": ["sha", "changes", "changes"], "changes": 9}"#).unwrap();
+        assert!(!chosen.toggled(Column::Author).shows(Column::Author));
+        assert_eq!(fresh.toggled(Column::Changes).hidden, [Column::Changes]);
+        let odd: Layout = serde_json::from_str(r#"{"shown": ["changes", "sha", "sha"], "changes": 9}"#).unwrap();
         let clean = odd.sanitized();
-        assert_eq!((clean.shown.as_slice(), clean.changes), ([Column::Changes].as_slice(), 48.));
+        assert_eq!((clean.shown.as_slice(), clean.changes), ([Column::Sha].as_slice(), 48.));
     }
 
     #[test]

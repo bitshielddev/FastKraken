@@ -2025,7 +2025,10 @@ pub(crate) fn author_tip(author: &str, email: &str) -> String {
     if email.is_empty() { author.to_owned() } else { format!("{author} <{email}>") }
 }
 
-const CHANGE_COUNT: f32 = 22.;
+const CHANGE_NUMBERS: f32 = 64.;
+const CHANGE_GAP: f32 = 6.;
+const CHANGE_BAR: f32 = 40.;
+const CHANGE_BAR_LEAST: f32 = 12.;
 const CELL_GAP: f32 = 8.;
 
 fn change_bar(size: crate::changes::Size, most: u32, room: f32) -> Div {
@@ -2053,14 +2056,42 @@ fn tipped<F: Fn(&mut Window, &mut App) -> gpui::AnyView + 'static>(
     }
 }
 
-fn changes_cell(width: f32, size: Option<(crate::changes::Size, u32)>, color: u32, pointed: bool) -> gpui::AnyElement {
-    let cell = div().w(px(width)).flex().items_center().flex_shrink_0().overflow_hidden().pr_2().gap(px(4.));
+fn change_bar_room(width: f32) -> Option<f32> {
+    let room = (width - CELL_GAP - CHANGE_GAP - CHANGE_NUMBERS).min(CHANGE_BAR);
+    (room >= CHANGE_BAR_LEAST).then_some(room)
+}
+
+fn working_summary(unstaged: usize, staged: usize, working: crate::changes::Working) -> Div {
+    let side = |count: usize, word: &str, size: crate::changes::Size| {
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(CHANGE_GAP))
+            .child(kit::fit(format!("{count} {word}")).size(TEXT_SMALL).color(palette().text_3))
+            .when(count > 0, |d| d.child(crate::changes::counts(size, TEXT_SMALL, FontWeight::NORMAL)))
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(CHANGE_GAP))
+        .overflow_hidden()
+        .child(side(unstaged, "unstaged", working.unstaged))
+        .child(div().flex_shrink_0().child(kit::fit("·").size(TEXT_SMALL).color(palette().text_3)))
+        .child(side(staged, "staged", working.staged))
+}
+
+fn changes_cell(width: f32, size: Option<(crate::changes::Size, u32)>, pointed: bool) -> gpui::AnyElement {
+    let cell = div().w(px(width)).flex().items_center().flex_shrink_0().overflow_hidden().pr_2().gap(px(CHANGE_GAP));
     match size {
         Some((size, most)) => {
-            let room = (width - 8. - 4. - CHANGE_COUNT).max(0.);
             let cell = cell
-                .child(div().w(px(CHANGE_COUNT)).flex_shrink_0().child(kit::fit(size.files.to_string()).size(TEXT_SMALL).color(color)))
-                .child(change_bar(size, most, room));
+                .child(crate::changes::counts(size, TEXT_SMALL, FontWeight::NORMAL).flex_1())
+                .when_some(change_bar_room(width), |cell, room| {
+                    cell.child(div().w(px(room)).flex_shrink_0().child(change_bar(size, most, room)))
+                });
             tipped(cell, "changes", pointed.then(|| kit::tip_with(move || size.tip())))
         }
         None => cell.into_any_element(),
@@ -2108,7 +2139,7 @@ fn history_metadata(
             };
             d.child(cell)
         })
-        .when(widths.changes > 0., |d| d.child(changes_cell(widths.changes, size, color, pointed)))
+        .when(widths.changes > 0., |d| d.child(changes_cell(widths.changes, size, pointed)))
         .when(widths.date > 0., |d| {
             let text = kit::fit(crate::dates::in_graph(time, date, now, dates)).size(TEXT_SMALL).color(color).cell(widths.date, CELL_GAP);
             d.child(match pointed && time > 0 {
@@ -2586,6 +2617,7 @@ fn history<T: Desk>(app: &T, centre_width: f32, cx: &mut Context<T>) -> Div {
         .child(headings)
         .child({
             let conflicted = ui.operation.active();
+            let sized = (!conflicted && ui.changed_count() > 0).then(|| ui.changes.working()).flatten();
             let (title, summary) = crate::operation::row_text(ui).unwrap_or_else(|| {
                 if ui.changed_count() == 0 {
                     ("Working tree".to_owned(), "Working tree clean".to_owned())
@@ -2628,7 +2660,10 @@ fn history<T: Desk>(app: &T, centre_width: f32, cx: &mut Context<T>) -> Div {
                             } else {
                                 kit::any(div().flex_shrink_0().child(title))
                             })
-                            .child(kit::fit(summary).size(TEXT_SMALL).color(palette().text_3).grow()),
+                            .child(match sized {
+                                Some(working) => kit::any(working_summary(unstaged.len(), staged.len(), working)),
+                                None => kit::any(kit::fit(summary).size(TEXT_SMALL).color(palette().text_3).grow()),
+                            }),
                     )
                     .on_click(cx.listener(|app, event: &gpui::ClickEvent, w, cx| match crate::compare::how(event.modifiers()) {
                         Some(how) => {
@@ -2721,6 +2756,11 @@ fn changes<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                                 "repo.unstage-all",
                             )
                         };
+                        let size = ui
+                            .changes
+                            .working()
+                            .filter(|_| count > 0 && !ui.operation.active())
+                            .map(|working| if i == 0 { working.unstaged } else { working.staged });
                         return div()
                             .h(whole_px(FILE_ROW))
                             .w_full()
@@ -2732,6 +2772,7 @@ fn changes<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                             .child(kit::label(name))
                             .child(kit::label(file_list::count_label(ui, which)).font_weight(FontWeight::MEDIUM))
                             .child(kit::grow())
+                            .when_some(size, |row, size| row.child(crate::changes::counts(size, TEXT_TINY, FontWeight::MEDIUM)))
                             .when(count > 0, |row| {
                                 row.child(
                                     kit::btn(id, label)
@@ -3605,6 +3646,14 @@ pub(crate) fn copy(text: String, cx: &mut App) {
 mod tests {
     use super::*;
     use crate::commands::Target;
+
+    #[test]
+    fn the_change_bar_shows_only_once_the_numbers_have_their_room() {
+        assert_eq!(change_bar_room(120.), Some(CHANGE_BAR));
+        assert_eq!(change_bar_room(90.), Some(12.));
+        assert_eq!(change_bar_room(80.), None);
+        assert_eq!(change_bar_room(48.), None);
+    }
 
     #[test]
     fn only_a_renamed_row_takes_the_rename_diff_and_header() {

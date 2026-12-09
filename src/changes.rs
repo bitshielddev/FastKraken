@@ -1,8 +1,20 @@
-use crate::{Tab, repository::Repository};
-use gpui::{Context, Window};
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::{
+    Tab, kit,
+    repository::{Repository, checked},
+    theme::{palette, px},
+};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, Metadata},
+    io::Read,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 pub(crate) const BATCH: usize = 64;
+const UNTRACKED_LARGEST: u64 = 64 << 20;
+const BINARY_PROBE: usize = 8000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Size {
@@ -14,6 +26,14 @@ pub(crate) struct Size {
 impl Size {
     pub(crate) fn lines(&self) -> u32 {
         self.added.saturating_add(self.deleted)
+    }
+
+    fn plus(self, other: Size) -> Size {
+        Size {
+            files: self.files.saturating_add(other.files),
+            added: self.added.saturating_add(other.added),
+            deleted: self.deleted.saturating_add(other.deleted),
+        }
     }
 
     pub(crate) fn tip(&self) -> String {
@@ -30,17 +50,39 @@ impl Size {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Working {
+    pub(crate) unstaged: Size,
+    pub(crate) staged: Size,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+type Counted = HashMap<PathBuf, (Stamp, u32)>;
+
 #[derive(Debug, Default)]
 pub(crate) struct State {
     sizes: HashMap<String, Size>,
     asked: HashSet<String>,
     queue: VecDeque<String>,
     running: bool,
+    working: Option<Working>,
+    measuring: bool,
+    remeasure: bool,
+    counted: Counted,
 }
 
 impl State {
     pub(crate) fn of(&self, oid: &str) -> Option<Size> {
         self.sizes.get(oid).copied()
+    }
+
+    pub(crate) fn working(&self) -> Option<Working> {
+        self.working
     }
 
     pub(crate) fn unknown<'a>(&self, oids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -79,23 +121,162 @@ pub(crate) fn parse(output: &str) -> HashMap<String, Size> {
             continue;
         }
         let Some(size) = current.as_ref().and_then(|oid| sizes.get_mut(oid)) else { continue };
-        for part in trimmed.split(", ") {
-            let Some((number, what)) = part.split_once(' ') else { continue };
-            let Ok(number) = number.parse::<u32>() else { continue };
-            if what.starts_with("file") {
-                size.files = number;
-            } else if what.starts_with("insertion") {
-                size.added = number;
-            } else if what.starts_with("deletion") {
-                size.deleted = number;
-            }
-        }
+        tally_into(size, trimmed);
     }
     sizes
 }
 
+fn tally(line: &str) -> Size {
+    let mut size = Size::default();
+    tally_into(&mut size, line);
+    size
+}
+
+fn tally_into(size: &mut Size, line: &str) {
+    for part in line.trim().split(", ") {
+        let Some((number, what)) = part.split_once(' ') else { continue };
+        let Ok(number) = number.parse::<u32>() else { continue };
+        if what.starts_with("file") {
+            size.files = number;
+        } else if what.starts_with("insertion") {
+            size.added = number;
+        } else if what.starts_with("deletion") {
+            size.deleted = number;
+        }
+    }
+}
+
 pub(crate) fn measure(repo: &Repository, oids: &[String]) -> Result<HashMap<String, Size>, String> {
     Ok(parse(&repo.commit_sizes(oids)?))
+}
+
+fn diff_size(repo: &Repository, staged: bool) -> Result<Size, String> {
+    let mut command = repo.read_command();
+    command.args(["diff", "--shortstat", "--no-ext-diff", "--no-textconv", "--no-color"]);
+    if staged {
+        command.args(["--cached", "--find-renames"]);
+    }
+    Ok(tally(&String::from_utf8_lossy(&checked(&mut command)?)))
+}
+
+fn lines_in(path: &Path, meta: &Metadata) -> u32 {
+    if meta.file_type().is_symlink() {
+        return 1;
+    }
+    if !meta.is_file() || meta.len() > UNTRACKED_LARGEST {
+        return 0;
+    }
+    let Ok(mut file) = fs::File::open(path) else { return 0 };
+    let mut buffer = vec![0u8; 64 * 1024];
+    let (mut read, mut breaks, mut last) = (0usize, 0usize, None);
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return 0,
+        };
+        let chunk = &buffer[..count];
+        if read < BINARY_PROBE && chunk[..count.min(BINARY_PROBE - read)].contains(&0) {
+            return 0;
+        }
+        read += count;
+        breaks += chunk.iter().filter(|byte| **byte == b'\n').count();
+        last = chunk.last().copied();
+    }
+    let partial = usize::from(last.is_some_and(|byte| byte != b'\n'));
+    u32::try_from(breaks + partial).unwrap_or(u32::MAX)
+}
+
+fn untracked_size(root: &Path, paths: &[PathBuf], before: &Counted) -> (Size, Counted) {
+    let mut size = Size::default();
+    let mut counted = Counted::new();
+    for path in paths {
+        let full = root.join(path);
+        let Ok(meta) = fs::symlink_metadata(&full) else { continue };
+        let stamp = Stamp { len: meta.len(), modified: meta.modified().ok() };
+        let lines = match before.get(path) {
+            Some((seen, lines)) if *seen == stamp => *lines,
+            _ => lines_in(&full, &meta),
+        };
+        counted.insert(path.clone(), (stamp, lines));
+        size = size.plus(Size { files: 1, added: lines, deleted: 0 });
+    }
+    (size, counted)
+}
+
+fn measure_working(
+    repo: &Repository,
+    sides: (bool, bool),
+    untracked: &[PathBuf],
+    before: Counted,
+) -> (Result<Working, String>, Counted) {
+    let (unstaged, staged) = sides;
+    let (fresh, counted) = if unstaged { untracked_size(&repo.root, untracked, &before) } else { (Size::default(), before) };
+    let measured = (|| {
+        Ok(Working {
+            unstaged: if unstaged { diff_size(repo, false)?.plus(fresh) } else { Size::default() },
+            staged: if staged { diff_size(repo, true)? } else { Size::default() },
+        })
+    })();
+    (measured, counted)
+}
+
+pub(crate) fn status_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let state = &mut tab.ui.changes;
+    if state.measuring {
+        state.remeasure = true;
+        return;
+    }
+    let Some(repo) = tab.repo.clone() else { return };
+    let staged = tab.ui.files.iter().any(|file| file.staged);
+    let unstaged = tab.ui.files.iter().any(|file| !file.staged);
+    if !staged && !unstaged {
+        state.working = Some(Working::default());
+        state.counted.clear();
+        return;
+    }
+    let untracked: Vec<PathBuf> = tab
+        .ui
+        .files
+        .iter()
+        .filter(|file| !file.staged && file.status == "Untracked")
+        .map(|file| file.path.clone())
+        .collect();
+    let before = std::mem::take(&mut state.counted);
+    state.measuring = true;
+    let epoch = tab.epoch;
+    Tab::work(
+        cx,
+        move || measure_working(&repo, (unstaged, staged), &untracked, before),
+        move |tab, (measured, counted), cx| {
+            if tab.epoch != epoch {
+                return;
+            }
+            let state = &mut tab.ui.changes;
+            state.measuring = false;
+            state.counted = counted;
+            state.working = measured.ok();
+            cx.notify();
+            if std::mem::take(&mut state.remeasure) {
+                status_changed(tab, cx);
+            }
+        },
+    );
+}
+
+pub(crate) fn counts(size: Size, text: f32, weight: FontWeight) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .gap(px(5.))
+        .when(size.added > 0, |d| {
+            d.child(kit::fit(format!("+{}", size.added)).size(text).weight(weight).color(palette().added))
+        })
+        .when(size.deleted > 0, |d| {
+            d.child(kit::fit(format!("−{}", size.deleted)).size(text).weight(weight).color(palette().deleted))
+        })
 }
 
 fn run(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -179,6 +360,98 @@ mod tests {
         assert_eq!(before, (head(&f, "HEAD"), f.git(&["status", "--porcelain"])));
         assert!(measure(&f.repo, &["HEAD".to_owned()]).is_err());
         assert!(measure(&f.repo, &["0".repeat(40)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_renamed_file_counts_only_its_edited_lines() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.join("trail.txt"), "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
+        f.git(&["add", "trail.txt"]);
+        f.git(&["commit", "-qm", "Trail"]);
+        f.git(&["mv", "trail.txt", "route.txt"]);
+        std::fs::write(f.dir.join("route.txt"), "one\ntwo\nthree\nfour\nfive\nseven\n").unwrap();
+        f.git(&["commit", "-qam", "Rename"]);
+        let renamed = head(&f, "HEAD");
+        let sizes = measure(&f.repo, std::slice::from_ref(&renamed)).unwrap();
+        assert_eq!(sizes[&renamed], Size { files: 1, added: 1, deleted: 1 });
+    }
+
+    #[test]
+    fn staged_and_unstaged_work_are_measured_apart_with_new_files_counted_as_added_lines() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.join("camp.txt"), "tent\nstove\nlamp\n").unwrap();
+        std::fs::write(f.dir.join("old.txt"), "a\nb\nc\nd\ne\nf\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", "Camp"]);
+        std::fs::write(f.dir.join("camp.txt"), "tent\nstove\nlamp\nrope\n").unwrap();
+        f.git(&["add", "camp.txt"]);
+        std::fs::write(f.dir.join("camp.txt"), "tent\nlamp\nrope\nmap\n").unwrap();
+        f.git(&["mv", "old.txt", "new.txt"]);
+        std::fs::write(f.dir.join("notes.txt"), "first\nsecond\nno break").unwrap();
+        std::fs::write(f.dir.join("photo.bin"), [1u8, 0, 2, 0, 3]).unwrap();
+        let before = (head(&f, "HEAD"), f.git(&["status", "--porcelain"]));
+        let untracked = vec![PathBuf::from("notes.txt"), PathBuf::from("photo.bin"), PathBuf::from("gone.txt")];
+        let (measured, counted) = measure_working(&f.repo, (true, true), &untracked, Counted::new());
+        let working = measured.unwrap();
+        assert_eq!(working.staged, Size { files: 2, added: 1, deleted: 0 });
+        assert_eq!(working.unstaged, Size { files: 3, added: 4, deleted: 1 });
+        assert_eq!(counted.len(), 2);
+        let (only_staged, _) = measure_working(&f.repo, (false, true), &untracked, counted);
+        assert_eq!(only_staged.unwrap(), Working { unstaged: Size::default(), staged: working.staged });
+        assert_eq!(before, (head(&f, "HEAD"), f.git(&["status", "--porcelain"])));
+    }
+
+    #[test]
+    fn staged_work_is_measured_before_the_first_commit() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.join("a.txt"), "one\ntwo\n").unwrap();
+        f.git(&["add", "a.txt"]);
+        let (measured, _) = measure_working(&f.repo, (false, true), &[], Counted::new());
+        assert_eq!(measured.unwrap().staged, Size { files: 1, added: 2, deleted: 0 });
+    }
+
+    #[test]
+    fn untracked_lines_are_counted_as_git_would_add_them() {
+        let f = Fixture::new();
+        let cases: [(&str, &[u8], u32); 5] = [
+            ("empty.txt", b"", 0),
+            ("ends.txt", b"a\nb\n", 2),
+            ("open.txt", b"a\nb", 2),
+            ("crlf.txt", b"a\r\nb\r\n", 2),
+            ("binary.dat", b"text\0more\n", 0),
+        ];
+        for (name, bytes, lines) in cases {
+            let path = f.dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(lines_in(&path, &fs::symlink_metadata(&path).unwrap()), lines, "{name}");
+        }
+        let late = f.dir.join("late.dat");
+        let mut bytes = vec![b'x'; BINARY_PROBE + 10];
+        bytes.push(0);
+        bytes.push(b'\n');
+        std::fs::write(&late, &bytes).unwrap();
+        assert_eq!(lines_in(&late, &fs::symlink_metadata(&late).unwrap()), 1);
+        std::os::unix::fs::symlink("ends.txt", f.dir.join("link")).unwrap();
+        let link = f.dir.join("link");
+        assert_eq!(lines_in(&link, &fs::symlink_metadata(&link).unwrap()), 1);
+        std::fs::create_dir(f.dir.join("folder")).unwrap();
+        let folder = f.dir.join("folder");
+        assert_eq!(lines_in(&folder, &fs::symlink_metadata(&folder).unwrap()), 0);
+    }
+
+    #[test]
+    fn an_unchanged_untracked_file_is_not_read_again() {
+        let f = Fixture::new();
+        let path = f.dir.join("log.txt");
+        std::fs::write(&path, "a\nb\nc\n").unwrap();
+        let paths = vec![PathBuf::from("log.txt")];
+        let (first, counted) = untracked_size(&f.dir, &paths, &Counted::new());
+        assert_eq!(first, Size { files: 1, added: 3, deleted: 0 });
+        let (stamp, _) = counted[&paths[0]];
+        let planted: Counted = [(paths[0].clone(), (stamp, 99))].into();
+        assert_eq!(untracked_size(&f.dir, &paths, &planted).0.added, 99);
+        std::fs::write(&path, "a\nb\nc\nd\ne\n").unwrap();
+        assert_eq!(untracked_size(&f.dir, &paths, &planted).0.added, 5);
     }
 
     #[test]

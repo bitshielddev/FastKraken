@@ -113,8 +113,8 @@ impl Replay<'_> {
         Ok(self.tab.update(self.cx, |tab, window, _| {
             let viewport = f32::from(window.viewport_size().width) / factor;
             let (sidebar, centre, _) = tab.ui.columns_drawn(viewport);
-            let author = crate::columns::drawn(&tab.ui, centre).author;
-            (tab.ui.column_widths().0, tab.ui.graph_columns.layout.author, sidebar, author)
+            let changes = crate::columns::drawn(&tab.ui, centre).changes;
+            (tab.ui.column_widths().0, tab.ui.graph_columns.layout.changes, sidebar, changes)
         })?)
     }
 
@@ -359,30 +359,30 @@ impl Replay<'_> {
             gpui::px(tab.ui.columns_drawn(viewport).1 * 1.5)
         })?;
         self.tab.update(self.cx, |tab, _, cx| {
-            crate::columns::drag(tab, crate::columns::Column::Author, header - gpui::px(519.), header, cx)
+            crate::columns::drag(tab, crate::columns::Column::Changes, header - gpui::px(420.), header, cx)
         })?;
-        let (sidebar, author, _, _) = self.laid_out(1.5)?;
-        if !near(sidebar, 180.) || !near(author, 196.) {
-            return Err(format!("Dragging at 150% stored the sidebar at {sidebar} and Author at {author}").into());
+        let (sidebar, changes, _, _) = self.laid_out(1.5)?;
+        if !near(sidebar, 180.) || !near(changes, 196.) {
+            return Err(format!("Dragging at 150% stored the sidebar at {sidebar} and Changes at {changes}").into());
         }
-        let stored = (sidebar, author);
+        let stored = (sidebar, changes);
         for (percent, action) in [(100, zoom::Action::Actual), (80, zoom::Action::Set(80)), (150, zoom::Action::Set(150))] {
             self.action(Action::Zoom(action))?;
             self.expect_zoom(percent, "Zoom changed after the drags").await?;
-            let (sidebar, author, drawn_sidebar, drawn_author) = self.laid_out(percent as f32 / 100.)?;
-            if (sidebar, author) != stored || !near(drawn_sidebar, 180.) || !near(drawn_author, 196.) {
+            let (sidebar, changes, drawn_sidebar, drawn_changes) = self.laid_out(percent as f32 / 100.)?;
+            if (sidebar, changes) != stored || !near(drawn_sidebar, 180.) || !near(drawn_changes, 196.) {
                 return Err(format!(
-                    "At {percent}% the sidebar is stored {sidebar} and drawn {drawn_sidebar}, Author stored {author} and drawn {drawn_author}"
+                    "At {percent}% the sidebar is stored {sidebar} and drawn {drawn_sidebar}, Changes stored {changes} and drawn {drawn_changes}"
                 )
                 .into());
             }
         }
         self.cx.update(|cx| settings::flush(cx))?;
-        let on_disk = (saved(state, "state.json", &["columns", "sidebar"])?, saved(state, "settings.json", &["graph_columns", "author"])?);
+        let on_disk = (saved(state, "state.json", &["columns", "sidebar"])?, saved(state, "settings.json", &["graph_columns", "changes"])?);
         if on_disk.0.as_f64().is_none_or(|width| (width - 180.).abs() > 0.01)
             || on_disk.1.as_f64().is_none_or(|width| (width - 196.).abs() > 0.01)
         {
-            return Err(format!("state.json and settings.json hold the sidebar {} and Author {}", on_disk.0, on_disk.1).into());
+            return Err(format!("state.json and settings.json hold the sidebar {} and Changes {}", on_disk.0, on_disk.1).into());
         }
         self.action(Action::TogglePanel)?;
         self.action(Action::Zoom(zoom::Action::Actual))?;
@@ -548,6 +548,10 @@ impl Replay<'_> {
             tab.ui.repo == PORTRAITS && tab.ui.history.len() == 3 && tab.ui.pulls.loaded()
         })
         .await?;
+        let author = crate::columns::Column::Author;
+        if !self.tab.read_with(self.cx, |tab, _| tab.ui.graph_columns.layout.shows(author))? {
+            self.action(Action::Columns(crate::columns::Action::Toggle(author)))?;
+        }
         self.action(Action::Select(Selection::Commit(head.clone())))?;
         self.until("the newest portrait's details", |tab| tab.ui.inspection.subject.as_deref() == Some("Sit for Cedar Contributor")).await?;
         self.settle_frames().await?;

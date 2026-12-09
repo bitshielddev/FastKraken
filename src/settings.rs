@@ -878,8 +878,8 @@ mod tests {
             tab_width: Some(2),
             line_numbers: false,
             graph_columns: crate::columns::Layout {
-                hidden: vec![crate::columns::Column::Author],
-                shown: vec![crate::columns::Column::Changes],
+                hidden: vec![crate::columns::Column::Changes],
+                shown: vec![crate::columns::Column::Author],
                 graph: Some(210.),
                 author: 150.,
                 changes: 120.,

@@ -1682,7 +1682,7 @@ impl Repository {
             input.push(b'\n');
         }
         let mut command = self.read_command();
-        command.args(["diff-tree", "--stdin", "--shortstat", "--root", "--always", "--diff-merges=first-parent", "--no-color"]);
+        command.args(["diff-tree", "--stdin", "--shortstat", "--root", "--always", "--diff-merges=first-parent", "--find-renames", "--no-color"]);
         let output = run_with_input(&mut command, input).map_err(|e| format!("Run bundled Git: {e}"))?;
         Ok(String::from_utf8_lossy(&successful(output)?).into_owned())
     }

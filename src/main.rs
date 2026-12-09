@@ -655,6 +655,7 @@ impl Tab {
                         submodule::status_changed(tab, cx);
                         lfs::status_changed(tab, cx);
                         sparse::status_changed(tab, cx);
+                        changes::status_changed(tab, cx);
                         if let Some(Selection::File { path, staged }) = tab.ui.selection.clone() {
                             if tab
                                 .ui
