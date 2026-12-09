@@ -564,9 +564,64 @@ pub(crate) fn extend_menu(ui: &Ui, target: &Target, cx: &App, entries: &mut Vec<
         entries.splice(0..0, rows);
         return;
     }
+    if *target == Target::Picker {
+        entries.splice(0..0, picker_rows(ui, cx));
+        return;
+    }
+    if *target == Target::Projects {
+        entries.splice(0..0, projects_rows());
+        return;
+    }
     let Some(parent) = entries.iter_mut().find(|entry| entry.id == ADD.id) else { return };
     let rows = add_rows(ui, target, cx);
     parent.children.splice(0..0, rows);
+}
+
+fn plain(id: &'static str, title: &str, icon: &'static str, group: Group, action: view::Action) -> Entry {
+    Entry {
+        id,
+        title: title.to_owned(),
+        icon: Some(icon),
+        group,
+        shortcut: None,
+        danger: false,
+        disabled: None,
+        action: Some(action),
+        children: Vec::new(),
+        mark: None,
+        check: None,
+        note: None,
+    }
+}
+
+fn picker_rows(ui: &Ui, cx: &App) -> Vec<Entry> {
+    let page = ui.repos.page();
+    let show = |page: repos::Page| view::Action::Repos(repos::Action::Show(page));
+    let mut rows: Vec<Entry> = settings::memory(cx)
+        .map(|memory| memory.collections.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|collection| {
+            let icon = if collection.folder.is_some() { "folder" } else { "list" };
+            let mut row = plain("overview.collection", &collection.name, icon, Group::Repository, show(repos::Page::Collection(collection.id)));
+            row.check = Some(page == repos::Page::Collection(collection.id));
+            row
+        })
+        .collect();
+    let mut library = plain("overview.library", repos::LIBRARY, "grid", Group::Recent, show(repos::Page::Library(None)));
+    library.check = Some(matches!(page, repos::Page::Library(_)));
+    rows.push(library);
+    rows.push(plain("overview.new", "New collection…", "plus", Group::Create, show(repos::Page::New)));
+    rows
+}
+
+fn projects_rows() -> Vec<Entry> {
+    let act = |action| view::Action::Repos(action);
+    vec![
+        plain("overview.projects-look", "Look again", "fetch", Group::Manage, act(repos::Action::Rescan)),
+        plain("overview.projects-change", "Change…", "folder", Group::Manage, act(repos::Action::ChooseProjects)),
+        plain("overview.projects-forget", "Forget", "x", Group::Manage, act(repos::Action::ForgetProjects)),
+    ]
 }
 
 fn show_row(collection: &Collection) -> Entry {
@@ -888,6 +943,11 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
             let mut notice = Notice::new(Tone::Success, format!("Created the collection {}", collection.name), detail);
             if repos::managing(&tab.ui) {
                 repos::shown_now(tab, Some(id), cx);
+            } else if tab.repo.is_none() && tabs::ask(cx, tabs::Request::Overview { page: Some(repos::Page::Collection(id)), toggle: false }) {
+                let notice = notice;
+                tabs::ask(cx, tabs::Request::Tell(notice));
+                cx.notify();
+                return;
             } else {
                 notice = notice.offer("Show", view::Action::Collections(Action::Show(Some(id))));
             }

@@ -173,6 +173,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     if ui.opening.is_some() && ui.repo.is_empty() {
         return;
     }
+    if crate::repos::managing(ui) {
+        crate::repos::key(tab, action, window, cx);
+        return;
+    }
     if ui.repo.is_empty() {
         crate::start::key(tab, action, window, cx);
         return;

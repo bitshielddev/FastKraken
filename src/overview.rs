@@ -68,6 +68,7 @@ pub(crate) struct Record {
     checked: Option<Instant>,
     seen: Option<u64>,
     listed: bool,
+    library: bool,
     work: u8,
     probe: bool,
     urgent: bool,
@@ -110,9 +111,14 @@ impl Record {
 
     pub(crate) fn notes(&self, now: Instant, pace: &Pace) -> Vec<String> {
         let mut notes = Vec::new();
-        if self.listed && !self.live {
+        if self.listed && !self.live && self.library {
             notes.push(format!(
-                "Not watched live: only the first {LIVE} listed repositories are. Checked each time this list opens, and every {} minutes.",
+                "Not watched live: the Library is checked each time it is shown, and every {} minutes. Add it to a collection to watch it live.",
+                pace.unwatched.as_secs() / 60
+            ));
+        } else if self.listed && !self.live {
+            notes.push(format!(
+                "Not watched live: only {LIVE} repositories in collections are. Checked each time it is shown, and every {} minutes.",
                 pace.unwatched.as_secs() / 60
             ));
         }
@@ -286,6 +292,7 @@ fn check(path: &Path, known: Known, deadline: Instant, open: impl FnOnce(&Path) 
 pub(crate) struct Cache {
     records: HashMap<PathBuf, Record>,
     members: Vec<PathBuf>,
+    live: usize,
     visible: HashSet<PathBuf>,
     queue: BTreeSet<(Urgency, u64, PathBuf)>,
     limiter: Limiter,
@@ -358,15 +365,32 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     fn members(&mut self, paths: Vec<PathBuf>, now: Instant, pace: &Pace) -> bool {
-        if paths == self.members && self.listed == self.showing {
+        let live = paths.len();
+        self.list(paths, live, now, pace)
+    }
+
+    fn list(&mut self, paths: Vec<PathBuf>, live: usize, now: Instant, pace: &Pace) -> bool {
+        let limit = live.min(LIVE);
+        if paths == self.members && limit == self.live && self.listed == self.showing {
             return false;
         }
-        let before: Vec<PathBuf> = self.members.iter().take(LIVE).cloned().collect();
+        let before: Vec<PathBuf> = self.members.iter().take(self.live).cloned().collect();
         let listed: HashSet<PathBuf> = self.members.iter().cloned().collect();
         let watched: HashSet<&PathBuf> = before.iter().collect();
-        let staying: HashSet<&PathBuf> = paths.iter().take(LIVE).collect();
+        let staying: HashSet<&PathBuf> = paths.iter().take(limit).collect();
+        let kept: HashSet<&PathBuf> = paths.iter().collect();
         let running = self.running;
+        for path in self.members.iter().filter(|path| !kept.contains(path)) {
+            if let Some(record) = self.records.get_mut(path) {
+                record.dirty = 0;
+                record.first = None;
+                record.last = None;
+                record.asking.clear();
+                record.asked = None;
+            }
+        }
         for path in &self.members {
             if let Some(record) = self.records.get_mut(path) {
                 if running && record.live && record.repo.is_some() && !staying.contains(path) {
@@ -374,17 +398,20 @@ impl Cache {
                 }
                 record.listed = false;
                 record.live = false;
+                record.library = false;
             }
         }
         for (at, path) in paths.iter().enumerate() {
             let record = self.records.entry(path.clone()).or_default();
             record.listed = true;
-            record.live = at < LIVE;
+            record.live = at < limit;
+            record.library = at >= live;
             if running && record.live && !watched.contains(path) {
                 record.wake(now, pace);
             }
         }
         self.members = paths;
+        self.live = limit;
         self.listed = self.showing;
         let showing = self.showing;
         let unseen: Vec<PathBuf> = self
@@ -396,7 +423,15 @@ impl Cache {
         for path in unseen {
             self.want(&path, CHECK);
         }
-        self.members.iter().take(LIVE).ne(before.iter())
+        self.members.iter().take(limit).ne(before.iter())
+    }
+
+    fn glance(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if self.records.get(path).is_some_and(|record| record.listed && !record.live) {
+                self.want(path, CHECK);
+            }
+        }
     }
 
     fn visible(&mut self, paths: Vec<PathBuf>) {
@@ -656,7 +691,7 @@ impl Cache {
     fn places(&self) -> Vec<watcher::Place> {
         self.members
             .iter()
-            .take(LIVE)
+            .take(self.live)
             .filter_map(|path| {
                 let repo = self.records.get(path)?.repo.as_ref()?;
                 let mut git = vec![repo.git_dir().to_owned(), repo.common_dir().to_owned()];
@@ -880,13 +915,19 @@ fn later(model: &Entity<Overview>, cx: &mut App) {
     }
 }
 
-pub(crate) fn members(paths: Vec<PathBuf>, cx: &mut App) {
+pub(crate) fn listing(paths: Vec<PathBuf>, live: usize, cx: &mut App) {
     let model = model(cx);
     model.update(cx, |overview, _| {
-        if overview.cache.members(paths, Instant::now(), &overview.pace) {
+        if overview.cache.list(paths, live, Instant::now(), &overview.pace) {
             overview.rewatch.get_or_insert(Instant::now());
         }
     });
+    later(&model, cx);
+}
+
+pub(crate) fn glance(paths: &[PathBuf], cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, _| overview.cache.glance(paths));
     later(&model, cx);
 }
 
@@ -950,6 +991,7 @@ impl Overview {
     pub(crate) fn settled(&self) -> bool {
         self.rewatch.is_none() && self.cache.settled()
     }
+
 
     pub(crate) fn traffic(&self, path: &Path) -> Traffic {
         self.watching.as_ref().and_then(|watching| watching.router.lock().ok().map(|router| router.traffic(path))).unwrap_or_default()
@@ -1396,6 +1438,51 @@ mod tests {
             Work::Check(known) => known,
             _ => panic!("{} was not a check", job.path.display()),
         }
+    }
+
+    #[test]
+    fn collections_are_live_and_the_library_after_them_is_only_listed_and_glanced_at() {
+        let mut cache = shown(Instant::now());
+        let all = paths(&["/a", "/b", "/c", "/d"]);
+        assert!(cache.list(all.clone(), 2, Instant::now(), &Pace::default()));
+        let flags: Vec<(bool, bool, bool)> =
+            all.iter().map(|path| cache.record(path).map(|record| (record.listed, record.live, record.library)).unwrap()).collect();
+        assert_eq!(flags, [(true, true, false), (true, true, false), (true, false, true), (true, false, true)]);
+        assert!(!cache.list(all.clone(), 2, Instant::now(), &Pace::default()));
+        while !started(&mut cache).is_empty() {
+            for path in &all {
+                cache.land(path, Checked::default(), Instant::now());
+            }
+        }
+        assert_eq!(cache.pending(), 0);
+        cache.glance(&all);
+        assert_eq!(started(&mut cache), paths(&["/c", "/d"]));
+        assert!(cache.list(all.clone(), 3, Instant::now(), &Pace::default()));
+        assert!(cache.record(Path::new("/c")).is_some_and(|record| record.live && !record.library));
+        let crowd: Vec<PathBuf> = (0..LIVE + 5).map(|number| PathBuf::from(format!("/r{number}"))).collect();
+        cache.list(crowd.clone(), crowd.len(), Instant::now(), &Pace::default());
+        let live = crowd.iter().filter(|path| cache.record(path).is_some_and(|record| record.live)).count();
+        let library = crowd.iter().filter(|path| cache.record(path).is_some_and(|record| record.library)).count();
+        assert_eq!((live, library, cache.live), (LIVE, 0, LIVE));
+    }
+
+    #[test]
+    fn a_repository_that_leaves_the_list_stops_waiting_for_its_changes() {
+        let mut cache = shown(Instant::now());
+        let all = paths(&["/a", "/b"]);
+        cache.list(all.clone(), 2, Instant::now(), &Pace::default());
+        while !started(&mut cache).is_empty() {
+            for path in &all {
+                cache.land(path, Checked::default(), Instant::now());
+            }
+        }
+        let gone = PathBuf::from("/b");
+        cache.stir(&gone, Stir { bits: TREE, ask: paths(&["target"]), ..Stir::default() }, Instant::now());
+        assert!(!cache.settled());
+        cache.list(paths(&["/a"]), 1, Instant::now(), &Pace::default());
+        assert!(cache.settled());
+        cache.list(all, 2, Instant::now(), &Pace::default());
+        assert_eq!(started(&mut cache), paths(&["/b"]));
     }
 
     #[test]
@@ -2037,8 +2124,14 @@ mod tests {
         let mut record = Record { listed: true, ..Record::default() };
         assert_eq!(
             record.notes(now, &pace),
-            vec![format!("Not watched live: only the first {LIVE} listed repositories are. Checked each time this list opens, and every 30 minutes.")]
+            vec![format!("Not watched live: only {LIVE} repositories in collections are. Checked each time it is shown, and every 30 minutes.")]
         );
+        record.library = true;
+        assert_eq!(
+            record.notes(now, &pace),
+            vec!["Not watched live: the Library is checked each time it is shown, and every 30 minutes. Add it to a collection to watch it live.".to_owned()]
+        );
+        record.library = false;
         record.live = true;
         record.health.index = Index::Untracked;
         record.health.counted = Some(now - Duration::from_secs(150));

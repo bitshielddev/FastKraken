@@ -29,15 +29,21 @@ pub(crate) const COMMANDS: &[Command] = {
     }
     fn closing(ui: &Ui, target: &Target, cx: &App) -> Availability {
         if let Target::Tab(index) = target {
+            if pinned_at(*index, cx) {
+                return Availability::Hidden;
+            }
             return Availability::unless((*index >= count(cx)).then(|| "That tab has closed".to_owned()));
         }
         if *target != Target::Repo {
             return Availability::Hidden;
         }
+        if crate::repos::managing(ui) {
+            return Availability::Disabled(PINNED.to_owned());
+        }
         if !ui.repo.is_empty() && covered(ui) {
             return Availability::Enabled;
         }
-        if count(cx) < 2 && ui.repo.is_empty() {
+        if ordinary(cx) < 2 && ui.repo.is_empty() {
             return Availability::Disabled("This is the only tab".to_owned());
         }
         Availability::unless(refusal(ui))
@@ -158,6 +164,7 @@ fn reopenable(_: &Ui, target: &Target, cx: &App) -> Availability {
 
 fn on_a_tab(_: &Ui, target: &Target, cx: &App) -> Availability {
     match target_index(target, cx) {
+        Some(index) if pinned_at(index, cx) => Availability::Hidden,
         Some(_) => Availability::Enabled,
         None => Availability::Hidden,
     }
@@ -177,8 +184,13 @@ fn right_open(_: &Ui, target: &Target, cx: &App) -> Availability {
 
 fn movable(_: &Ui, target: &Target, cx: &App, by: isize) -> Availability {
     let Some(index) = target_index(target, cx) else { return Availability::Hidden };
+    if pinned_at(index, cx) {
+        return Availability::Hidden;
+    }
     let len = count(cx);
-    let blocked = if by < 0 && index == 0 {
+    let blocked = if by < 0 && index == 1 && pinned_at(0, cx) {
+        Some(FIRST)
+    } else if by < 0 && index == 0 {
         Some("This is the first tab")
     } else if by > 0 && index + 1 >= len {
         Some("This is the last tab")
@@ -208,10 +220,18 @@ pub(crate) struct ShowTab {
     pub index: usize,
 }
 
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = fastkraken_desk, no_json)]
+pub(crate) struct ShowPinned;
+
+pub(crate) const PINNED: &str = "The Overview stays open. To close it, right-click its tab and choose Close Overview.";
+const FIRST: &str = "The Overview stays first";
+
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     New,
     Show(usize),
+    Number(usize),
     Next,
     Previous,
     Close(Option<usize>),
@@ -240,7 +260,8 @@ pub(crate) enum Request {
     Move { from: usize, to: usize },
     Bring(EntityId),
     Name(EntityId, Option<String>),
-    Manage(Option<u64>),
+    Overview { page: Option<crate::repos::Page>, toggle: bool },
+    CloseOverview(bool),
 }
 
 pub(crate) const CLOSED_KEPT: usize = 20;
@@ -322,6 +343,30 @@ fn engaged(tab: &Tab) -> bool {
     ui.dialog_open() || ui.modal_open() || ui.preferences.open() || ui.menu.is_some()
 }
 
+pub(crate) fn is_overview(tab: &Tab) -> bool {
+    tab.repo.is_none() && tab.ui.repos.open
+}
+
+fn free(tab: &Tab) -> bool {
+    tab.repo.is_none() && !is_overview(tab) && tab.ui.opening.is_none() && tab.can_open() && !engaged(tab) && !tab.ui.repos.running()
+}
+
+pub(crate) fn pinned_at(index: usize, cx: &App) -> bool {
+    strip(cx).and_then(|strip| strip.tabs.get(index)).is_some_and(|shown| shown.pinned)
+}
+
+pub(crate) fn pinned(cx: &App) -> bool {
+    pinned_at(0, cx)
+}
+
+fn ordinary(cx: &App) -> usize {
+    count(cx) - usize::from(pinned(cx))
+}
+
+pub(crate) fn numbered(index: usize, cx: &App) -> usize {
+    if pinned(cx) { index + 1 } else { index }
+}
+
 pub(crate) const OPENED_BEHIND: &str = "It waits behind this tab, so nothing you were doing here was interrupted.";
 
 pub(crate) type Then = Box<dyn FnOnce(&mut Tab, &mut Context<Tab>)>;
@@ -335,6 +380,7 @@ pub(crate) struct Shown {
     pub(crate) busy: bool,
     pub(crate) asking: bool,
     pub(crate) stale: bool,
+    pub(crate) pinned: bool,
 }
 
 pub(crate) struct Strip {
@@ -413,7 +459,9 @@ pub(crate) fn title(ui: &Ui) -> String {
 impl Shown {
     fn of(tab: &Entity<Tab>, cx: &App) -> Self {
         let open = tab.read(cx);
+        let pinned = is_overview(open);
         let title = match (&open.name, &open.repo) {
+            _ if pinned => crate::repos::label(&open.ui, cx),
             (Some(name), _) => name.clone(),
             (None, Some(repo)) => crate::repos::display_name(&repo.root, cx).unwrap_or_else(|| title(&open.ui)),
             (None, None) => title(&open.ui),
@@ -423,9 +471,10 @@ impl Shown {
             title,
             name: open.name.clone(),
             root: open.repo.as_ref().map(|repo| repo.root.clone()),
-            busy: !open.settled(),
+            busy: !open.settled() || open.ui.repos.running(),
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
+            pinned,
         }
     }
 }
@@ -455,13 +504,20 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             ask(cx, Request::New);
         }
         Action::Show(index) => {
+            if index < count(cx) && !in_front_at(index, cx) {
+                ask(cx, Request::Show(index));
+            }
+        }
+        Action::Number(number) => {
+            let index = numbered(number, cx);
             let len = count(cx);
             if index >= len {
-                let shown = match len {
+                let shown = match len - (index - number) {
+                    0 => "No repository tab is open".to_owned(),
                     1 => "There is only one tab".to_owned(),
                     n => format!("There are {n} tabs"),
                 };
-                tab.ui.notices.show(crate::notice::Notice::new(Tone::Info, format!("There is no tab {}", index + 1), shown));
+                tab.ui.notices.show(crate::notice::Notice::new(Tone::Info, format!("There is no tab {}", number + 1), shown));
             } else if !in_front_at(index, cx) {
                 ask(cx, Request::Show(index));
             }
@@ -506,7 +562,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Shift(index, by) => {
             let Some(from) = index.or_else(|| index_of(me, cx)).or(Some(0)).filter(|from| *from < count(cx)) else { return };
             let to = from as isize + by;
-            if to < 0 || to as usize >= count(cx) {
+            if pinned_at(from, cx) {
+                tab.refuse(FIRST.to_owned(), cx);
+            } else if to == 0 && pinned(cx) {
+                tab.refuse(FIRST.to_owned(), cx);
+            } else if to < 0 || to as usize >= count(cx) {
                 tab.refuse(if by < 0 { "This is the first tab" } else { "This is the last tab" }.to_owned(), cx);
             } else {
                 ask(cx, Request::Move { from, to: to as usize });
@@ -526,11 +586,13 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 },
                 None => me,
             };
-            if id != me {
+            if strip(cx).is_some_and(|strip| strip.tabs.iter().any(|shown| shown.id == id && shown.pinned)) || (id == me && is_overview(tab)) {
+                tab.refuse(PINNED.to_owned(), cx);
+            } else if id != me {
                 ask(cx, Request::Close(id));
             } else if let Some(reason) = refusal(&tab.ui) {
                 tab.refuse(reason, cx);
-            } else if count(cx) < 2 {
+            } else if ordinary(cx) < 2 {
                 tab.close(cx);
                 view::focus(&tab.ui, window);
             } else {
@@ -549,7 +611,7 @@ fn chosen(index: Option<usize>, me: EntityId, cx: &App) -> Option<EntityId> {
 }
 
 fn reopen_here(tab: &mut Tab, cx: &mut Context<Tab>) {
-    if tab.repo.is_some() || tab.ui.opening.is_some() || !tab.can_open() {
+    if tab.repo.is_some() || is_overview(tab) || tab.ui.opening.is_some() || !tab.can_open() {
         tab.refuse("Close this repository first to reopen the closed one here".to_owned(), cx);
         return;
     }
@@ -605,19 +667,20 @@ pub(crate) fn mirror(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 
-type Session = (Vec<PathBuf>, Option<PathBuf>, Vec<(PathBuf, String)>);
+type Session = (Vec<PathBuf>, Option<PathBuf>, Vec<(PathBuf, String)>, Option<settings::Pinned>);
 
 pub(crate) struct Workspace {
     tabs: Vec<Entity<Tab>>,
     watching: Vec<Subscription>,
     front: usize,
     saved: Option<Session>,
+    before: Option<EntityId>,
 }
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, bench: Option<perf::Run>) -> Self {
         cx.set_global(Strip { tabs: Vec::new(), front: 0, desk: Some((window.window_handle(), cx.weak_entity())) });
-        let mut desk = Self { tabs: Vec::new(), watching: Vec::new(), front: 0, saved: None };
+        let mut desk = Self { tabs: Vec::new(), watching: Vec::new(), front: 0, saved: None, before: None };
         cx.observe_window_appearance(window, |_, window, cx| crate::appearance::system_changed(window.appearance(), cx))
             .detach();
         cx.observe_window_activation(window, |_, window, cx| activation_changed(window.is_window_active(), cx)).detach();
@@ -640,20 +703,30 @@ impl Workspace {
     }
 
     pub(crate) fn launch(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let (session, front, names) = match settings::memory(cx) {
+        let (session, front, names, pinned) = match settings::memory(cx) {
             Some(memory) if settings::settings(cx).reopen_last => {
                 let session = memory.session();
                 let names: Vec<Option<String>> = session.iter().map(|root| memory.tab_name_of(root).map(str::to_owned)).collect();
-                (session, memory.last_repository(), names)
+                (session, memory.last_repository(), names, memory.overview.clone())
             }
-            _ => (Vec::new(), None, Vec::new()),
+            _ => (Vec::new(), None, Vec::new(), None),
+        };
+        let base = match &pinned {
+            Some(pinned) => {
+                let tab = self.add(None, cx);
+                self.pin_last();
+                let page = crate::repos::Page::of(pinned);
+                tab.update(cx, |tab, cx| crate::repos::begin(tab, page, cx));
+                1
+            }
+            None => 0,
         };
         let (here, gone): (Vec<(PathBuf, Option<String>)>, Vec<(PathBuf, Option<String>)>) =
             session.into_iter().zip(names.into_iter().chain(std::iter::repeat(None))).partition(|(root, _)| root.exists());
         let gone: Vec<PathBuf> = gone.into_iter().map(|(root, _)| root).collect();
-        let mut front = front.and_then(|front| here.iter().position(|(root, _)| *root == front)).unwrap_or(0);
+        let mut front = base + front.and_then(|front| here.iter().position(|(root, _)| *root == front)).unwrap_or(0);
         for (index, (root, name)) in here.iter().enumerate() {
-            let tab = if index == 0 { self.tabs[0].clone() } else { self.add(None, cx) };
+            let tab = if index == 0 { self.tabs[base].clone() } else { self.add(None, cx) };
             tab.update(cx, |tab, cx| {
                 tab.name = name.clone();
                 tab.open(root.clone(), cx)
@@ -668,21 +741,28 @@ impl Workspace {
                 .max_by_key(|(_, root)| root.as_os_str().len())
                 .map(|(index, _)| index)
         });
+        let asked = path.is_some();
         if let Some(index) = restored {
-            front = index;
+            front = base + index;
         } else if let Some(path) = path {
-            let tab = if here.is_empty() { self.tabs[0].clone() } else { self.add(None, cx) };
+            let tab = if here.is_empty() { self.tabs[base].clone() } else { self.add(None, cx) };
             front = self.tabs.len() - 1;
             tab.update(cx, |tab, cx| {
                 tab.transient = !here.is_empty();
                 tab.open(path, cx);
             });
         }
+        if pinned.as_ref().is_some_and(|pinned| pinned.front) && !asked {
+            front = 0;
+        }
         self.front = front;
         for (index, tab) in self.tabs.iter().enumerate() {
             tab.update(cx, |tab, _| tab.front = index == front);
         }
-        let opened = !here.is_empty() || self.tabs.len() > 1 || self.tabs[0].read(cx).ui.opening.is_some();
+        if base == 1 && front != 0 {
+            self.tabs[0].update(cx, |tab, cx| crate::repos::relist(tab, cx));
+        }
+        let opened = !here.is_empty() || self.tabs.len() > 1 + base || self.tabs[base].read(cx).ui.opening.is_some();
         let shown = self.tabs[front].clone();
         shown.update(cx, |tab, cx| {
             if !gone.is_empty() {
@@ -753,11 +833,7 @@ impl Workspace {
                     return self.bring(index, window, cx);
                 }
                 let front = self.front().clone();
-                let free = {
-                    let tab = front.read(cx);
-                    tab.repo.is_none() && tab.ui.opening.is_none() && tab.can_open() && !engaged(tab) && !tab.ui.repos.running()
-                };
-                if free {
+                if free(front.read(cx)) {
                     front.update(cx, |tab, cx| {
                         tab.open(path, cx);
                         view::focus(&tab.ui, window);
@@ -817,27 +893,73 @@ impl Workspace {
                 });
                 self.sync(cx);
             }
-            Request::Manage(collection) => {
-                let index = self.tabs.iter().position(|tab| {
-                    let tab = tab.read(cx);
-                    tab.repo.is_none() && tab.ui.opening.is_none() && !tab.ui.dialog_open() && !tab.ui.modal_open()
-                });
-                let index = match index {
-                    Some(index) => index,
-                    None => {
-                        self.add(None, cx);
-                        self.tabs.len() - 1
-                    }
-                };
-                self.bring(index, window, cx);
-                let tab = self.tabs[index].clone();
-                tab.update(cx, |tab, cx| {
-                    tab.dispatch(view::Action::Repos(crate::repos::Action::Open), window, cx);
-                    if collection.is_some() {
-                        tab.dispatch(view::Action::Collections(crate::collections::Action::Show(collection)), window, cx);
-                    }
-                });
+            Request::Overview { page, toggle } => self.overview(page, toggle, window, cx),
+            Request::CloseOverview(confirmed) => self.close_overview(confirmed, window, cx),
+        }
+    }
+
+    fn pinned(&self, cx: &App) -> bool {
+        self.tabs.first().is_some_and(|tab| is_overview(tab.read(cx)))
+    }
+
+    fn pin_last(&mut self) {
+        let last = self.tabs.len() - 1;
+        let tab = self.tabs.remove(last);
+        self.tabs.insert(0, tab);
+        let watch = self.watching.remove(last);
+        self.watching.insert(0, watch);
+        self.front = moved(self.front, last, 0);
+    }
+
+    fn overview(&mut self, page: Option<crate::repos::Page>, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pinned(cx) {
+            let tab = self.add(None, cx);
+            self.pin_last();
+            tab.update(cx, |tab, cx| crate::repos::begin(tab, page, cx));
+            self.bring(0, window, cx);
+            return;
+        }
+        if toggle && self.front == 0 {
+            let back = self.before.and_then(|id| self.position(id)).filter(|index| *index > 0).or((self.tabs.len() > 1).then_some(1));
+            match back {
+                Some(index) => self.bring(index, window, cx),
+                None => {
+                    let front = self.front().clone();
+                    front.update(cx, |tab, cx| tab.refuse("No other tab is open".to_owned(), cx));
+                }
             }
+            return;
+        }
+        self.bring(0, window, cx);
+        if let Some(page) = page {
+            let tab = self.tabs[0].clone();
+            tab.update(cx, |tab, cx| crate::repos::show_page(tab, page, cx));
+        }
+    }
+
+    fn close_overview(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pinned(cx) {
+            return;
+        }
+        let tab = self.tabs[0].clone();
+        if !confirmed && tab.read(cx).ui.repos.running() {
+            self.bring(0, window, cx);
+            tab.update(cx, |tab, cx| crate::repos::ask_close(tab, cx));
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.add(None, cx);
+        }
+        let was_front = self.front == 0;
+        let before = self.before.take();
+        tab.update(cx, |tab, _| crate::repos::end(tab));
+        self.remove(0, cx);
+        if was_front {
+            let back = before.and_then(|id| self.position(id)).unwrap_or(0);
+            self.bring(back, window, cx);
+        } else {
+            self.sync(cx);
+            cx.notify();
         }
     }
 
@@ -847,7 +969,7 @@ impl Workspace {
 
     fn shift(&mut self, from: usize, to: usize, cx: &mut Context<Self>) -> bool {
         let len = self.tabs.len();
-        if from >= len || to >= len || from == to {
+        if from >= len || to >= len || from == to || (self.pinned(cx) && (from == 0 || to == 0)) {
             return false;
         }
         let tab = self.tabs.remove(from);
@@ -872,13 +994,19 @@ impl Workspace {
         let front = self.front().clone();
         let free = {
             let tab = front.read(cx);
-            tab.repo.is_none() && tab.ui.opening.is_none() && tab.can_open() && !tab.ui.dialog_open() && !tab.ui.modal_open() && !tab.ui.repos.running()
+            tab.repo.is_none()
+                && !is_overview(tab)
+                && tab.ui.opening.is_none()
+                && tab.can_open()
+                && !tab.ui.dialog_open()
+                && !tab.ui.modal_open()
+                && !tab.ui.repos.running()
         };
         let tab = if free {
             front
         } else {
             let tab = self.add(None, cx);
-            let at = closed.at.min(self.tabs.len() - 1);
+            let at = closed.at.min(self.tabs.len() - 1).max(usize::from(self.pinned(cx)));
             self.shift(self.tabs.len() - 1, at, cx);
             self.bring(at, window, cx);
             tab
@@ -897,6 +1025,9 @@ impl Workspace {
         let mut busy = 0;
         for id in ids {
             let Some(index) = self.position(id) else { continue };
+            if is_overview(self.tabs[index].read(cx)) {
+                continue;
+            }
             if refusal(&self.tabs[index].read(cx).ui).is_some() {
                 busy += 1;
                 continue;
@@ -947,7 +1078,7 @@ impl Workspace {
         let front = self.front().clone();
         let free = {
             let ui = &front.read(cx).ui;
-            ui.opening.is_none() && !ui.dialog_open() && !ui.modal_open() && !ui.preferences.open()
+            !is_overview(front.read(cx)) && ui.opening.is_none() && !ui.dialog_open() && !ui.modal_open() && !ui.preferences.open()
         };
         if free {
             front.update(cx, |tab, cx| tab.dispatch(linked.clone(), window, cx));
@@ -966,6 +1097,9 @@ impl Workspace {
 
     fn bring(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let index = index.min(self.tabs.len() - 1);
+        if index == 0 && self.front != 0 && self.pinned(cx) {
+            self.before = self.tabs.get(self.front).map(|tab| tab.entity_id());
+        }
         self.front = index;
         for (at, tab) in self.tabs.iter().enumerate() {
             if at == index {
@@ -981,12 +1115,15 @@ impl Workspace {
     fn close(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.entity_id() == id) else { return };
         let tab = self.tabs[index].clone();
+        if is_overview(tab.read(cx)) {
+            return;
+        }
         if let Some(reason) = refusal(&tab.read(cx).ui) {
             self.bring(index, window, cx);
             tab.update(cx, |tab, cx| tab.refuse(reason, cx));
             return;
         }
-        if self.tabs.len() == 1 {
+        if self.tabs.len() == 1 + usize::from(self.pinned(cx)) {
             tab.update(cx, |tab, cx| tab.close(cx));
             return;
         }
@@ -1025,12 +1162,14 @@ impl Workspace {
             })
             .collect();
         let front = self.front().read(cx).repo.as_ref().map(|repo| repo.root.clone());
-        let session = (roots, front, named);
+        let pinned = self.tabs.first().map(|tab| tab.read(cx)).filter(|tab| is_overview(tab)).map(|tab| tab.ui.repos.page().pinned(self.front == 0));
+        let session = (roots, front, named, pinned);
         if self.saved.as_ref() != Some(&session) {
             if self.saved.is_some() {
                 Memory::update(cx, |memory| {
                     memory.set_session(&session.0, session.1.as_deref());
                     memory.set_tab_names(&session.2);
+                    memory.overview = session.3.clone();
                 });
             }
             self.saved = Some(session);
@@ -1124,7 +1263,7 @@ impl From<Front> for AnyWindowHandle {
 
 
 pub(crate) fn render<T: Desk>(_: &T, cx: &mut Context<T>) -> Option<impl IntoElement + use<T>> {
-    let strip = strip(cx).filter(|strip| strip.tabs.len() > 1)?;
+    let strip = strip(cx).filter(|strip| strip.tabs.len() > 1 || strip.tabs.iter().any(|shown| shown.pinned))?;
     let front = strip.front;
     let tabs = strip.tabs.clone();
     let mut row = div()
@@ -1139,18 +1278,61 @@ pub(crate) fn render<T: Desk>(_: &T, cx: &mut Context<T>) -> Option<impl IntoEle
         .border_b_1()
         .border_color(rgb(palette().line))
         .overflow_x_scroll();
+    let offset = usize::from(tabs.first().is_some_and(|shown| shown.pinned));
     for (index, shown) in tabs.into_iter().enumerate() {
-        row = row.child(button(index, &shown, index == front, cx));
+        row = row.child(if shown.pinned { kit::any(pinned_button(&shown, index == front, cx)) } else { kit::any(button(index, offset, &shown, index == front, cx)) });
     }
     let new = kit::icon_btn("tab-new", "plus", "New tab (⌘T)", view::Action::Tabs(Action::New), cx);
     Some(row.child(div().h_full().flex().items_center().pl_1().child(new)))
 }
 
-fn button<T: Desk>(index: usize, shown: &Shown, front: bool, cx: &mut Context<T>) -> impl IntoElement + use<T> {
-    let tip = match (&shown.root, index < NUMBERED) {
-        (Some(root), true) => format!("{} (⌘{})", root.display(), index + 1),
+fn pinned_button<T: Desk>(shown: &Shown, front: bool, cx: &mut Context<T>) -> impl IntoElement + use<T> {
+    let mark = shown.busy.then(|| div().size(px(7.)).rounded_full().bg(rgb(palette().text_3)));
+    let control = div()
+        .id("tab-overview")
+        .h(px(STRIP - 5.))
+        .min_w(px(96.))
+        .max_w(px(220.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .px(px(10.))
+        .rounded_t(px(RADIUS))
+        .border_t_2()
+        .text_size(px(TEXT_SMALL))
+        .cursor_pointer()
+        .when(front, |d| d.bg(rgb(palette().canvas)).border_color(rgb(palette().accent)).text_color(rgb(palette().text)))
+        .when(!front, |d| d.border_color(kit::clear()).text_color(rgb(palette().text_2)).hover(|s| s.bg(rgb(palette().hover))))
+        .focusable()
+        .focus(if front { kit::ring } else { kit::ring_clear })
+        .tooltip(kit::tip(format!("Overview: {} (⌃⌘O)", shown.title)))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |app, event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let menu = view::Menu::Object { target: Target::Tab(0), at: event.position };
+            app.dispatch(view::Action::Menu(Some(menu)), window, cx);
+        }))
+        .child(kit::icon("grid").size(px(13.)).text_color(rgb(if front { palette().accent } else { palette().text_3 })))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .when(front, |d| d.font_weight(FontWeight::MEDIUM))
+                .child(shown.title.clone()),
+        )
+        .children(mark);
+    kit::pressable(control, view::Action::Tabs(Action::Show(0)), cx)
+}
+
+fn button<T: Desk>(index: usize, offset: usize, shown: &Shown, front: bool, cx: &mut Context<T>) -> impl IntoElement + use<T> {
+    let number = index - offset;
+    let tip = match (&shown.root, number < NUMBERED) {
+        (Some(root), true) => format!("{} (⌘{})", root.display(), number + 1),
         (Some(root), false) => root.display().to_string(),
-        (None, true) => format!("{} (⌘{})", shown.title, index + 1),
+        (None, true) => format!("{} (⌘{})", shown.title, number + 1),
         (None, false) => shown.title.clone(),
     };
     let mark = if shown.asking {
@@ -1212,7 +1394,7 @@ fn button<T: Desk>(index: usize, shown: &Shown, front: bool, cx: &mut Context<T>
                 .child(shown.title.clone()),
         )
         .child(close);
-    let control = if cx.has_active_drag() {
+    let control = if cx.has_active_drag() && index >= offset {
         control
             .drag_over::<Carried>(move |style, carried, _, _| match carried.from == index {
                 true => style,
@@ -1261,16 +1443,28 @@ impl Render for Lifted {
 
 pub(crate) fn bar_rows(cx: &App) -> Vec<gpui::MenuItem> {
     let Some(strip) = strip(cx) else { return Vec::new() };
+    let offset = usize::from(strip.tabs.first().is_some_and(|shown| shown.pinned));
     strip
         .tabs
         .iter()
         .enumerate()
-        .map(|(index, shown)| gpui::MenuItem::action(shown.title.clone(), ShowTab { index }))
+        .map(|(index, shown)| match shown.pinned {
+            true => gpui::MenuItem::action(bar_title(shown), ShowPinned),
+            false => gpui::MenuItem::action(shown.title.clone(), ShowTab { index: index - offset }),
+        })
         .collect()
 }
 
+fn bar_title(shown: &Shown) -> String {
+    match shown.pinned {
+        true if shown.title == crate::repos::HEADING => shown.title.clone(),
+        true => format!("{} — {}", crate::repos::HEADING, shown.title),
+        false => shown.title.clone(),
+    }
+}
+
 pub(crate) fn bar_titles(cx: &App) -> Vec<String> {
-    strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().map(|shown| shown.title.clone()).collect())
+    strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().map(bar_title).collect())
 }
 
 #[cfg(test)]
@@ -1317,6 +1511,9 @@ mod tests {
         assert_eq!(crate::commands::find("tab.reopen").unwrap().bar, Some(Bar::File));
         assert_eq!(crate::commands::find("tab.rename").unwrap().bar, Some(Bar::Window));
         assert_eq!(crate::commands::find("repo.manage").and_then(|command| command.shortcut), Some("alt-cmd-o"));
+        let overview = crate::commands::find("overview.show").unwrap();
+        assert_eq!((overview.shortcut, overview.bar), (Some("ctrl-cmd-o"), Some(Bar::View)));
+        assert_eq!(crate::commands::find("overview.close").and_then(|command| command.shortcut), None);
     }
 
     #[test]

@@ -1,14 +1,15 @@
 use super::*;
 use crate::{
+    collections,
     overview::{self, Index, Overview, Pace, Place, pace},
-    repos::{self, Ink, Listed},
+    repos::{self, Ink, Listed, Page},
     settings::Memory,
 };
 use gpui::ScrollStrategy;
 use std::os::unix::fs::MetadataExt;
 
 const MANY: usize = 30;
-const CALM: Duration = Duration::from_millis(700);
+pub(super) const CALM: Duration = Duration::from_millis(700);
 const BURST: usize = 1_000;
 const FILES: usize = 4_000;
 
@@ -77,7 +78,7 @@ fn tally(model: &Overview, path: &Path) -> Tally {
     }
 }
 
-fn stopped(model: &Overview) -> bool {
+pub(super) fn stopped(model: &Overview) -> bool {
     !model.cache().running() && model.watched().is_empty() && !model.armed() && !model.listening()
 }
 
@@ -209,7 +210,7 @@ impl Replay<'_> {
     async fn reopen_after(&mut self, paths: &[PathBuf], meanwhile: impl FnOnce() -> Result<()>) -> Result<Vec<(u32, u32)>> {
         let before = self.overview_read(|_, model, _| checks(model, paths))?;
         self.action(Action::Repos(repos::Action::Close))?;
-        self.until("the manager closed", |tab| !tab.ui.repos.open).await?;
+        self.until("the Overview closed", |tab| !tab.ui.repos.open).await?;
         self.until_overview("the status checks stopped", |_, model, _| stopped(model)).await?;
         meanwhile()?;
         self.action(Action::Repos(repos::Action::Open))?;
@@ -222,6 +223,24 @@ impl Replay<'_> {
         Ok(before)
     }
 
+    pub(super) fn watch_as(&mut self, name: &str, paths: &[PathBuf]) -> Result<u64> {
+        let named = name.to_owned();
+        let paths = paths.to_vec();
+        let made = self.cx.update(move |cx| {
+            let mut made = Err("FastKraken could not keep the collection".to_owned());
+            Memory::update(cx, |memory| made = collections::make(&mut memory.collections, collections::seed(), &named, None, &paths));
+            made
+        })?;
+        let id = made?;
+        self.action(Action::Repos(repos::Action::Show(Page::Collection(id))))?;
+        Ok(id)
+    }
+
+    pub(super) fn forget_collection(&mut self, id: u64) -> Result<()> {
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.collections.retain(|collection| collection.id != id)))?;
+        Ok(())
+    }
+
     pub(super) async fn overview(&mut self, dir: &Path) -> Result<()> {
         self.start("OVW01");
         let planted = plant(dir)?;
@@ -230,7 +249,7 @@ impl Replay<'_> {
         let index = index_stamp(alder)?;
         let head = oid(alder, "HEAD")?;
         self.action(Action::Repos(repos::Action::Open))?;
-        self.until("the repository manager", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open).await?;
+        self.until("the Overview's Library", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open && tab.ui.repos.page() == Page::Library(None)).await?;
         self.action(Action::Repos(repos::Action::UseProjects(projects.clone())))?;
         self.until("the projects folder searched", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 3).await?;
         self.until_overview("Alder checked", |_, model, _| model.cache().record(alder).is_some_and(|record| record.summary().is_some()))
@@ -411,6 +430,14 @@ impl Replay<'_> {
         self.pass();
 
         self.start("OVW07");
+        self.action(Action::Repos(repos::Action::Open))?;
+        let started = Instant::now();
+        while self.tab.read_with(self.cx, |tab, _| !tab.ui.repos.open || tab.ui.repos.scanning() || tab.ui.repos.found().len() != MANY)? {
+            if started.elapsed() > Duration::from_secs(10) {
+                return Err("The services were never found again by the new Overview".into());
+            }
+            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
         let lines = self.tab.read_with(self.cx, |tab, cx| {
             let rows = repos::rows(&tab.ui, cx);
             let mut sections: Vec<&repos::Section> = rows.iter().map(|row| &row.section).collect();
@@ -418,7 +445,6 @@ impl Replay<'_> {
             rows.len() + sections.len()
         })?;
         self.tab.read_with(self.cx, |tab, _| tab.ui.repos.scroll().scroll_to_item(lines - 1, ScrollStrategy::Bottom))?;
-        self.action(Action::Repos(repos::Action::Open))?;
         let mut busiest = 0;
         let started = Instant::now();
         loop {
@@ -458,7 +484,7 @@ impl Replay<'_> {
         self.tab.read_with(self.cx, |tab, _| tab.ui.repos.scroll().scroll_to_item(0, ScrollStrategy::Top))?;
         self.action(Action::Repos(repos::Action::ForgetProjects))?;
         self.action(Action::Repos(repos::Action::Close))?;
-        self.until("the manager closed at the end", |tab| !tab.ui.repos.open).await?;
+        self.until("the Overview closed at the end", |tab| !tab.ui.repos.open).await?;
         self.pass();
         self.overview_refresh(dir, &many).await
     }
@@ -522,13 +548,21 @@ impl Replay<'_> {
         }
         self.action(Action::Repos(repos::Action::ForgetProjects))?;
         self.action(Action::Repos(repos::Action::Close))?;
-        self.until("the manager closed after Refresh", |tab| !tab.ui.repos.open).await?;
+        self.until("the Overview closed after Refresh", |tab| !tab.ui.repos.open).await?;
         self.pass();
         self.overview_live(dir, many).await
     }
 }
 
 impl Replay<'_> {
+    fn collection_called(&mut self, name: &str) -> Result<u64> {
+        let named = name.to_owned();
+        let found = self.cx.update(move |cx| {
+            crate::settings::memory(cx).and_then(|memory| memory.collections.iter().find(|collection| collection.name == named).map(|collection| collection.id))
+        })?;
+        found.ok_or_else(|| format!("No collection is called {name}").into())
+    }
+
     pub(super) fn set_pace(&mut self, pace: Pace) -> Result<()> {
         self.cx.update(|cx| {
             let model = overview::model(cx);
@@ -563,6 +597,12 @@ impl Replay<'_> {
         self.action(Action::Repos(repos::Action::Open))?;
         self.action(Action::Repos(repos::Action::UseProjects(base.clone())))?;
         self.until("the live folder searched", |tab| tab.ui.repos.open && !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 2).await?;
+        let unwatched = self.overview_read(|_, model, _| (model.watched().len(), listed.iter().all(|path| model.cache().record(path).is_some_and(|record| !record.live))))?;
+        if unwatched != (0, true) {
+            return Err(format!("The Library alone is watched live: {unwatched:?}").into());
+        }
+        let live = self.watch_as("Live", &listed)?;
+        self.until("the Live collection shown", |tab| tab.ui.repos.shown() == Some(live)).await?;
         self.calm("Larch and Rowan checked and watched", |model| {
             model.watched().len() == 2 && listed.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()))
         })
@@ -647,8 +687,10 @@ impl Replay<'_> {
         let services: Vec<PathBuf> = (1..=MANY).map(|number| many.join(format!("service-{number:02}"))).collect();
         self.action(Action::Repos(repos::Action::UseProjects(many.to_owned())))?;
         self.until("the services listed again", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == MANY).await?;
+        let gathered = self.watch_as("Services", &services)?;
         self.calm("the services checked and watched", |model| {
-            model.watched().len() == MANY && services.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()))
+            model.watched().len() == MANY + 2
+                && services.iter().all(|path| model.watched().contains(path) && model.cache().record(path).is_some_and(|record| record.summary().is_some()))
         })
         .await?;
         self.cx.update(|cx| crate::tabs::activation_changed(false, cx))?;
@@ -700,6 +742,8 @@ impl Replay<'_> {
         if after.iter().zip(&before).any(|(now, then)| now.1 != then.1) {
             return Err(format!("Waking after sleep probed {after:?} after {before:?}").into());
         }
+        self.forget_collection(gathered)?;
+        self.calm("the services no longer watched", |model| model.watched().len() == 2).await?;
         self.pass();
         self.overview_index(dir, larch, rowan).await
     }
@@ -734,9 +778,10 @@ impl Replay<'_> {
         self.until("a tab for the fresh clone", |tab| tab.ui.repo.is_empty() && !tab.ui.repos.open).await?;
         self.open(&spruce)?;
         self.until("the fresh clone open in its own tab", |tab| tab.ui.repo == "Spruce").await?;
-        self.run_command("tab.previous")?;
-        self.until("the manager in front again", |tab| tab.ui.repos.open).await?;
+        self.run_command("overview.show")?;
+        self.until("the Overview in front again", |tab| tab.ui.repos.open).await?;
         self.action(Action::Repos(repos::Action::UseProjects(base.clone())))?;
+        self.action(Action::Repos(repos::Action::Show(Page::Library(None))))?;
         self.until("the fresh clone found", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 1).await?;
         self.until_overview("the fresh clone checked", |_, model, _| model.cache().record(&spruce).is_some_and(|record| record.summary().is_some())).await?;
         let first = self.overview_read(|_, model, _| model.cache().record(&spruce).and_then(|record| record.took))?;
@@ -766,10 +811,12 @@ impl Replay<'_> {
         if waiting.index != Index::Stale || waiting.refreshes != 0 || index_stamp(&spruce)? != index {
             return Err(format!("The index was refreshed while a tab had the clone open: {waiting:?}").into());
         }
-        self.run_command("tab.next")?;
+        self.run_command("overview.show")?;
         self.until("the fresh clone's tab in front", |tab| tab.ui.repo == "Spruce").await?;
         self.run_command("tab.close")?;
-        self.until("the manager in front after closing the clone", |tab| tab.ui.repos.open).await?;
+        self.until("the clone's tab closed", |tab| tab.ui.repo.is_empty()).await?;
+        self.run_command("overview.show")?;
+        self.until("the Overview in front after closing the clone", |tab| tab.ui.repos.open).await?;
         loop {
             self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
             let health = health(self)?;
@@ -805,7 +852,7 @@ impl Replay<'_> {
         self.overview_lifetime(dir, larch, rowan).await
     }
 
-    async fn stops_watching(&mut self, way: &str, edited: &Path, listed: &[PathBuf]) -> Result<()> {
+    pub(super) async fn stops_watching(&mut self, way: &str, edited: &Path, listed: &[PathBuf]) -> Result<()> {
         self.until_overview(&format!("the status checks stopped by {way}"), |_, model, _| stopped(model)).await?;
         let before = self.overview_read(|_, model, _| (model.cache().processes(), checks(model, listed)))?;
         let contents = fs::read_to_string(edited)?;
@@ -827,27 +874,45 @@ impl Replay<'_> {
         self.start("OVW13");
         let listed = [larch.to_owned(), rowan.to_owned()];
         let edited = larch.join("trail.txt");
+        let live = self.collection_called("Live")?;
         self.action(Action::Repos(repos::Action::UseProjects(larch.parent().ok_or("Larch has no folder")?.to_owned())))?;
         self.until("the live folder listed again", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == 2).await?;
+        self.action(Action::Repos(repos::Action::Show(Page::Collection(live))))?;
         self.watching(&listed).await?;
         self.action(Action::Repos(repos::Action::Close))?;
-        self.stops_watching("Back", &edited, &listed).await?;
-        self.action(Action::Repos(repos::Action::Open))?;
+        self.until("the Overview closed", |tab| !tab.ui.repos.open).await?;
+        self.stops_watching("closing the Overview", &edited, &listed).await?;
+        self.key("ctrl-cmd-o")?;
+        self.until("the Overview back on Live", |tab| tab.ui.repos.open && tab.ui.repos.shown() == Some(live)).await?;
         self.watching(&listed).await?;
-        self.key("escape")?;
-        self.until("the manager closed by Esc", |tab| !tab.ui.repos.open).await?;
-        self.stops_watching("Esc", &edited, &listed).await?;
-        self.run_command("tab.new")?;
-        self.until("a second tab", |tab| tab.ui.repo.is_empty() && !tab.ui.repos.open).await?;
-        self.action(Action::Repos(repos::Action::Open))?;
+        self.key("ctrl-cmd-o")?;
+        self.until("the tab before the Overview in front", |tab| !tab.ui.repos.open).await?;
+        let before = self.overview_read(|_, model, _| checks(model, &listed))?;
+        let contents = fs::read_to_string(&edited)?;
+        fs::write(&edited, if contents == TRAIL { WAYPOINT } else { TRAIL })?;
+        self.until_overview("Larch's edit seen with the Overview behind another tab", |_, model, _| {
+            checks(model, &listed).first().zip(before.first()).is_some_and(|(now, then)| now.1 > then.1)
+        })
+        .await?;
         self.watching(&listed).await?;
-        self.run_command("tab.close")?;
-        self.stops_watching("closing its tab", &edited, &listed).await?;
-        self.action(Action::Repos(repos::Action::Open))?;
-        self.watching(&listed).await?;
+        self.key("ctrl-cmd-o")?;
+        self.until("the Overview in front once more", |tab| tab.ui.repos.open).await?;
         self.action(Action::Repos(repos::Action::OpenRepository(rowan.to_owned())))?;
-        self.until("Rowan open in the tab", |tab| tab.ui.repo == "Rowan" && !tab.ui.repos.open).await?;
-        self.stops_watching("opening a repository", &edited, &listed).await?;
+        self.until("Rowan open in a tab of its own", |tab| tab.ui.repo == "Rowan" && !tab.ui.repos.open).await?;
+        let kept = self.tab.read_tab(self.cx, 0, |tab, _| tab.ui.repos.open && tab.ui.repos.focus() == Some(rowan))?;
+        if kept != Some(true) || self.tab.tabs(self.cx)? != (3, 2) {
+            return Err(format!("Opening Rowan from the Overview left {:?} with the Overview kept {kept:?}", self.tab.tabs(self.cx)?).into());
+        }
+        self.watching(&listed).await?;
+        self.action(Action::Tabs(crate::tabs::Action::Close(Some(1))))?;
+        self.until("the empty tab closed", |_| true).await?;
+        self.action(Action::Repos(repos::Action::Close))?;
+        self.until("the Overview closed from Rowan's tab", |tab| tab.ui.repo == "Rowan").await?;
+        if self.tab.tabs(self.cx)? != (1, 0) {
+            return Err(format!("Closing the Overview from Rowan's tab left {:?}", self.tab.tabs(self.cx)?).into());
+        }
+        self.stops_watching("closing the Overview from another tab", &edited, &listed).await?;
+        self.forget_collection(live)?;
         self.pass();
         self.collections(dir, larch, rowan).await
     }

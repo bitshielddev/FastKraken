@@ -442,13 +442,21 @@ fn recents<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .child(kit::label("Recent repositories"))
         .child(kit::grow())
         .child(
-            kit::btn("repos-manage", "Manage repositories…")
+            kit::btn("repos-watch-folder", "Watch a folder of repositories…")
                 .ghost()
                 .small()
-                .icon("list")
-                .hint(hint("⌥⌘O", "Ctrl Alt O"))
-                .tip("Favourites, a projects folder, display names, and fetching or pulling several repositories at once.")
-                .on(view::Action::Repos(crate::repos::Action::Open), cx),
+                .icon("folder")
+                .tip("Make a collection of the repositories in a folder and watch them in the Overview. Ones cloned there later join it.")
+                .on(view::Action::Collections(crate::collections::Action::FromFolder), cx),
+        )
+        .child(
+            kit::btn("repos-manage", "Overview…")
+                .ghost()
+                .small()
+                .icon("grid")
+                .hint(hint("⌃⌘O", "Ctrl Super O"))
+                .tip("Collections of repositories watched live, the Library of favourites, recent repositories and the projects folder, and fetching or pulling several at once.")
+                .on(view::Action::Repos(crate::repos::Action::Toggle), cx),
         )
         .when(any_recent, |d| {
             d.child(

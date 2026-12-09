@@ -45,6 +45,8 @@ pub(crate) enum Target {
     Tab(usize),
     Collection(u64),
     Ticked,
+    Picker,
+    Projects,
 }
 
 impl Target {
@@ -1173,8 +1175,9 @@ mod tests {
         assert_eq!(ids(Bar::Window), ["tab.next", "tab.previous", "tab.rename"]);
         assert_eq!(bar_index(Bar::File, "repo.labels"), None);
         assert_eq!(ids(Bar::Edit), ["repo.find", "view.find-next", "view.find-previous"]);
-        assert_eq!(ids(Bar::View), ["view.sidebar", "view.panel", "view.diff-mode", "view.activity", "repo.labels", "graph.only-current", "graph.author", "view.filter-sidebar", "view.zoom-in", "view.zoom-out", "view.actual-size"]);
-        assert_eq!(bar_index(Bar::View, "view.zoom-in"), Some(8));
+        assert_eq!(ids(Bar::View), ["overview.show", "view.sidebar", "view.panel", "view.diff-mode", "view.activity", "repo.labels", "graph.only-current", "graph.author", "view.filter-sidebar", "view.zoom-in", "view.zoom-out", "view.actual-size"]);
+        assert_eq!(bar_index(Bar::View, "view.sidebar"), Some(2));
+        assert_eq!(bar_index(Bar::View, "view.zoom-in"), Some(10));
         assert_eq!(
             ids(Bar::Repository),
             [

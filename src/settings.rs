@@ -208,6 +208,19 @@ pub(crate) struct Memory {
     pub(crate) projects: Option<Vec<u8>>,
     #[serde(deserialize_with = "storage::lenient_list")]
     pub(crate) collections: Vec<crate::collections::Collection>,
+    #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) overview: Option<Pinned>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Pinned {
+    #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) shown: String,
+    #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) collection: Option<u64>,
+    #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) front: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -573,6 +586,13 @@ pub(crate) fn folder(cx: &App) -> Option<PathBuf> {
     cx.try_global::<Store>().and_then(|store| store.dir.clone())
 }
 
+pub(crate) fn observe_memory<T: 'static>(
+    cx: &mut gpui::Context<T>,
+    changed: impl FnMut(&mut T, &mut gpui::Context<T>) + 'static,
+) -> gpui::Subscription {
+    cx.observe_global::<Store>(changed)
+}
+
 pub(crate) fn memory(cx: &App) -> Option<&Memory> {
     cx.try_global::<Store>().map(|store| &store.memory)
 }
@@ -786,6 +806,7 @@ mod tests {
             tab_names: vec![Named { path: b"/tmp/Cedar".to_vec(), name: "Review".into() }],
             projects: Some(b"/tmp/projects".to_vec()),
             collections: Vec::new(),
+            overview: Some(Pinned { shown: "collection".into(), collection: Some(7), front: true }),
         };
         crate::collections::make(&mut memory.collections, 7, "Cedar platform", Some(Path::new("/tmp/cedar")), &[PathBuf::from("/tmp/cedar/api")]).unwrap();
         memory.add_recent(Path::new("/tmp/Oak"), 1_795_000_000);

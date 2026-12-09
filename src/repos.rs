@@ -15,7 +15,7 @@ use crate::{
 use crate::theme::px;
 use gpui::{
     App, Context, Div, EntityId, FontWeight, MouseButton, MouseDownEvent, PathPromptOptions, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list,
+    Subscription, UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -30,22 +30,49 @@ pub(crate) const DEPTH: usize = 3;
 const FOUND_LIMIT: usize = 400;
 const VISITED_LIMIT: usize = 20_000;
 const ROW: f32 = 34.;
-const LIST_HEIGHT: f32 = 420.;
-const WIDTH: f32 = 960.;
-pub(crate) const HEADING: &str = "Repositories";
+const SIDEBAR: f32 = 220.;
+const SUGGESTED: usize = 8;
+pub(crate) const HEADING: &str = "Overview";
+pub(crate) const LIBRARY: &str = "Library";
 pub(crate) const BUSY: &str = "Wait for the repositories being fetched or pulled to finish, or stop them";
 
 pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
+        "overview.show",
+        Group::Repository,
+        |_, _| "Overview".into(),
+        |_, target, _| {
+            if *target == Target::Repo { Availability::Enabled } else { Availability::Hidden }
+        },
+        |_, _| Some(view::Action::Repos(Action::Toggle)),
+    )
+    .words(&["collections", "many repositories", "watch repositories", "status of every repository", "back from the overview"])
+    .icon("grid")
+    .keys("ctrl-cmd-o")
+    .bar(Bar::View),
+    Command::new(
+        "overview.close",
+        Group::Tabs,
+        |_, _| "Close Overview".into(),
+        |ui, target, cx| match target {
+            Target::Tab(index) if tabs::pinned_at(*index, cx) => Availability::Enabled,
+            Target::Repo if managing(ui) => Availability::Enabled,
+            _ => Availability::Hidden,
+        },
+        |_, _| Some(view::Action::Repos(Action::Close)),
+    )
+    .words(&["stop watching", "close the overview"])
+    .icon("x"),
+    Command::new(
         "repo.manage",
         Group::Repository,
-        |_, _| "Manage repositories…".into(),
+        |_, _| "Show Library".into(),
         |_, target, _| {
             if *target == Target::Repo { Availability::Enabled } else { Availability::Hidden }
         },
         |_, _| Some(view::Action::Repos(Action::Open)),
     )
-    .words(&["repository manager", "favourites", "favorites", "projects folder", "fetch several", "pull several", "all repositories"])
+    .words(&["manage repositories", "repository manager", "favourites", "favorites", "projects folder", "fetch several", "pull several", "all repositories"])
     .icon("list")
     .keys("alt-cmd-o")
     .bar(Bar::File),
@@ -120,7 +147,12 @@ impl Kind {
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Open,
+    Toggle,
     Close,
+    Show(Page),
+    Focus(PathBuf),
+    Unfocus,
+    OpenFocused,
     Favourite(PathBuf, bool),
     Pick(PathBuf),
     PickAll,
@@ -201,6 +233,64 @@ impl Batch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Favourites,
+    Recent,
+    Projects,
+}
+
+impl Source {
+    fn section(self) -> Section {
+        match self {
+            Self::Favourites => Section::Favourites,
+            Self::Recent => Section::Recent,
+            Self::Projects => Section::Projects,
+        }
+    }
+
+    fn holds(self, section: &Section) -> bool {
+        matches!(
+            (self, section),
+            (Self::Favourites, Section::Favourites) | (Self::Recent, Section::Recent) | (Self::Projects, Section::Projects)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Page {
+    #[default]
+    New,
+    Library(Option<Source>),
+    Collection(u64),
+}
+
+impl Page {
+    pub(crate) fn pinned(self, front: bool) -> settings::Pinned {
+        let (shown, collection) = match self {
+            Self::New => ("new", None),
+            Self::Library(None) => ("library", None),
+            Self::Library(Some(Source::Favourites)) => ("favourites", None),
+            Self::Library(Some(Source::Recent)) => ("recent", None),
+            Self::Library(Some(Source::Projects)) => ("projects", None),
+            Self::Collection(id) => ("collection", Some(id)),
+        };
+        settings::Pinned { shown: shown.to_owned(), collection, front }
+    }
+
+    pub(crate) fn of(pinned: &settings::Pinned) -> Option<Self> {
+        Some(match (pinned.shown.as_str(), pinned.collection) {
+            ("new", _) => Self::New,
+            ("library", _) => Self::Library(None),
+            ("favourites", _) => Self::Library(Some(Source::Favourites)),
+            ("recent", _) => Self::Library(Some(Source::Recent)),
+            ("projects", _) => Self::Library(Some(Source::Projects)),
+            ("collection", Some(id)) => Self::Collection(id),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) open: bool,
@@ -212,7 +302,9 @@ pub(crate) struct State {
     batch: Option<Batch>,
     scroll: UniformListScrollHandle,
     viewer: Option<overview::Viewer>,
-    shown: Option<u64>,
+    memory: Option<Subscription>,
+    page: Page,
+    focus: Option<PathBuf>,
     stamps: HashMap<u64, Stamp>,
     looking: Option<(u64, u64)>,
 }
@@ -243,7 +335,22 @@ impl State {
     }
 
     pub(crate) fn shown(&self) -> Option<u64> {
-        self.shown
+        match self.page {
+            Page::Collection(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn page(&self) -> Page {
+        self.page
+    }
+
+    pub(crate) fn focus(&self) -> Option<&Path> {
+        self.focus.as_deref()
+    }
+
+    pub(crate) fn watching(&self) -> bool {
+        self.viewer.is_some()
     }
 
     pub(crate) fn looking(&self) -> Option<u64> {
@@ -327,15 +434,71 @@ pub(crate) fn managing(ui: &Ui) -> bool {
 }
 
 pub(crate) fn shown_collection<'a>(ui: &Ui, memory: &'a Memory) -> Option<&'a Collection> {
-    ui.repos.shown.and_then(|id| collections::find(&memory.collections, id))
+    ui.repos.shown().and_then(|id| collections::find(&memory.collections, id))
 }
 
 pub(crate) fn rows(ui: &Ui, cx: &App) -> Vec<Listed> {
     let Some(memory) = settings::memory(cx) else { return Vec::new() };
     let open = tabs::open_roots(cx);
-    match shown_collection(ui, memory) {
-        Some(collection) => collected(memory, collection, &open, Path::exists),
-        None => listed(memory, &ui.repos.found, &open, Path::exists),
+    match ui.repos.page {
+        Page::Collection(_) => shown_collection(ui, memory).map(|collection| collected(memory, collection, &open, Path::exists)).unwrap_or_default(),
+        Page::Library(source) => {
+            let mut rows = listed(memory, &ui.repos.found, &open, Path::exists);
+            if let Some(source) = source {
+                rows.retain(|row| source.holds(&row.section));
+            }
+            rows
+        }
+        Page::New => Vec::new(),
+    }
+}
+
+pub(crate) fn watched(memory: &Memory, lead: Option<u64>) -> Vec<PathBuf> {
+    let total: usize = memory.collections.iter().map(|collection| collection.paths.len()).sum();
+    let first = lead.filter(|_| total > overview::LIVE).and_then(|id| collections::find(&memory.collections, id));
+    let mut seen = BTreeSet::new();
+    first
+        .into_iter()
+        .chain(memory.collections.iter())
+        .flat_map(Collection::paths)
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+pub(crate) fn relist(tab: &mut Tab, cx: &mut Context<Tab>) {
+    if !tab.ui.repos.watching() {
+        return;
+    }
+    let Some(memory) = settings::memory(cx) else { return };
+    if let Page::Collection(id) = tab.ui.repos.page
+        && collections::find(&memory.collections, id).is_none()
+    {
+        tab.ui.repos.page = Page::Library(None);
+        tab.ui.repos.picked.clear();
+        tab.ui.repos.focus = None;
+    }
+    let (paths, live) = members(&tab.ui, cx);
+    overview::listing(paths, live, cx);
+}
+
+pub(crate) fn members(ui: &Ui, cx: &App) -> (Vec<PathBuf>, usize) {
+    let Some(memory) = settings::memory(cx) else { return (Vec::new(), 0) };
+    let mut paths = watched(memory, ui.repos.shown());
+    let live = paths.len();
+    if matches!(ui.repos.page, Page::Library(_)) {
+        let kept: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+        paths.extend(rows(ui, cx).into_iter().filter(|row| !row.missing && !kept.contains(&row.path)).map(|row| row.path));
+    }
+    (paths, live)
+}
+
+pub(crate) fn label(ui: &Ui, cx: &App) -> String {
+    match ui.repos.page {
+        Page::Collection(id) => settings::memory(cx)
+            .and_then(|memory| collections::find(&memory.collections, id))
+            .map_or_else(|| HEADING.to_owned(), |collection| collection.name.clone()),
+        Page::Library(_) => LIBRARY.to_owned(),
+        Page::New => HEADING.to_owned(),
     }
 }
 
@@ -530,6 +693,7 @@ pub(crate) fn summary(batch: &Batch, named: impl Fn(&Path) -> String) -> Notice 
 pub(crate) enum Ask {
     Tab { id: EntityId, current: String },
     Display { path: PathBuf, current: String },
+    Close { kind: Kind, left: usize },
 }
 
 pub(crate) fn length(text: &str, _: &Ui) -> Option<String> {
@@ -562,6 +726,14 @@ pub(crate) fn describe(ask: &Ask, _: &Ui) -> Spec {
             });
             spec
         }
+        Ask::Close { kind, left } => Spec::new("Close the Overview?", "Stop and close")
+            .line(format!(
+                "{} {} is still under way. Closing the Overview stops the ones not started yet; any already running finish.",
+                kind.doing(),
+                repositories(*left)
+            ))
+            .line("Repositories stop being watched until you show the Overview again.")
+            .danger(),
     }
 }
 
@@ -585,27 +757,64 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
             };
             tab.ui.notices.show(notice);
         }
+        Ask::Close { .. } => {
+            if let Some(batch) = tab.ui.repos.batch.as_mut() {
+                batch.stop();
+            }
+            tabs::ask(cx, tabs::Request::CloseOverview(true));
+        }
     }
     cx.notify();
 }
 
+pub(crate) fn begin(tab: &mut Tab, page: Option<Page>, cx: &mut Context<Tab>) {
+    let state = &mut tab.ui.repos;
+    state.open = true;
+    state.viewer = Some(overview::view(cx));
+    state.memory = Some(settings::observe_memory(cx, |tab, cx| relist(tab, cx)));
+    rescan_if_needed(tab, cx);
+    let page = page.unwrap_or_else(|| opening_page(cx));
+    set_page(tab, page, cx);
+}
+
+pub(crate) fn end(tab: &mut Tab) {
+    let state = &mut tab.ui.repos;
+    if let Some(batch) = state.batch.as_mut() {
+        batch.stop();
+    }
+    state.viewer = None;
+    state.memory = None;
+}
+
+fn opening_page(cx: &App) -> Page {
+    settings::memory(cx).and_then(|memory| memory.collections.first()).map_or(Page::New, |collection| Page::Collection(collection.id))
+}
+
+pub(crate) fn ask_close(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let Some(batch) = tab.ui.repos.batch.as_ref().filter(|batch| !batch.finished()) else {
+        tabs::ask(cx, tabs::Request::CloseOverview(true));
+        return;
+    };
+    let left = batch.rows.iter().filter(|(_, step)| matches!(step, Step::Waiting | Step::Running)).count();
+    let kind = batch.kind;
+    prompt::ask(&mut tab.ui, prompt::Kind::Repos(Ask::Close { kind, left }), cx);
+}
+
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
     match action {
-        Action::Open if tab.repo.is_some() || tab.ui.opening.is_some() => {
-            if !tabs::ask(cx, tabs::Request::Manage(None)) {
-                tab.refuse("Close this repository first to manage repositories".to_owned(), cx);
-            }
-        }
-        Action::Open => {
-            tab.ui.repos.open = true;
-            tab.ui.repos.viewer = Some(overview::view(cx));
-            rescan_if_needed(tab, cx);
-            shown_now(tab, None, cx);
-        }
+        Action::Open => request(tab, Some(Page::Library(None)), false, cx),
+        Action::Toggle => request(tab, None, true, cx),
+        Action::Show(page) if managing(&tab.ui) => show_page(tab, page, cx),
+        Action::Show(page) => request(tab, Some(page), false, cx),
         Action::Close => {
-            tab.ui.repos.open = false;
-            tab.ui.repos.viewer = None;
+            tabs::ask(cx, tabs::Request::CloseOverview(false));
         }
+        Action::Focus(path) => tab.ui.repos.focus = Some(path),
+        Action::Unfocus => tab.ui.repos.focus = None,
+        Action::OpenFocused => match tab.ui.repos.focus.clone() {
+            Some(path) => dispatch(tab, Action::OpenRepository(path), window, cx),
+            None => tab.refuse("Choose a repository in the list first".to_owned(), cx),
+        },
         Action::Favourite(path, favourite) => {
             let mut kept = true;
             Memory::update(cx, |memory| kept = memory.set_favourite(&path, favourite));
@@ -644,6 +853,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             state.scanned = None;
             let found: BTreeSet<PathBuf> = std::mem::take(&mut state.found).into_iter().collect();
             state.picked.retain(|path| !found.contains(path));
+            if state.page == Page::Library(Some(Source::Projects)) {
+                state.page = Page::Library(None);
+            }
+            relist(tab, cx);
         }
         Action::Rescan => {
             if let Some(folder) = settings::memory(cx).and_then(Memory::projects) {
@@ -669,10 +882,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             prompt::ask(&mut tab.ui, prompt::Kind::Repos(Ask::Display { path, current }), cx);
         }
         Action::OpenRepository(path) => {
-            if tab.repo.is_none() && tab.ui.opening.is_none() {
+            tab.ui.repos.focus = Some(path.clone());
+            if !tabs::open_elsewhere(path.clone(), |_, _| {}, cx) {
                 tab.open(path, cx);
-            } else {
-                tabs::open_elsewhere(path, |_, _| {}, cx);
             }
         }
     }
@@ -723,31 +935,46 @@ fn rescan_if_needed(tab: &mut Tab, cx: &mut Context<Tab>) {
     }
 }
 
+fn request(tab: &mut Tab, page: Option<Page>, toggle: bool, cx: &mut Context<Tab>) {
+    if !tabs::ask(cx, tabs::Request::Overview { page, toggle }) {
+        tab.refuse("The Overview needs the FastKraken window".to_owned(), cx);
+    }
+}
+
 pub(crate) fn show(tab: &mut Tab, id: Option<u64>, window: &mut Window, cx: &mut Context<Tab>) {
-    if tab.repo.is_some() || tab.ui.opening.is_some() {
-        if !tabs::ask(cx, tabs::Request::Manage(id)) {
-            tab.refuse("Close this repository first to manage repositories".to_owned(), cx);
-        }
-        return;
-    }
-    if !tab.ui.repos.open {
-        dispatch(tab, Action::Open, window, cx);
-    }
-    shown_now(tab, id, cx);
+    let page = id.map_or(Page::Library(None), Page::Collection);
+    dispatch(tab, Action::Show(page), window, cx);
 }
 
 pub(crate) fn shown_now(tab: &mut Tab, id: Option<u64>, cx: &mut Context<Tab>) {
-    let id = id.filter(|id| settings::memory(cx).is_some_and(|memory| collections::find(&memory.collections, *id).is_some()));
+    show_page(tab, id.map_or(Page::Library(None), Page::Collection), cx);
+}
+
+pub(crate) fn show_page(tab: &mut Tab, page: Page, cx: &mut Context<Tab>) {
+    set_page(tab, page, cx);
+    relist(tab, cx);
+    let shown: Vec<PathBuf> = rows(&tab.ui, cx).into_iter().filter(|row| !row.missing).map(|row| row.path).collect();
+    overview::glance(&shown, cx);
+    cx.notify();
+}
+
+fn set_page(tab: &mut Tab, page: Page, cx: &mut Context<Tab>) {
+    let page = match page {
+        Page::Collection(id) if settings::memory(cx).is_none_or(|memory| collections::find(&memory.collections, id).is_none()) => {
+            Page::Library(None)
+        }
+        page => page,
+    };
     let state = &mut tab.ui.repos;
-    if state.shown != id {
-        state.shown = id;
+    if state.page != page {
+        state.page = page;
         state.picked.clear();
+        state.focus = None;
         state.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
-    if let Some(id) = id {
+    if let Page::Collection(id) = page {
         look(tab, id, Look::Changed, cx);
     }
-    cx.notify();
 }
 
 pub(crate) fn stamped(tab: &mut Tab, id: u64, stamp: Stamp) {
@@ -994,38 +1221,365 @@ enum Line {
     Row(Listed),
 }
 
-pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let state = &ui.repos;
-    let projects = settings::memory(cx).and_then(Memory::projects);
-    let (chips, collection) = settings::memory(cx).map_or_else(Default::default, |memory| {
-        let chips: Vec<Chip> = memory.collections.iter().map(Chip::of).collect();
-        (chips, state.shown.and_then(|id| collections::find(&memory.collections, id)).cloned())
+    let picked = ticked(ui, cx).len();
+    let running = state.running();
+    let picker = kit::btn("overview-picker", label(ui, cx))
+        .ghost()
+        .icon("grid")
+        .trailing("chevron-down")
+        .tip("Show a collection or the Library")
+        .menu(|at| view::Action::Menu(Some(view::Menu::Object { target: Target::Picker, at })), cx);
+    let views = kit::segmented()
+        .child(kit::segment("overview-repositories", "Repositories", Some("list"), true, view::Action::Repos(Action::Show(state.page)), cx))
+        .child(later("overview-features", "Features", "Features come in a later version."))
+        .child(later("overview-activity", "Activity", "Activity comes in a later version."));
+    let progress = state.batch.as_ref().filter(|batch| !batch.finished()).map(|batch| {
+        let done = batch.rows.iter().filter(|(_, step)| matches!(step, Step::Done(_))).count();
+        format!("{} {} of {}…", batch.kind.doing(), done + batch.running.min(1), batch.rows.len())
     });
+    bar.child(view::held(picker))
+        .child(div().w(px(1.)).h(px(18.)).mx_1().flex_shrink_0().bg(rgb(palette().line_strong)))
+        .child(view::held(views))
+        .child(kit::grow())
+        .children(progress.map(kit::muted))
+        .when(running, |d| d.child(view::held(kit::btn("repos-stop", "Stop").small().on(view::Action::Repos(Action::Stop), cx))))
+        .child(view::held(
+            kit::btn("repos-refresh", "Refresh")
+                .ghost()
+                .icon("fetch")
+                .hint("⌘R")
+                .tip("Check the shown repositories again, including files edited since the last check.")
+                .on(view::Action::Repos(Action::Refresh), cx),
+        ))
+        .child(view::held(
+            kit::btn("repos-fetch", format!("Fetch {}", repositories(picked)))
+                .icon("fetch")
+                .small()
+                .enabled(picked > 0 && !running)
+                .tip(format!("Fetch the ticked repositories from every remote, at most {LIMIT} at a time."))
+                .on(view::Action::Repos(Action::Run(Kind::Fetch)), cx),
+        ))
+        .child(view::held(
+            kit::btn("repos-pull", format!("Pull {}", repositories(picked)))
+                .icon("arrow-down")
+                .small()
+                .enabled(picked > 0 && !running)
+                .tip("Fast-forward each ticked repository's branch from its upstream. A branch with commits of its own is left for you to merge or rebase.")
+                .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
+        ))
+}
+
+fn later(id: &'static str, label: &'static str, tip: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(TARGET))
+        .px(px(11.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .text_size(px(12.5))
+        .text_color(rgb(palette().text_3))
+        .opacity(0.5)
+        .tooltip(kit::tip(tip))
+        .child(label)
+}
+
+pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+    let (paths, live) = members(app.ui(), cx);
+    overview::listing(paths, live, cx);
+    div().flex_1().min_h_0().flex().child(sidebar(app, cx)).child(centre(app, cx))
+}
+
+fn side_label(text: &'static str) -> Div {
+    div().px_3().pt_3().pb_1().child(kit::label(text))
+}
+
+fn side_row<T: Desk>(
+    id: impl Into<gpui::ElementId>,
+    icon: &'static str,
+    name: String,
+    count: Option<String>,
+    selected: bool,
+    indent: bool,
+    action: view::Action,
+    cx: &Context<T>,
+) -> gpui::Stateful<Div> {
+    let row = kit::row(id, selected)
+        .h(px(28.))
+        .pl(px(if indent { 24. } else { 10. }))
+        .pr_2()
+        .gap_2()
+        .child(kit::icon(icon).size(px(13.)).text_color(rgb(if selected { palette().accent } else { palette().text_3 })))
+        .child(div().flex_1().min_w_0().flex().child(kit::fit(name).size(TEXT_SMALL).color(palette().text).grow()))
+        .children(count.map(|count| div().flex_shrink_0().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_3)).child(count)));
+    kit::pressable(row, action, cx)
+}
+
+fn sidebar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+    let ui = app.ui();
+    let state = &ui.repos;
+    let page = state.page;
+    let show = |page: Page| view::Action::Repos(Action::Show(page));
+    let memory = settings::memory(cx);
+    let chips: Vec<Chip> = memory.map(|memory| memory.collections.iter().map(Chip::of).collect()).unwrap_or_default();
+    let favourites = memory.map_or(0, |memory| memory.favourites().len());
+    let recents = memory.map_or(0, |memory| memory.recents.len());
+    let projects = memory.and_then(Memory::projects);
+    let mut side = div()
+        .w(px(SIDEBAR))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .bg(rgb(palette().panel))
+        .border_r_1()
+        .border_color(rgb(palette().line))
+        .overflow_hidden()
+        .child(side_label("Collections"));
+    for (index, chip) in chips.iter().enumerate() {
+        let id = chip.id;
+        let icon = if chip.folder.is_some() { "folder" } else { "list" };
+        let tip = match &chip.folder {
+            Some(folder) => format!("{}, linked to {}. Right-click for more.", repositories(chip.count), collections::homely(folder)),
+            None => format!("{}. Right-click for more.", repositories(chip.count)),
+        };
+        side = side.child(
+            side_row(("overview-collection", index), icon, chip.name.clone(), Some(chip.count.to_string()), page == Page::Collection(id), false, show(Page::Collection(id)), cx)
+                .tooltip(kit::tip(tip))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |app, event: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        let menu = view::Menu::Object { target: Target::Collection(id), at: event.position };
+                        app.dispatch(view::Action::Menu(Some(menu)), w, cx);
+                    }),
+                ),
+        );
+    }
+    side = side
+        .child(side_row("overview-new", "plus", "New collection…".to_owned(), None, page == Page::New, false, show(Page::New), cx))
+        .child(side_label("Library"))
+        .child(side_row("overview-library", "grid", "Everything".to_owned(), None, page == Page::Library(None), false, show(Page::Library(None)), cx))
+        .child(side_row(
+            "overview-favourites",
+            "star",
+            "Favourites".to_owned(),
+            Some(favourites.to_string()),
+            page == Page::Library(Some(Source::Favourites)),
+            true,
+            show(Page::Library(Some(Source::Favourites))),
+            cx,
+        ))
+        .child(side_row(
+            "overview-recent",
+            "history",
+            "Recent".to_owned(),
+            Some(recents.to_string()),
+            page == Page::Library(Some(Source::Recent)),
+            true,
+            show(Page::Library(Some(Source::Recent))),
+            cx,
+        ));
+    side = match &projects {
+        Some(folder) => {
+            let count = if state.scanning() { "…".to_owned() } else { state.found.len().to_string() };
+            let menu = |at| view::Action::Menu(Some(view::Menu::Object { target: Target::Projects, at }));
+            side.child(
+                side_row(
+                    "overview-projects",
+                    "folder",
+                    format!("In {}", folder_name(folder)),
+                    Some(count),
+                    page == Page::Library(Some(Source::Projects)),
+                    true,
+                    show(Page::Library(Some(Source::Projects))),
+                    cx,
+                )
+                .tooltip(kit::tip(format!("{}. FastKraken looks up to {DEPTH} folders deep and skips hidden folders. Right-click to look again, change or forget it.", folder.display())))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |app, event: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        app.dispatch(menu(event.position), w, cx);
+                    }),
+                ),
+            )
+        }
+        None => side.child(side_row(
+            "overview-choose-projects",
+            "folder",
+            "Choose projects folder…".to_owned(),
+            None,
+            false,
+            true,
+            view::Action::Repos(Action::ChooseProjects),
+            cx,
+        )),
+    };
+    side.child(kit::grow()).child(
+        div()
+            .px_3()
+            .py_3()
+            .child(kit::muted("Collections are watched live while the Overview is open. The Library is checked when shown and not watched.")),
+    )
+}
+
+fn centre<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+    let ui = app.ui();
+    let state = &ui.repos;
+    if state.page == Page::New {
+        return start_page(app, cx);
+    }
+    let projects = settings::memory(cx).and_then(Memory::projects);
+    let collection = settings::memory(cx).and_then(|memory| shown_collection(ui, memory)).cloned();
     let listed = rows(ui, cx);
     let picked = listed.iter().filter(|row| !row.missing && state.picked.contains(&row.path)).count();
-    let running = state.running();
+    let title = match state.page {
+        Page::Library(Some(source)) => heading(&source.section(), projects.as_deref()),
+        _ => label(ui, cx),
+    };
     let header = div()
         .flex()
         .items_center()
         .gap_2()
-        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(HEADING))
+        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(kit::muted(repositories(listed.len())));
+    let info = match (&collection, state.page) {
+        (Some(collection), _) => collection_row(collection, state.looking() == Some(collection.id), cx),
+        (None, Page::Library(None) | Page::Library(Some(Source::Projects))) => projects_row(projects.as_deref(), state, cx),
+        (None, Page::Library(Some(Source::Favourites))) => div().child(kit::muted("Star a repository in any list, or in its tab's menu, to keep it here.")),
+        _ => div().child(kit::muted("The repositories you opened most recently.")),
+    };
+    let actions = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(kit::btn("repos-pick-all", "Select all").ghost().small().on(view::Action::Repos(Action::PickAll), cx))
+        .child(
+            kit::btn("repos-pick-none", "Select none")
+                .ghost()
+                .small()
+                .enabled(!state.picked.is_empty())
+                .on(view::Action::Repos(Action::PickNone), cx),
+        )
         .child(kit::grow())
         .child(
-            kit::btn("repos-refresh", "Refresh")
+            kit::btn("repos-collect", if picked > 0 { format!("Add {picked} to collection") } else { "Add to collection".to_owned() })
+                .icon("plus")
+                .trailing("chevron-down")
                 .ghost()
-                .hint("⌘R")
-                .tip("Check every listed repository again, including files edited since the last check.")
-                .on(view::Action::Repos(Action::Refresh), cx),
-        )
-        .child(kit::btn("repos-back", "Back").ghost().icon("x").hint("Esc").on(view::Action::Repos(Action::Close), cx));
-    let projects_row = match &projects {
+                .small()
+                .enabled(picked > 0)
+                .tip("Add the ticked repositories to a collection, or make a new one of them. A repository can be in more than one collection.")
+                .menu(|at| view::Action::Menu(Some(view::Menu::Object { target: Target::Ticked, at })), cx),
+        );
+    let scroll = state.scroll.clone();
+    let mut lines = Vec::new();
+    let mut section = None;
+    for row in listed {
+        if collection.is_none() && section.as_ref() != Some(&row.section) {
+            lines.push(Line::Heading(heading(&row.section, projects.as_deref())));
+            section = Some(row.section.clone());
+        }
+        lines.push(Line::Row(row));
+    }
+    let empty = match &collection {
+        Some(collection) => match collection.folder() {
+            Some(folder) => format!(
+                "No repositories within three folders of {} yet. Ones cloned there join {}.",
+                collections::homely(&folder),
+                collection.name
+            ),
+            None => format!(
+                "No repositories in {} yet. Tick some in the Library and choose Add to collection, or use Add to collection in a repository tab's menu.",
+                collection.name
+            ),
+        },
+        None => "Repositories you open, star or keep in your projects folder are listed here.".to_owned(),
+    };
+    let footer = match &collection {
+        Some(_) => {
+            let total = settings::memory(cx).map_or(0, |memory| watched(memory, None).len());
+            (total > overview::LIVE).then(|| {
+                format!("{total} repositories are in collections. The first {} are watched live; the others are checked when shown and every 30 minutes.", overview::LIVE)
+            })
+        }
+        None => Some("The Library is checked when shown, not watched live. Add repositories to a collection to watch them.".to_owned()),
+    };
+    let removing: Option<(u64, SharedString)> = collection.as_ref().map(|collection| (collection.id, collection.name.clone().into()));
+    let list = if lines.is_empty() {
+        div().h(px(ROW * 2.)).px_3().flex().items_center().child(kit::muted(empty))
+    } else {
+        let count = lines.len();
+        let lines = Rc::new(lines);
+        div()
+            .flex_1()
+            .min_h_0()
+            .py_1()
+            .flex()
+            .flex_col()
+            .child(
+                uniform_list(
+                    "repos-list",
+                    count,
+                    cx.processor(move |app, range: Range<usize>, _, cx| {
+                        let visible = range
+                            .clone()
+                            .filter_map(|index| match lines.get(index) {
+                                Some(Line::Row(row)) if !row.missing => Some(row.path.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        overview::visible(visible, cx);
+                        let model = overview::model(cx);
+                        let now = view::now();
+                        let instant = std::time::Instant::now();
+                        let state = &app.ui().repos;
+                        range
+                            .filter_map(|index| lines.get(index).map(|line| (index, line)))
+                            .map(|(index, line)| match line {
+                                Line::Heading(text) => heading_line(index, text.clone()),
+                                Line::Row(row) => {
+                                    let step = state.batch.as_ref().and_then(|batch| batch.step(&row.path).map(|step| (batch.kind, step)));
+                                    let overview = model.read(cx);
+                                    let record = overview.cache().record(&row.path);
+                                    let mut shown = live(row, record, step, now);
+                                    shown.detail.extend(record.map(|record| record.notes(instant, overview.pace())).unwrap_or_default());
+                                    let marks = (state.picked.contains(&row.path), state.focus.as_ref() == Some(&row.path));
+                                    listed_row(row.clone(), index, shown, marks, removing.as_ref(), cx)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(scroll.clone())
+                .flex_1()
+                .min_h_0(),
+            )
+            .child(kit::scrollbar("repos-scrollbar", &scroll))
+    };
+    div().flex_1().min_w_0().min_h_0().flex().flex_col().gap_3().px_5().pt_4().pb_3().child(header).child(info).child(actions).child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(rgb(palette().line))
+            .bg(rgb(palette().panel))
+            .overflow_hidden()
+            .child(list),
+    )
+    .children(footer.map(kit::muted))
+}
+
+fn projects_row<T: Desk>(projects: Option<&Path>, state: &State, cx: &Context<T>) -> Div {
+    match projects {
         Some(folder) => {
-            let found = if state.scanning() {
-                "Looking for repositories…".to_owned()
-            } else {
-                format!("{} found", repositories(state.found.len()))
-            };
+            let found = if state.scanning() { "Looking for repositories…".to_owned() } else { format!("{} found", repositories(state.found.len())) };
             div()
                 .flex()
                 .items_center()
@@ -1057,162 +1611,141 @@ pub(crate) fn screen<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             .gap_2()
             .child(kit::muted("Choose a projects folder to list every repository in it, up to three folders deep."))
             .child(kit::grow())
-            .child(
-                kit::btn("repos-projects", "Choose projects folder…")
-                    .icon("folder")
-                    .small()
-                    .on(view::Action::Repos(Action::ChooseProjects), cx),
-            ),
-    };
-    let folder_row = match &collection {
-        Some(collection) => collection_row(collection, state.looking() == Some(collection.id), cx),
-        None => projects_row,
-    };
-    let progress = state.batch.as_ref().filter(|batch| !batch.finished()).map(|batch| {
-        let done = batch.rows.iter().filter(|(_, step)| matches!(step, Step::Done(_))).count();
-        format!("{} {} of {}…", batch.kind.doing(), done + batch.running.min(1), batch.rows.len())
-    });
-    let actions = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(kit::btn("repos-pick-all", "Select all").ghost().small().on(view::Action::Repos(Action::PickAll), cx))
-        .child(
-            kit::btn("repos-pick-none", "Select none")
-                .ghost()
-                .small()
-                .enabled(!state.picked.is_empty())
-                .on(view::Action::Repos(Action::PickNone), cx),
-        )
-        .child(kit::grow())
-        .children(progress.map(|text| kit::muted(text)))
-        .when(running, |d| d.child(kit::btn("repos-stop", "Stop").small().on(view::Action::Repos(Action::Stop), cx)))
-        .child(
-            kit::btn("repos-collect", if picked > 0 { format!("Add {picked} to collection") } else { "Add to collection".to_owned() })
-                .icon("plus")
-                .trailing("chevron-down")
-                .ghost()
-                .small()
-                .enabled(picked > 0)
-                .tip("Add the ticked repositories to a collection, or make a new one of them. A repository can be in more than one collection.")
-                .menu(|at| view::Action::Menu(Some(view::Menu::Object { target: Target::Ticked, at })), cx),
-        )
-        .child(
-            kit::btn("repos-fetch", format!("Fetch {}", repositories(picked)))
-                .icon("fetch")
-                .small()
-                .enabled(picked > 0 && !running)
-                .tip(format!("Fetch from every remote, at most {LIMIT} repositories at a time."))
-                .on(view::Action::Repos(Action::Run(Kind::Fetch)), cx),
-        )
-        .child(
-            kit::btn("repos-pull", format!("Pull {}", repositories(picked)))
-                .icon("arrow-down")
-                .small()
-                .enabled(picked > 0 && !running)
-                .tip("Fast-forward each checked-out branch from its upstream. A branch with commits of its own is left for you to merge or rebase.")
-                .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
-        );
-    let scroll = state.scroll.clone();
-    overview::members(listed.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect(), cx);
-    let mut lines = Vec::new();
-    let mut section = None;
-    for row in listed {
-        if section.as_ref() != Some(&row.section) {
-            lines.push(Line::Heading(heading(&row.section, projects.as_deref())));
-            section = Some(row.section.clone());
-        }
-        lines.push(Line::Row(row));
+            .child(kit::btn("repos-projects", "Choose projects folder…").icon("folder").small().on(view::Action::Repos(Action::ChooseProjects), cx)),
     }
-    let empty = match &collection {
-        Some(collection) => match collection.folder() {
-            Some(folder) => format!(
-                "No repositories within three folders of {} yet. Ones cloned there join {}.",
-                collections::homely(&folder),
-                collection.name
-            ),
-            None => format!(
-                "No repositories in {} yet. Tick some in the Library and choose Add to collection, or use Add to collection in a repository tab's menu.",
-                collection.name
-            ),
-        },
-        None => "Repositories you open, star or keep in your projects folder are listed here.".to_owned(),
-    };
-    let removing: Option<(u64, SharedString)> = collection.as_ref().map(|collection| (collection.id, collection.name.clone().into()));
-    let list = if lines.is_empty() {
-        div().h(px(ROW * 2.)).px_3().flex().items_center().child(kit::muted(empty))
-    } else {
-        let count = lines.len();
-        let lines = Rc::new(lines);
-        div()
-            .h(px((ROW * count as f32 + 8.).min(LIST_HEIGHT)))
-            .py_1()
+}
+
+pub(crate) fn suggestions(projects: &Path, found: &[PathBuf], linked: &[PathBuf]) -> Vec<(PathBuf, usize)> {
+    let mut folders: Vec<(PathBuf, usize)> = Vec::new();
+    for path in found {
+        let Ok(inner) = path.strip_prefix(projects) else { continue };
+        let mut parts = inner.components();
+        let (Some(first), Some(_)) = (parts.next(), parts.next()) else { continue };
+        let folder = projects.join(first);
+        match folders.iter_mut().find(|(known, _)| *known == folder) {
+            Some((_, count)) => *count += 1,
+            None => folders.push((folder, 1)),
+        }
+    }
+    folders.retain(|(folder, count)| *count >= 3 && !linked.contains(folder));
+    folders.sort();
+    folders.truncate(SUGGESTED);
+    folders
+}
+
+fn start_page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+    let state = &app.ui().repos;
+    let open = tabs::open_roots(cx).len();
+    let memory = settings::memory(cx);
+    let room = memory.is_none_or(|memory| memory.collections.len() < COLLECTIONS);
+    let buttons = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            kit::btn("overview-add-folder", "Add a folder…")
+                .primary()
+                .icon("folder")
+                .enabled(room)
+                .tip("Make a collection of the repositories in a folder. Ones cloned there later join it.")
+                .on(view::Action::Collections(collections::Action::FromFolder), cx),
+        )
+        .child(
+            kit::btn("overview-choose", "Choose repositories…")
+                .icon("list")
+                .tip("Tick repositories in the Library, then choose Add to collection.")
+                .on(view::Action::Repos(Action::Show(Page::Library(None))), cx),
+        )
+        .child(
+            kit::btn("overview-use-tabs", format!("Use open tabs ({open})"))
+                .icon("plus")
+                .enabled(room && open > 0)
+                .tip(if open > 0 { "Make a collection of the repositories open in tabs." } else { "Open a repository in a tab first." })
+                .on(view::Action::Collections(collections::Action::FromTabs), cx),
+        );
+    let projects = memory.and_then(Memory::projects);
+    let linked: Vec<PathBuf> = memory.map(|memory| memory.collections.iter().filter_map(Collection::folder).collect()).unwrap_or_default();
+    let suggested = match &projects {
+        Some(folder) if state.scanning() => div().child(kit::muted(format!("Looking for repositories in {}…", folder_name(folder)))),
+        Some(folder) => {
+            let found = suggestions(folder, &state.found, &linked);
+            let mut list = div().flex().flex_col().gap_1().child(kit::label(format!("Suggested from {}", folder_name(folder))));
+            if found.is_empty() {
+                list = list.child(kit::muted(format!("No folder in {} holds three or more repositories yet.", folder_name(folder))));
+            }
+            for (index, (path, count)) in found.into_iter().enumerate() {
+                let tip = format!("{}: a collection linked to this folder. Repositories cloned there later join it.", collections::homely(&path));
+                list = list.child(
+                    div()
+                        .id(("overview-suggested", index))
+                        .h(px(ROW))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(RADIUS))
+                        .border_1()
+                        .border_color(rgb(palette().line))
+                        .bg(rgb(palette().panel))
+                        .tooltip(kit::tip(tip))
+                        .child(kit::icon("folder").size(px(13.)).text_color(rgb(palette().accent)))
+                        .child(div().flex_1().min_w_0().flex().child(kit::fit(folder_name(&path)).weight(FontWeight::MEDIUM).grow()))
+                        .child(kit::muted(repositories(count)))
+                        .child(
+                            kit::btn(("overview-suggest-add", index), "Add")
+                                .small()
+                                .icon("plus")
+                                .enabled(room)
+                                .on(view::Action::Collections(collections::Action::FolderChosen(path)), cx),
+                        ),
+                );
+            }
+            list
+        }
+        None => div()
             .flex()
-            .flex_col()
-            .child(
-                uniform_list(
-                    "repos-list",
-                    count,
-                    cx.processor(move |app, range: Range<usize>, _, cx| {
-                        let visible = range
-                            .clone()
-                            .filter_map(|index| match lines.get(index) {
-                                Some(Line::Row(row)) if !row.missing => Some(row.path.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        overview::visible(visible, cx);
-                        let model = overview::model(cx);
-                        let now = view::now();
-                        let instant = std::time::Instant::now();
-                        let state = &app.ui().repos;
-                        range
-                            .filter_map(|index| lines.get(index).map(|line| (index, line)))
-                            .map(|(index, line)| match line {
-                                Line::Heading(text) => heading_line(index, text.clone()),
-                                Line::Row(row) => {
-                                    let step = state.batch.as_ref().and_then(|batch| batch.step(&row.path).map(|step| (batch.kind, step)));
-                                    let overview = model.read(cx);
-                                    let record = overview.cache().record(&row.path);
-                                    let mut shown = live(row, record, step, now);
-                                    shown.detail.extend(record.map(|record| record.notes(instant, overview.pace())).unwrap_or_default());
-                                    listed_row(row.clone(), index, shown, state.picked.contains(&row.path), removing.as_ref(), cx)
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(scroll.clone())
-                .flex_1()
-                .min_h_0(),
-            )
-            .child(kit::scrollbar("repos-scrollbar", &scroll))
+            .items_center()
+            .gap_2()
+            .child(kit::muted("Choose a projects folder to see the folders in it that hold several repositories."))
+            .child(kit::grow())
+            .child(kit::btn("overview-projects", "Choose projects folder…").ghost().small().icon("folder").on(view::Action::Repos(Action::ChooseProjects), cx)),
     };
-    div().flex_1().min_h_0().flex().flex_col().items_center().pt(px(56.)).child(
-        div()
-            .w_full()
-            .max_w(px(WIDTH))
-            .px_6()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(header)
-            .child(div().text_color(rgb(palette().text_2)).child(
-                "Star the repositories you use most, find the ones in a projects folder, group them in collections, and fetch or pull several at once.",
-            ))
-            .child(collections_row(&chips, collection.as_ref().map(|collection| collection.id), cx))
-            .child(folder_row)
-            .child(actions)
-            .child(
-                div()
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(rgb(palette().line))
-                    .bg(rgb(palette().panel))
-                    .overflow_hidden()
-                    .child(list),
-            ),
-    )
+    let column = div()
+        .w_full()
+        .max_w(px(600.))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("Watch the repositories you work on together"))
+        .child(div().text_color(rgb(palette().text_2)).child(
+            "A collection keeps a set of repositories in view: the branch each is on, how far it is ahead or behind, and what has changed, kept up to date while the Overview is open.",
+        ))
+        .child(buttons)
+        .child(div().mt_3().child(suggested));
+    div().flex_1().min_w_0().min_h_0().flex().flex_col().items_center().pt(px(64.)).px_6().child(column)
+}
+
+pub(crate) fn key(tab: &mut Tab, action: crate::navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
+    if action == crate::navigate::Action::Choose {
+        dispatch(tab, Action::OpenFocused, window, cx);
+        return;
+    }
+    let listed = rows(&tab.ui, cx);
+    let current = tab.ui.repos.focus.as_ref().and_then(|focus| listed.iter().position(|row| row.path == *focus));
+    let Some(step) = crate::navigate::how(action, 10) else { return };
+    let Some(at) = crate::navigate::moved(current, listed.len(), step) else { return };
+    let library = settings::memory(cx).is_none_or(|memory| shown_collection(&tab.ui, memory).is_none());
+    let headings = match library {
+        true => {
+            let mut sections: Vec<&Section> = listed[..=at].iter().map(|row| &row.section).collect();
+            sections.dedup();
+            sections.len()
+        }
+        false => 0,
+    };
+    tab.ui.repos.focus = Some(listed[at].path.clone());
+    tab.ui.repos.scroll.scroll_to_item(at + headings, ScrollStrategy::Center);
+    cx.notify();
 }
 
 struct Chip {
@@ -1226,58 +1759,6 @@ impl Chip {
     fn of(collection: &Collection) -> Self {
         Self { id: collection.id, name: collection.name.clone(), count: collection.paths.len(), folder: collection.folder() }
     }
-}
-
-fn collections_row<T: Desk>(chips: &[Chip], shown: Option<u64>, cx: &Context<T>) -> Div {
-    let show = |id: Option<u64>| view::Action::Collections(collections::Action::Show(id));
-    let mut row = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .child(div().w(px(76.)).flex_shrink_0().child(kit::label("Collections")))
-        .child(
-            kit::btn("repos-library", "Library")
-                .ghost()
-                .small()
-                .selected(shown.is_none())
-                .tip("Favourites, recent repositories and the projects folder")
-                .on(show(None), cx),
-        );
-    for (index, chip) in chips.iter().enumerate() {
-        let id = chip.id;
-        let tip = match &chip.folder {
-            Some(folder) => format!("{}, linked to {}. Right-click for more.", repositories(chip.count), collections::homely(folder)),
-            None => format!("{}. Right-click for more.", repositories(chip.count)),
-        };
-        row = row.child(
-            kit::btn(("repos-collection", index), chip.name.clone())
-                .ghost()
-                .small()
-                .selected(shown == Some(id))
-                .tip(tip)
-                .on(show(Some(id)), cx)
-                .child(div().text_color(rgb(palette().text_3)).child(chip.count.to_string()))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |app, event: &MouseDownEvent, w, cx| {
-                        cx.stop_propagation();
-                        let menu = view::Menu::Object { target: Target::Collection(id), at: event.position };
-                        app.dispatch(view::Action::Menu(Some(menu)), w, cx);
-                    }),
-                ),
-        );
-    }
-    let room = chips.len() < COLLECTIONS;
-    row.child(kit::grow()).child(
-        kit::btn("repos-new-collection", "New from folder…")
-            .ghost()
-            .small()
-            .icon("plus")
-            .enabled(room)
-            .tip(if room { "Make a collection of the repositories in a folder. Ones cloned there later join it.".to_owned() } else { collections::crowded_text() })
-            .on(view::Action::Collections(collections::Action::FromFolder), cx),
-    )
 }
 
 fn collection_row<T: Desk>(collection: &Collection, looking: bool, cx: &Context<T>) -> Div {
@@ -1366,7 +1847,7 @@ fn listed_row<T: Desk>(
     row: Listed,
     index: usize,
     live: Live,
-    picked: bool,
+    (picked, focused): (bool, bool),
     removing: Option<&(u64, SharedString)>,
     cx: &Context<T>,
 ) -> gpui::Stateful<Div> {
@@ -1381,8 +1862,9 @@ fn listed_row<T: Desk>(
     });
     let path = row.path.clone();
     let pick = row.path.clone();
+    let opening = view::Action::Repos(Action::OpenRepository(row.path.clone()));
     let starring = view::Action::Repos(Action::Favourite(row.path.clone(), !row.favourite));
-    kit::row(("repos-row", index), false)
+    kit::row(("repos-row", index), focused)
         .h(px(ROW))
         .px_2()
         .gap_2()
@@ -1418,7 +1900,11 @@ fn listed_row<T: Desk>(
             cx,
         ))
         .children(remove)
-        .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Repos(Action::OpenRepository(path.clone())), w, cx)))
+        .child(kit::btn(("repos-open", index), "Open").ghost().small().enabled(!row.missing).tip("Open in a tab (Return or double-click)").on(opening, cx))
+        .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
+            let action = if event.click_count() > 1 { Action::OpenRepository(path.clone()) } else { Action::Focus(path.clone()) };
+            app.dispatch(view::Action::Repos(action), w, cx)
+        }))
 }
 
 pub(crate) fn star<T: Desk>(id: impl Into<gpui::ElementId>, favourite: bool, action: view::Action, cx: &Context<T>) -> gpui::Stateful<Div> {
@@ -1630,6 +2116,55 @@ mod tests {
             shown,
             [("Fir", grove.clone(), false, false), ("Ash", grove.clone(), true, true), ("Oak", grove, true, false)]
         );
+    }
+
+    #[test]
+    fn the_overview_remembers_what_it_showed_and_ignores_what_it_cannot_read() {
+        for page in [
+            Page::New,
+            Page::Library(None),
+            Page::Library(Some(Source::Favourites)),
+            Page::Library(Some(Source::Recent)),
+            Page::Library(Some(Source::Projects)),
+            Page::Collection(42),
+        ] {
+            let pinned = page.pinned(true);
+            assert!(pinned.front);
+            assert_eq!(Page::of(&pinned), Some(page));
+        }
+        let odd = settings::Pinned { shown: "colour".into(), collection: None, front: false };
+        assert_eq!(Page::of(&odd), None);
+        assert_eq!(Page::of(&settings::Pinned { shown: "collection".into(), collection: None, front: true }), None);
+    }
+
+    #[test]
+    fn every_collection_is_watched_once_and_the_shown_one_leads_only_past_the_live_limit() {
+        let mut memory = Memory::default();
+        let first = collections::make(&mut memory.collections, 1, "Grove", None, &[PathBuf::from("/a"), PathBuf::from("/b")]).unwrap();
+        let second = collections::make(&mut memory.collections, 2, "Ridge", None, &[PathBuf::from("/b"), PathBuf::from("/c")]).unwrap();
+        let few = [PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")];
+        assert_eq!(watched(&memory, Some(second)), few);
+        assert_eq!(watched(&memory, Some(first)), few);
+        let crowd: Vec<PathBuf> = (0..overview::LIVE).map(|number| PathBuf::from(format!("/r{number:02}"))).collect();
+        let third = collections::make(&mut memory.collections, 3, "Crowd", None, &crowd).unwrap();
+        let led = watched(&memory, Some(second));
+        assert_eq!(led[..2], [PathBuf::from("/b"), PathBuf::from("/c")]);
+        assert_eq!(led.len(), overview::LIVE + 3);
+        assert_eq!(watched(&memory, Some(third))[0], crowd[0]);
+        assert_eq!(watched(&memory, None)[..3], few);
+    }
+
+    #[test]
+    fn folders_holding_three_or_more_repositories_are_suggested_unless_linked() {
+        let projects = Path::new("/p");
+        let found: Vec<PathBuf> =
+            ["/p/Alder", "/p/team/a", "/p/team/b", "/p/team/deep/c", "/p/pair/a", "/p/pair/b", "/p/linked/a", "/p/linked/b", "/p/linked/c", "/q/x/a"]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+        let linked = [PathBuf::from("/p/linked")];
+        assert_eq!(suggestions(projects, &found, &linked), [(PathBuf::from("/p/team"), 3)]);
+        assert_eq!(suggestions(projects, &found, &[]), [(PathBuf::from("/p/linked"), 3), (PathBuf::from("/p/team"), 3)]);
     }
 
     #[test]

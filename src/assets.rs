@@ -39,6 +39,7 @@ icons!(
     "folder",
     "funnel",
     "globe",
+    "grid",
     "history",
     "list",
     "list-tree",

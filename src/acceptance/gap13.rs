@@ -1152,9 +1152,9 @@ impl Replay<'_> {
         }
 
         self.action(Action::Run("repo.manage"))?;
-        self.until("the repository manager in a new tab", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open).await?;
-        if self.tab.tabs(self.cx)? != (2, 1) {
-            return Err(format!("Manage repositories opened as {:?}", self.tab.tabs(self.cx)?).into());
+        self.until("the Overview's Library in a tab of its own", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open).await?;
+        if self.tab.tabs(self.cx)? != (2, 0) {
+            return Err(format!("The Library opened as {:?}", self.tab.tabs(self.cx)?).into());
         }
         self.action(Action::Repos(crate::repos::Action::UseProjects(projects.clone())))?;
         self.until("the projects folder searched", |tab| !tab.ui.repos.scanning() && !tab.ui.repos.found().is_empty()).await?;
@@ -1210,16 +1210,26 @@ impl Replay<'_> {
         self.action(Action::Repos(crate::repos::Action::Run(crate::repos::Kind::Pull)))?;
         self.action(Action::Tabs(crate::tabs::Action::Close(None)))?;
         let kept = self.tab.read_with(self.cx, |tab, _| {
-            tab.ui.repos.running() && tab.ui.notices.items().iter().any(|notice| notice.title == crate::repos::BUSY)
+            tab.ui.repos.running() && tab.ui.notices.items().iter().any(|notice| notice.title == crate::tabs::PINNED)
         })?;
         if !kept {
-            return Err("Closing the manager while it pulled was not refused".into());
+            return Err("Closing the Overview's tab while it pulled was not refused".into());
+        }
+        self.action(Action::Repos(crate::repos::Action::Close))?;
+        self.during("the question before closing the Overview mid-pull", |tab| {
+            matches!(tab.ui.prompt.asked(), Some(prompt::Kind::Repos(crate::repos::Ask::Close { .. })))
+        })
+        .await?;
+        self.action(Action::Prompt(prompt::Action::Cancel))?;
+        self.during("the question dismissed", |tab| !tab.ui.prompt.open()).await?;
+        if !self.tab.read_with(self.cx, |tab, _| tab.ui.repos.open && tab.ui.repos.running())? {
+            return Err("Keeping the Overview open stopped the pull".into());
         }
         self.action(Action::Repos(crate::repos::Action::OpenRepository(wanted[0].clone())))?;
-        self.until_strip("Alder opened in a tab of its own while the pull ran", 3, 2, &[BEACON, crate::repos::HEADING, "Alder"]).await?;
+        self.until_strip("Alder opened in a tab of its own while the pull ran", 3, 2, &[crate::repos::LIBRARY, BEACON, "Alder"]).await?;
         let started = Instant::now();
         loop {
-            let pulled = self.tab.read_tab(self.cx, 1, |tab, _| {
+            let pulled = self.tab.read_tab(self.cx, 0, |tab, _| {
                 !tab.ui.repos.running() && tab.ui.notices.items().iter().any(|notice| notice.title == "Pulled 3 repositories")
             })?;
             if pulled == Some(true) {
@@ -1231,7 +1241,9 @@ impl Replay<'_> {
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
         }
         self.action(Action::Tabs(crate::tabs::Action::Close(None)))?;
-        self.until_strip("the manager in front again", 2, 1, &[BEACON, crate::repos::HEADING]).await?;
+        self.until_strip("Beacon in front after Alder closed", 2, 1, &[crate::repos::LIBRARY, BEACON]).await?;
+        self.action(Action::Run("overview.show"))?;
+        self.until_strip("the Overview in front again", 2, 0, &[crate::repos::LIBRARY, BEACON]).await?;
         for (name, clone, _, after) in &planted {
             git_is(clone, &["rev-parse", "HEAD"], &format!("{after}\n")).map_err(|e| format!("{name}: {e}"))?;
             git_is(clone, &["status", "--porcelain=v1"], "")?;
@@ -1257,7 +1269,7 @@ impl Replay<'_> {
         }
         self.action(Action::Repos(crate::repos::Action::OpenRepository(alder.clone())))?;
         self.until("Alder open under its display name", |tab| tab.ui.repo == "Alder" && tab.ui.history.len() == 2).await?;
-        self.until_strip("the tab named after the display name", 2, 1, &[BEACON, "Alder (docs)"]).await?;
+        self.until_strip("the tab named after the display name", 3, 2, &[crate::repos::LIBRARY, BEACON, "Alder (docs)"]).await?;
         self.until("Alder's branch read", |tab| tab.ui.branch == "main").await?;
         let started = Instant::now();
         loop {
@@ -1274,17 +1286,17 @@ impl Replay<'_> {
         self.action(Action::Repos(crate::repos::Action::Rename(alder.clone())))?;
         self.answer_prompt("").await?;
         self.action(Action::Repos(crate::repos::Action::Favourite(alder.clone(), false)))?;
-        self.until_strip("Alder by its folder name again", 2, 1, &[BEACON, "Alder"]).await?;
+        self.until_strip("Alder by its folder name again", 3, 2, &[crate::repos::LIBRARY, BEACON, "Alder"]).await?;
         self.action(Action::Tabs(crate::tabs::Action::Close(None)))?;
-        self.until_strip("Beacon alone after the manager", 1, 0, &[BEACON]).await?;
+        self.until_strip("Beacon beside the Overview after Alder", 2, 1, &[crate::repos::LIBRARY, BEACON]).await?;
         self.action(Action::Run("repo.manage"))?;
-        self.until("the manager again", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open).await?;
+        self.until("the Library again", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open).await?;
         self.action(Action::Repos(crate::repos::Action::ForgetProjects))?;
         let left = self.cx.update(|cx| settings::memory(cx).map(|memory| (memory.projects(), memory.favourites.len(), memory.names.len())))?;
         if left != Some((None, 0, 0)) {
             return Err(format!("After tidying up the memory keeps {left:?}").into());
         }
-        self.action(Action::Tabs(crate::tabs::Action::Close(None)))?;
+        self.action(Action::Repos(crate::repos::Action::Close))?;
         self.until_strip("Beacon alone at the end", 1, 0, &[BEACON]).await?;
         for (name, clone, _, after) in &planted {
             git_is(clone, &["rev-parse", "HEAD"], &format!("{after}\n")).map_err(|e| format!("{name}: {e}"))?;

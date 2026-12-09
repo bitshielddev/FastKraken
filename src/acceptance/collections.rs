@@ -9,11 +9,11 @@ use crate::{
 };
 use serde_json::Value;
 
-struct Row {
-    id: &'static str,
-    title: String,
-    disabled: Option<String>,
-    action: Option<Action>,
+pub(super) struct Row {
+    pub(super) id: &'static str,
+    pub(super) title: String,
+    pub(super) disabled: Option<String>,
+    pub(super) action: Option<Action>,
     children: Vec<Row>,
 }
 
@@ -58,7 +58,7 @@ fn raw(path: &Path) -> Value {
 }
 
 impl Replay<'_> {
-    fn kept_now(&mut self) -> Result<Vec<Collection>> {
+    pub(super) fn kept_now(&mut self) -> Result<Vec<Collection>> {
         Ok(self.cx.update(|cx| kept(cx))?)
     }
 
@@ -72,7 +72,7 @@ impl Replay<'_> {
         found.ok_or_else(|| format!("The collection {id} is gone").into())
     }
 
-    async fn name_prompt(&mut self) -> Result<(String, Vec<String>, String)> {
+    pub(super) async fn name_prompt(&mut self) -> Result<(String, Vec<String>, String)> {
         self.during("the collection name prompt", |tab| {
             matches!(tab.ui.prompt.asked(), Some(prompt::Kind::Collections(_))) && tab.ui.prompt.field().is_some()
         })
@@ -96,7 +96,7 @@ impl Replay<'_> {
         })?)
     }
 
-    async fn name_it(&mut self, text: &str) -> Result<()> {
+    pub(super) async fn name_it(&mut self, text: &str) -> Result<()> {
         if let Some(problem) = self.type_name(text)? {
             return Err(format!("The name {text:?} was refused: {problem}").into());
         }
@@ -119,7 +119,7 @@ impl Replay<'_> {
         Ok(())
     }
 
-    async fn collection_notice(&mut self, title: &str) -> Result<(u64, String, Vec<String>)> {
+    pub(super) async fn collection_notice(&mut self, title: &str) -> Result<(u64, String, Vec<String>)> {
         let wanted = title.to_owned();
         self.during(&format!("the notice {title:?}"), |tab| tab.ui.notices.items().iter().any(|notice| notice.title == wanted)).await?;
         let wanted = title.to_owned();
@@ -131,11 +131,11 @@ impl Replay<'_> {
         found.ok_or_else(|| format!("The notice {title:?} went").into())
     }
 
-    fn menu_of(&mut self, target: Target) -> Result<Vec<Row>> {
+    pub(super) fn menu_of(&mut self, target: Target) -> Result<Vec<Row>> {
         Ok(self.tab.read_with(self.cx, move |tab, cx| commands::menu(&tab.ui, &target, cx).into_iter().map(row).collect())?)
     }
 
-    async fn palette_choose(&mut self, query: &str, wanted: impl Fn(&Row) -> bool) -> Result<Vec<Row>> {
+    pub(super) async fn palette_choose(&mut self, query: &str, wanted: impl Fn(&Row) -> bool) -> Result<Vec<Row>> {
         self.key("cmd-p")?;
         self.until("the palette open", |tab| tab.ui.palette.open()).await?;
         let typed = query.to_owned();
@@ -153,7 +153,35 @@ impl Replay<'_> {
         let mut wanted = members.to_vec();
         wanted.sort();
         self.until(description, |tab| tab.ui.repos.open && tab.ui.repos.shown() == id).await?;
-        self.calm(description, |model| listed(model) == wanted && model.watched().len() == wanted.len() && checked(model, &wanted)).await
+        let calmed = self
+            .calm(description, |model| {
+                let listed = model.cache().listed_paths();
+                wanted.iter().all(|path| {
+                    listed.contains(path) && model.watched().contains(path) && model.cache().record(path).is_some_and(|record| record.live)
+                }) && checked(model, &wanted)
+            })
+            .await;
+        if let Err(error) = calmed {
+            let state = self.overview_read(|_, model, _| {
+                let listed = model.cache().listed_paths();
+                let states: Vec<(String, bool, bool, bool, bool)> = wanted
+                    .iter()
+                    .map(|path| {
+                        let record = model.cache().record(path);
+                        (
+                            path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+                            listed.contains(path),
+                            model.watched().contains(path),
+                            record.is_some_and(|record| record.live),
+                            record.is_some_and(|record| record.summary().is_some()),
+                        )
+                    })
+                    .collect();
+                format!("{states:?}, settled {}, pending {}, watched {}", model.settled(), model.cache().pending(), model.watched().len())
+            })?;
+            return Err(format!("{error}: {state}").into());
+        }
+        Ok(())
     }
 
     pub(super) async fn collections(&mut self, dir: &Path, larch: &Path, rowan: &Path) -> Result<()> {
@@ -191,12 +219,12 @@ impl Replay<'_> {
         }
         self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
         let members = made.paths();
-        self.shown_with("Cedar platform shown in a manager tab", Some(made.id), &members).await?;
+        self.shown_with("Cedar platform shown in the Overview", Some(made.id), &members).await?;
         let tabs = self.tab.tabs(self.cx)?;
         let rows = self.tab.read_with(self.cx, |tab, cx| repos::rows(&tab.ui, cx))?;
         let paths: Vec<PathBuf> = rows.iter().map(|row| row.path.clone()).collect();
         let section = Section::Collection("Cedar platform".to_owned());
-        if tabs != (2, 1) || paths != members || rows.iter().any(|row| row.section != section) {
+        if tabs != (2, 0) || paths != members || rows.iter().any(|row| row.section != section) {
             return Err(format!("Show led to {tabs:?} tabs listing {paths:?}").into());
         }
         self.pass();
@@ -243,7 +271,7 @@ impl Replay<'_> {
         self.pass();
 
         self.start("OVW16");
-        let menu = self.menu_of(Target::Tab(0))?;
+        let menu = self.menu_of(Target::Tab(1))?;
         let from_tabs = menu.iter().find(|row| row.id == "collection.from-tabs");
         let add = menu.iter().find(|row| row.id == "collection.add");
         let choices: Vec<(String, Option<String>)> =
@@ -328,8 +356,8 @@ impl Replay<'_> {
         if alone.paths() != [larch.to_owned()] || holding != 4 {
             return Err(format!("Larch is in {holding} collections, alone is {alone:?}").into());
         }
-        self.action(Action::Run("tab.previous"))?;
-        self.shown_with("the manager on Trees of the ridge again", Some(trees.id), &trees.paths()).await?;
+        self.action(Action::Run("overview.show"))?;
+        self.shown_with("the Overview on Trees of the ridge again", Some(trees.id), &trees.paths()).await?;
         let cedar_now = grown.paths();
         let rejoining = [api.clone(), auth.clone(), web.clone()];
         let probes = |model: &Overview| -> Vec<u32> {
@@ -521,33 +549,38 @@ impl Replay<'_> {
         let api = cedar.join("api");
         let trees_paths = trees.paths();
         self.action(Action::Collections(collections::Action::Show(Some(trees.id))))?;
-        self.shown_with("the manager on Trees", Some(trees.id), &trees_paths).await?;
+        self.shown_with("the Overview on Trees", Some(trees.id), &trees_paths).await?;
+        let cedar_members = self.collection_id(id)?.paths();
         let shown = self.overview_read(|_, model, _| listed(model))?;
-        if shown != sorted(&[larch, rowan]) {
-            return Err(format!("With Trees shown the engine lists {shown:?}").into());
+        let watched = self.overview_read(|_, model, _| model.cache().record(&api).is_some_and(|record| record.live) && model.watched().contains(&api))?;
+        if !cedar_members.iter().all(|path| shown.contains(path)) || !trees_paths.iter().all(|path| shown.contains(path)) || !watched {
+            return Err(format!("With Trees shown the engine lists {shown:?}, watching api {watched}").into());
         }
-        let before = self.overview_read(|_, model, _| model.cache().record(&api).map(|record| (record.checks, record.probes)))?;
+        let before = self.overview_read(|_, model, _| model.cache().record(&api).map_or(0, |record| record.probes))?;
         fs::write(api.join("staged.txt"), "staged\n")?;
         git(&api, &["add", "staged.txt"])?;
-        self.pause(CALM_TWICE).await?;
-        let unseen = self.overview_read(|_, model, _| model.cache().record(&api).map(|record| (record.checks, record.probes)))?;
-        if unseen != before {
-            return Err(format!("Staging in api, which is not shown, led to checks: {before:?} then {unseen:?}").into());
-        }
+        self.until_overview("api's staged file seen while Trees is shown", |_, model, _| {
+            model.cache().record(&api).is_some_and(|record| record.probes > before)
+        })
+        .await?;
+        self.calm("api settled while Trees is shown", |_| true).await?;
         let probes = self.overview_read(|_, model, _| model.cache().record(larch).map_or(0, |record| record.probes))?;
         fs::write(larch.join("ridge.txt"), "ridge\n")?;
         self.until_overview("Larch's new file seen while Trees is shown", |_, model, _| {
             model.cache().record(larch).is_some_and(|record| record.probes > probes)
         })
         .await?;
-        let cedar_members = self.collection_id(id)?.paths();
+        let seen = self.overview_read(|_, model, _| model.cache().record(&api).map_or(0, |record| record.probes))?;
         self.action(Action::Collections(collections::Action::Show(Some(id))))?;
-        self.shown_with("the manager on Cedar again", Some(id), &cedar_members).await?;
-        self.until_overview("api's staged file seen once Cedar is shown", |tab, model, cx| {
-            model.cache().record(&api).is_some_and(|record| before.is_none_or(|(_, probes)| record.probes > probes))
-                && super::overview::shown(tab, cx, &api).is_some_and(|(_, live)| super::overview::cells(&live).3 == Some("1 changed"))
+        self.shown_with("the Overview on Cedar again", Some(id), &cedar_members).await?;
+        self.until_overview("api's staged file shown at once on Cedar", |tab, _, cx| {
+            super::overview::shown(tab, cx, &api).is_some_and(|(_, live)| super::overview::cells(&live).3 == Some("1 changed"))
         })
         .await?;
+        let again = self.overview_read(|_, model, _| model.cache().record(&api).map_or(0, |record| record.probes))?;
+        if again != seen {
+            return Err(format!("Showing Cedar probed api again although it was watched: {seen} then {again}").into());
+        }
         let place = self.overview_read(|_, model, _| model.cache().record(&api).and_then(|record| record.summary().map(|summary| summary.place.clone())))?;
         if place != Some(Place::Branch("main".into())) {
             return Err(format!("api shows {place:?}").into());
@@ -620,12 +653,12 @@ impl Replay<'_> {
         self.until("the Library after Alt-Cmd-O", |tab| tab.ui.repos.open && tab.ui.repos.shown().is_none()).await?;
         self.action(Action::Collections(collections::Action::Show(Some(id))))?;
         self.until("Cedar shown again", |tab| tab.ui.repos.shown() == Some(id)).await?;
-        self.action(Action::Run("tab.previous"))?;
+        self.key("cmd-1")?;
         self.until("Rowan's tab in front", |tab| tab.ui.repo == "Rowan").await?;
         self.key("alt-cmd-o")?;
-        self.until("the manager tab on the Library", |tab| tab.ui.repos.open && tab.ui.repos.shown().is_none()).await?;
+        self.until("the Overview on the Library", |tab| tab.ui.repos.open && tab.ui.repos.shown().is_none()).await?;
         let tabs = self.tab.tabs(self.cx)?;
-        if tabs != (3, 1) {
+        if tabs != (3, 0) {
             return Err(format!("Alt-Cmd-O from Rowan's tab led to {tabs:?} tabs").into());
         }
         self.action(Action::Repos(repos::Action::Pick(larch.to_owned())))?;
@@ -726,7 +759,7 @@ impl Replay<'_> {
         }
         let crowd = fs::canonicalize(&crowd)?;
         let homely = collections::homely(&crowd);
-        self.action(Action::Run("tab.previous"))?;
+        self.key("cmd-1")?;
         self.until("Rowan's tab in front again", |tab| tab.ui.repo == "Rowan").await?;
         self.action(Action::Collections(collections::Action::FolderChosen(crowd.clone())))?;
         let (_, lines, text) = self.name_prompt().await?;
@@ -746,11 +779,9 @@ impl Replay<'_> {
         }
         self.action(Action::Collections(collections::Action::Delete(made.id)))?;
         self.collection_notice("Deleted the collection Crowd").await?;
-        self.action(Action::Run("tab.next"))?;
-        self.until("the manager in front again", |tab| tab.ui.repos.open).await?;
+        self.key("ctrl-cmd-o")?;
+        self.until("the Overview in front again", |tab| tab.ui.repos.open).await?;
         self.pass();
-        Ok(())
+        self.overview_tab(cedar, larch, rowan).await
     }
 }
-
-const CALM_TWICE: Duration = Duration::from_millis(1_400);

@@ -1663,7 +1663,7 @@ pub(crate) fn when(time: i64, date: &str, now: i64) -> String {
 }
 
 
-fn held(child: impl IntoElement) -> Div {
+pub(crate) fn held(child: impl IntoElement) -> Div {
     div()
         .relative()
         .flex_shrink_0()
@@ -1692,6 +1692,9 @@ fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 window.start_window_move();
             }
         });
+    if !open && crate::repos::managing(ui) {
+        return crate::repos::toolbar(bar, app, cx);
+    }
     if !open {
         return bar;
     }
@@ -3366,7 +3369,10 @@ pub fn render<T: Desk>(
         .on_action(cx.listener(|app, _: &FollowChild, w, cx| navigate(app, Move::Child, w, cx)))
         .on_action(cx.listener(|app, _: &ChooseRow, w, cx| navigate(app, Move::Choose, w, cx)))
         .on_action(cx.listener(|app, show: &crate::tabs::ShowTab, w, cx| {
-            app.dispatch(Action::Tabs(crate::tabs::Action::Show(show.index)), w, cx)
+            app.dispatch(Action::Tabs(crate::tabs::Action::Number(show.index)), w, cx)
+        }))
+        .on_action(cx.listener(|app, _: &crate::tabs::ShowPinned, w, cx| {
+            app.dispatch(Action::Tabs(crate::tabs::Action::Show(0)), w, cx)
         }))
         .on_action(cx.listener(|app, _: &FocusDesk, w, cx| {
             if cx.stop_active_drag(w) {
@@ -3437,8 +3443,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Conflict(crate::conflict::Action::Close), w, cx);
             } else if ui.search.open() {
                 app.dispatch(Action::Search(crate::search::Action::Close), w, cx);
-            } else if ui.repo.is_empty() && ui.opening.is_none() && ui.repos.open {
-                app.dispatch(Action::Repos(crate::repos::Action::Close), w, cx);
+            } else if crate::repos::managing(ui) && ui.repos.focus().is_some() {
+                app.dispatch(Action::Repos(crate::repos::Action::Unfocus), w, cx);
             } else if crate::start::clear_filter(ui, cx) {
             } else if !ui.refs.filter.read(cx).text().is_empty() {
                 ui.refs.filter.clone().update(cx, |filter, cx| filter.clear(cx));
@@ -3485,7 +3491,7 @@ pub fn render<T: Desk>(
             )
             .child(kit::muted(path))
     } else if !open && ui.repos.open {
-        crate::repos::screen(app, cx)
+        crate::repos::page(app, cx)
     } else if !open {
         crate::start::screen(app, cx)
     } else {
