@@ -968,6 +968,11 @@ impl Workspace {
             return;
         }
         let tab = self.tabs[0].clone();
+        if let Some(reason) = crate::repos::close_refusal(&tab.read(cx).ui) {
+            self.bring(0, window, cx);
+            tab.update(cx, |tab, cx| tab.refuse(reason, cx));
+            return;
+        }
         if !confirmed && tab.read(cx).ui.repos.running() {
             self.bring(0, window, cx);
             tab.update(cx, |tab, cx| crate::repos::ask_close(tab, cx));

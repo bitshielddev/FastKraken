@@ -160,6 +160,7 @@ fn sync_text(text: String, width: f32) -> String {
         "Up to date" => "✓".to_owned(),
         "Upstream gone" => "Gone".to_owned(),
         "No upstream" => "Local".to_owned(),
+        "Unknown" => "?".to_owned(),
         _ => text,
     }
 }
@@ -257,7 +258,7 @@ impl Ranked {
 }
 
 pub(crate) fn judged(row: Listed, record: Option<&Record>, kept: bool, confirm: Duration, now: i64) -> Ranked {
-    let verdict = rank::judge(&row.path, record.and_then(|record| record.state.as_ref()), row.missing, record.and_then(|record| record.fetch.as_ref()), now);
+    let verdict = rank::judge(&row.path, record.and_then(|record| record.state.as_ref()), row.missing, record.and_then(|record| record.fetch.as_deref()), now);
     let summary = record.and_then(Record::summary);
     let attention = record.map(|record| &record.attention);
     let (ahead, behind) = summary.and_then(|summary| summary.sync).unwrap_or_default();
@@ -460,17 +461,34 @@ pub(crate) fn fetched_age(seconds: i64) -> String {
     }
 }
 
-pub(crate) fn fetch_facts(record: Option<&Record>, now: i64) -> (Option<String>, bool) {
-    let Some(record) = record else { return (None, false) };
-    if record.fetching {
-        return (Some("Fetching…".to_owned()), false);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) at: Option<i64>,
+    pub(crate) fetching: bool,
+    pub(crate) stale: bool,
+}
+
+impl Facts {
+    pub(crate) fn cell(&self, now: i64) -> Option<String> {
+        if self.fetching {
+            return Some("Fetching…".to_owned());
+        }
+        self.at.map(|at| rank::short_age(now - at))
     }
-    let at = record.fetch.as_ref().map_or(record.filled, |entry| entry.at);
-    let stale = match &record.fetch {
-        Some(entry) => entry.stale(now),
-        None => record.filled.is_some_and(|at| now - at > overview::fetch::STALE),
-    };
-    (at.map(|at| fetched_age(now - at)), stale && at.is_some() || record.fetch.as_ref().is_some_and(|entry| entry.trouble.is_some()))
+
+    pub(crate) fn line(&self, now: i64) -> Option<String> {
+        if self.fetching {
+            return Some("Fetching…".to_owned());
+        }
+        self.at.map(|at| format!("Fetched {}", fetched_age(now - at)))
+    }
+}
+
+pub(crate) fn fetch_facts(record: Option<&Record>, now: i64) -> Facts {
+    let Some(record) = record else { return Facts::default() };
+    let entry = record.fetch.as_deref();
+    let stale = !record.fetching && entry.is_some_and(|entry| entry.stale(now));
+    Facts { at: entry.and_then(|entry| entry.at), fetching: record.fetching, stale }
 }
 
 pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind, &Step)>, now: i64) -> Cells {
@@ -489,8 +507,8 @@ pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind
         sync: ready.and(shown.sync.map(|(text, _)| text)),
         changes: ready.and(shown.changes.map(|(text, _)| text)),
         last: ready.and_then(|summary| summary.commits.first()).map(|commit| rank::short_age(now - commit.time)),
-        fetched: fetched.0,
-        stale: fetched.1,
+        fetched: fetched.cell(now),
+        stale: fetched.stale,
         detail: shown.detail,
     }
 }
@@ -1154,7 +1172,10 @@ fn table_row<T: Desk>(
         .child(cell(sizes.changes, cells.changes, if ranked.changed { palette().modified } else { palette().text_3 }))
         .when(layout.request, |d| d.child(cell(REQUEST, None, palette().text_3)))
         .when(layout.last, |d| d.child(cell(LAST, cells.last, palette().text_3)))
-        .when(layout.fetched, |d| d.child(cell(FETCHED, cells.fetched, if cells.stale { palette().modified } else { palette().text_3 })))
+        .when(layout.fetched, |d| {
+            let ink = if cells.stale { palette().modified } else { palette().text_3 };
+            d.child(cell(FETCHED, cells.fetched.or_else(|| cells.stale.then(|| "—".to_owned())), ink))
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |app, event: &MouseDownEvent, w, cx| {
@@ -1198,7 +1219,69 @@ pub(crate) fn scroll_to(ui: &Ui, lines: &[Line], path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overview::fetch::{Asked, Fetched, Trouble};
     use crate::repos::Section as Kept;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_fetched_cell_gives_the_last_success_and_warns_when_old_or_failing() {
+        let now = 1_800_000_000;
+        let facts = |entry: Option<Fetched>, fetching: bool| {
+            let mut record = Record::default();
+            record.fetch = entry.map(Arc::new);
+            record.fetching = fetching;
+            let facts = fetch_facts(Some(&record), now);
+            (facts.cell(now), facts.line(now), facts.stale)
+        };
+        let entry = |at: Option<i64>, trouble: Option<Trouble>| Fetched { dir: b"/r/a/.git".to_vec(), at, tried: at, trouble, failures: 1, noted: now };
+        let text = |cell: &str, line: &str| (Some(cell.to_owned()), Some(line.to_owned()));
+        let shown = |(cell, line, stale): (Option<String>, Option<String>, bool)| ((cell, line), stale);
+        assert_eq!(facts(None, false), (None, None, false));
+        assert_eq!(shown(facts(Some(entry(Some(now - 30), None)), false)), (text("now", "Fetched just now"), false));
+        assert_eq!(shown(facts(Some(entry(Some(now - 240), None)), false)), (text("4m", "Fetched 4m ago"), false), "the same age format as Last");
+        assert_eq!(shown(facts(Some(entry(Some(now - 7_200), None)), false)), (text("2h", "Fetched 2h ago"), true), "older than an hour");
+        let offline = Some(Trouble::Offline { host: None });
+        assert_eq!(shown(facts(Some(entry(Some(now - 240), offline.clone())), false)), (text("4m", "Fetched 4m ago"), true), "a failing row keeps its last success");
+        assert_eq!(facts(Some(entry(None, offline.clone())), false), (None, None, true), "and warns without one");
+        assert_eq!(shown(facts(Some(entry(Some(now - 7_200), offline)), true)), (text("Fetching…", "Fetching…"), false));
+    }
+
+    #[test]
+    fn remote_facts_say_which_fetch_they_come_from_and_a_row_never_fetched_is_not_up_to_date() {
+        use crate::overview::{State, Summary, probe::Changes};
+        let now = 1_800_000_000;
+        let summary = Summary {
+            head: None,
+            place: Place::Branch("main".into()),
+            upstream: Some("origin/main".into()),
+            sync: Some((0, 0)),
+            stashes: 0,
+            stashed: None,
+            unpublished: false,
+            changes: Changes::default(),
+            operation: None,
+            commits: Vec::new(),
+        };
+        let live = |entry: &Fetched| {
+            let mut record = Record::default();
+            record.state = Some(State::Ready(summary.clone()));
+            record.fetch = Some(Arc::new(entry.clone()));
+            crate::repos::live(&listed("Fen"), Some(&record), None, now)
+        };
+        let mut entry = Fetched::new(Path::new("/r/Fen/.git"));
+        entry.note(Err(Trouble::SignIn { asked: Asked::Key { host: "github.com".into() } }), now);
+        let never = live(&entry);
+        assert_eq!(never.sync.map(|(text, _)| text).as_deref(), Some("Unknown"));
+        assert!(never.detail.contains(&"Tracks origin/main, and matches it, but no fetch has reached the remote yet".to_owned()), "{:?}", never.detail);
+        assert_eq!(sync_text("Unknown".into(), 40.), "?");
+        let mut once = Fetched::new(Path::new("/r/Fen/.git"));
+        once.note(Err(Trouble::Offline { host: None }), now);
+        assert_eq!(live(&once).sync.map(|(text, _)| text).as_deref(), Some("Up to date"), "one failed fetch does not yet doubt the remote facts");
+        entry.note(Ok(()), now - 60);
+        let fetched = live(&entry);
+        assert_eq!(fetched.sync.map(|(text, _)| text).as_deref(), Some("Up to date"));
+        assert!(fetched.detail.iter().any(|line| line.starts_with("Tracks origin/main, and matches it, as of the fetch ")), "{:?}", fetched.detail);
+    }
 
     fn listed(name: &str) -> Listed {
         Listed {

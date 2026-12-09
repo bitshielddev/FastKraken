@@ -447,7 +447,8 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         Some(State::Failed(error) | State::Unopenable(error)) => notes.extend(error.lines().next().map(str::to_owned)),
         _ => {}
     }
-    if let Some(trouble) = record.and_then(|record| record.fetch.as_ref()).and_then(|entry| entry.trouble.as_ref()) {
+    let entry = record.and_then(|record| record.fetch.as_deref());
+    if let Some(trouble) = entry.and_then(|entry| entry.trouble.as_ref()) {
         notes.push(trouble.sentence());
     }
     if ranked.muted {
@@ -456,11 +457,8 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
     if ranked.kept {
         notes.push("Kept at the top of its section.".to_owned());
     }
-    let fetched = match table::fetch_facts(record.filter(|_| !ranked.row.missing), now) {
-        (Some(text), stale) if text.starts_with("Fetching") => Some((text, stale)),
-        (Some(text), stale) => Some((format!("Fetched {text}"), stale)),
-        (None, _) => None,
-    };
+    let facts = table::fetch_facts(record.filter(|_| !ranked.row.missing), now);
+    let fetched = facts.line(now).map(|text| (text, facts.stale));
     let callout = div()
         .mt_3()
         .px_3()
@@ -480,7 +478,7 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
                 .children(ranked.condition().and_then(overview::Condition::icon).map(|icon| kit::icon(icon).size(px(12.)).flex_shrink_0().text_color(rgb(ink))))
                 .child(div().text_size(px(TEXT_SMALL)).font_weight(FontWeight::MEDIUM).text_color(rgb(ink)).child(reason)),
         )
-        .children(summary.map(|summary| div().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_2)).child(summary.tracking())))
+        .children(summary.map(|summary| div().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_2)).child(super::tracking(summary, entry, now))))
         .children(fetched.map(|(text, stale)| {
             let ink = if stale { palette().modified } else { palette().text_2 };
             div().text_size(px(TEXT_TINY)).text_color(rgb(ink)).child(text)

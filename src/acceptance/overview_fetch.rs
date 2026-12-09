@@ -183,7 +183,7 @@ impl Replay<'_> {
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
         }
         let ranked = self.ranked(&fen)?;
-        let reason = format!("Fetch needs a sign-in to {host}");
+        let reason = format!("Needs a sign-in to {host}");
         if ranked.condition() != Some(Condition::SignIn) || ranked.verdict.as_ref().map(|verdict| verdict.reason.as_str()) != Some(reason.as_str()) {
             return Err(format!("Fen ranks {:?}", ranked.verdict).into());
         }
@@ -205,10 +205,31 @@ impl Replay<'_> {
         if server.seen().len() != seen {
             return Err(format!("The server was asked {} more times after the sign-in was needed", server.seen().len() - seen).into());
         }
+        self.action(Action::Repos(repos::Action::RunOn(repos::Kind::Fetch, vec![fen.clone()])))?;
+        self.until("Fen fetched from the Overview without a sign-in", |tab| tab.ui.repos.batch().is_some_and(repos::Batch::finished)).await?;
+        let looked = fen.clone();
+        let shown = self.tab.read_with(self.cx, move |tab, cx| {
+            let notice = tab.ui.notices.newest().map(|notice| format!("{}\n{}", notice.title, notice.detail)).unwrap_or_default();
+            format!("{notice}\n{}", table::row_tip(&tab.ui, &looked, cx).unwrap_or_default())
+        })?;
+        if shown.contains(crate::askpass::DECLINED.trim()) || !shown.contains("could not read Username") {
+            return Err(format!("The failed fetch reads {shown:?}").into());
+        }
+        let kept = fen.clone();
+        let still = self.overview_read(move |_, model, _| trouble(model, &kept))?;
+        if still.as_ref() != Some(&wanted) {
+            return Err(format!("After the fetch from the Overview Fen needs {still:?}, not {wanted:?}").into());
+        }
         self.pass();
         self.start("OVW51");
         self.action(Action::Repos(repos::Action::SignIn(fen.clone())))?;
         self.sign_in_asked("the sign-in asked in the Overview", &format!("Sign in to {host}")).await?;
+        self.cx.update(|cx| tabs::ask(cx, tabs::Request::CloseOverview(false)))?;
+        let refusal = "Finish or cancel the sign-in before closing the Overview";
+        self.during("Close Overview refused while the sign-in waits", move |tab| {
+            tabs::is_overview(tab) && tab.ui.notices.items().iter().any(|notice| notice.title == refusal) && tab.ui.prompt.open()
+        })
+        .await?;
         let tick = self.tab.read_with(self.cx, |tab, _| prompt::shown(&tab.ui).and_then(|spec| spec.tick.map(|(label, ticked)| (label.to_string(), ticked))))?;
         if tick != Some(("Remember in Keychain".to_owned(), true)) {
             return Err(format!("The sign-in offers {tick:?}").into());
@@ -254,11 +275,28 @@ impl Replay<'_> {
             let ranked = table::ranked(&tab.ui, cx).into_iter().find(|row| row.row.path == looked)?;
             let model = crate::overview::shared(cx)?;
             let record = model.read(cx).cache().record(&looked);
-            table::next_action(&ranked, &repos::panel::offered(&tab.ui.repos, record, false)).map(|(label, _)| label)
+            table::next_action(&ranked, &repos::panel::offered(&tab.ui.repos, record, false))
         })?;
-        if next != Some("Retry") {
-            return Err(format!("Dune offers {next:?}").into());
+        let retry = match next {
+            Some(("Retry", retry)) => retry,
+            other => return Err(format!("Dune offers {:?}", other.map(|(label, _)| label)).into()),
+        };
+        self.fetching(false)?;
+        self.until_overview("the background lane idle", |_, model, _| model.cache().lane.running.is_none()).await?;
+        let far = dune.clone();
+        let failures = move |model: &Overview| model.cache().fetched(&far).map_or(0, |entry| entry.failures);
+        let before = self.overview_read({
+            let failures = failures.clone();
+            move |_, model, _| failures(model)
+        })?;
+        self.action(Action::Repos(retry))?;
+        self.until("Dune retried from its row", |tab| tab.ui.repos.batch().is_some_and(repos::Batch::finished)).await?;
+        let far = dune.clone();
+        let (after, kept) = self.overview_read(move |_, model, _| (failures(model), trouble(model, &far)))?;
+        if after != before + 1 || kept != Some(Trouble::Offline { host: Some("127.0.0.1".into()) }) {
+            return Err(format!("After Retry Dune has {after} failures (was {before}) and {kept:?}").into());
         }
+        self.fetching(true)?;
         self.pass();
         self.overview_fetch_history(brook, fen, &dune).await
     }
@@ -274,10 +312,10 @@ impl Replay<'_> {
         let paths = [brook.to_owned(), fen.to_owned(), dune.to_owned()];
         let live: Vec<Option<Fetched>> = self.overview_read(move |_, model, _| paths.iter().map(|path| history(model, path)).collect())?;
         let mut lane = fetch::Lane::default();
-        lane.load(&reloaded.fetched);
+        lane.load(&reloaded.fetched, view::now());
         for entry in &live {
             let Some(entry) = entry else { return Err("A fetched repository has no history".into()) };
-            if lane.history.get(&entry.path()) != Some(entry) {
+            if lane.history.get(&entry.path()).map(|kept| &**kept) != Some(entry) {
                 return Err(format!("{} reads back from state.json as {:?}, not {entry:?}", entry.path().display(), lane.history.get(&entry.path())).into());
             }
         }

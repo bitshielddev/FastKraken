@@ -147,11 +147,21 @@ fn covered(tab: &mut Tab, cx: &App) -> bool {
     state.since = Some(Instant::now());
     state.due = false;
     state.failures = 0;
-    state.failed = None;
+    state.failed = covered.trouble.as_ref().map(engine_failed);
     if covered.at.is_some() {
         state.fetched = covered.at;
     }
     true
+}
+
+pub(crate) fn engine_failed(trouble: &crate::overview::fetch::Trouble) -> Failed {
+    use crate::overview::fetch::Trouble;
+    let (title, detail) = match trouble {
+        Trouble::SignIn { asked } => (asked.reason(), asked.said()),
+        Trouble::Offline { .. } => (trouble.reason(), String::new()),
+        Trouble::Failed { said } => (String::new(), said.clone()),
+    };
+    Failed { title, detail, entry: None }
 }
 
 fn check(tab: &mut Tab, now: Instant, cx: &mut Context<Tab>) {
@@ -309,6 +319,18 @@ mod tests {
         assert_eq!(minutes(1, 4), Some(16));
         assert_eq!(minutes(45, 0), Some(45));
         assert_eq!(minutes(45, 2), Some(45));
+    }
+
+    #[test]
+    fn a_tab_keeps_its_alert_with_what_the_overview_found_while_it_fetches_for_it() {
+        use crate::overview::fetch::{Asked, Trouble};
+        let asked = Trouble::SignIn { asked: Asked::Passphrase { key: "/k/id_trail".into(), host: None } };
+        let tip = "Automatic fetch failed: Needs your SSH key passphrase. ssh asked for the passphrase for key '/k/id_trail'.\nFetch to try again.";
+        assert_eq!(engine_failed(&asked).tip(), tip);
+        let offline = Trouble::Offline { host: Some("github.com".into()) };
+        assert_eq!(engine_failed(&offline).tip(), "Automatic fetch failed: Can't reach github.com\nFetch to try again.");
+        let failed = Trouble::Failed { said: "bad object HEAD".into() };
+        assert_eq!(engine_failed(&failed).tip(), "Automatic fetch failed: bad object HEAD\nFetch to try again.");
     }
 
     #[test]

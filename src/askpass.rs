@@ -63,6 +63,7 @@ impl std::fmt::Debug for Credential {
 
 
 pub(crate) const DECLINED: &str = "fastkraken-askpass: declined: ";
+pub(crate) const MARK: &str = "FASTKRAKEN_ASKPASS_MARK";
 
 pub(crate) fn helper(question: &OsStr) -> i32 {
     let socket = env::var_os(SOCKET).unwrap_or_default();
@@ -73,7 +74,7 @@ pub(crate) fn helper(question: &OsStr) -> i32 {
             let mut out = std::io::stdout().lock();
             if writeln!(out, "{answer}").and_then(|_| out.flush()).is_ok() { 0 } else { 1 }
         }
-        None if token.is_empty() || socket.is_empty() => {
+        None if (token.is_empty() || socket.is_empty()) && env::var_os(MARK).is_some() => {
             let mut err = std::io::stderr().lock();
             let _ = writeln!(err, "{}", marker(&question)).and_then(|_| err.flush());
             1
@@ -152,8 +153,8 @@ impl Question {
         if trimmed.trim_end_matches(':').trim() == "Enter same passphrase again" {
             return Self::RepeatPassphrase;
         }
-        if let Some(key) = between(trimmed, "Enter passphrase for key '", "'") {
-            return Self::Passphrase { key };
+        if let Some(key) = trimmed.strip_prefix("Enter passphrase for key '").and_then(|rest| rest.strip_suffix("':")).filter(|key| !key.is_empty()) {
+            return Self::Passphrase { key: key.to_owned() };
         }
         if let Some(rest) = trimmed.strip_prefix("Enter passphrase for ") {
             let key = rest.trim_end_matches(':').trim().trim_matches(['\'', '"']);
@@ -194,6 +195,15 @@ fn address(url: &str) -> Option<(String, Option<String>, String)> {
         None => (None, authority),
     };
     (!protocol.is_empty() && !host.is_empty()).then(|| (protocol.to_owned(), user, host.to_owned()))
+}
+
+pub(crate) fn passphrase_key(root: &Path, key: &str) -> PathBuf {
+    if let Some(relative) = key.strip_prefix("~/")
+        && let Some(home) = env::var_os("HOME")
+    {
+        return Path::new(&home).join(relative);
+    }
+    root.join(key)
 }
 
 
@@ -351,6 +361,9 @@ struct Talk {
     shown: u32,
     chosen: Option<String>,
     keep: bool,
+    key_root: Option<PathBuf>,
+    unlocked: HashMap<PathBuf, String>,
+    reuse: bool,
 }
 
 struct Pending {
@@ -427,10 +440,31 @@ impl Session {
         self.talk().keep
     }
 
+    pub(crate) fn remember_passphrases_from(&self, root: PathBuf) {
+        self.talk().key_root = Some(root);
+    }
+
+    pub(crate) fn unlocked(&self) -> Vec<PathBuf> {
+        let mut keys: Vec<PathBuf> = self.talk().unlocked.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub(crate) fn reuse_unlocked(&self) {
+        self.talk().reuse = true;
+    }
+
     fn known(&self, question: &Question) -> Option<String> {
-        let talk = self.talk();
+        let mut talk = self.talk();
         if matches!(question, Question::NewPassphrase { .. } | Question::RepeatPassphrase) {
             return talk.chosen.clone();
+        }
+        if let Question::Passphrase { key } = question {
+            if !talk.reuse {
+                return None;
+            }
+            let path = passphrase_key(talk.key_root.as_deref()?, key);
+            return talk.unlocked.remove(&path);
         }
         let entered = talk.entered.as_ref()?;
         match question {
@@ -490,8 +524,15 @@ impl Session {
     fn reply(&self, id: u64, answer: Option<String>) -> bool {
         let mut talk = self.talk();
         let Some(pending) = talk.pending.take_if(|pending| pending.id == id) else { return false };
-        if answer.is_none() {
-            talk.declined = true;
+        match (&pending.question, &answer) {
+            (_, None) => talk.declined = true,
+            (Question::Passphrase { key }, Some(passphrase)) => {
+                if let Some(root) = &talk.key_root {
+                    let path = passphrase_key(root, key);
+                    talk.unlocked.insert(path, passphrase.clone());
+                }
+            }
+            _ => {}
         }
         pending.reply.send(answer).is_ok()
     }
@@ -945,6 +986,30 @@ pub(crate) mod tests {
         assert_eq!(tries, 1);
         assert!(session.decline(id));
         assert_eq!(again.join().unwrap(), None);
+    }
+
+    #[test]
+    fn a_passphrase_typed_in_a_session_unlocks_the_key_once_more_when_asked_to() {
+        let (_dir, broker) = broker();
+        let session = broker.session();
+        session.remember_passphrases_from(PathBuf::from("/r/trail"));
+        let asked = |prompt: &'static str| {
+            let (socket, token) = (broker.path().to_owned(), session.token().to_owned());
+            thread::spawn(move || ask(&socket, &token, prompt))
+        };
+        let ssh = asked("Enter passphrase for key 'keys/alice's key': ");
+        let (id, ..) = shown(&session);
+        assert!(session.respond(id, "open sesame".into()));
+        assert_eq!(ssh.join().unwrap().as_deref(), Some("open sesame"));
+        assert_eq!(session.unlocked(), [PathBuf::from("/r/trail/keys/alice's key")]);
+        let before = session.shown();
+        session.reuse_unlocked();
+        assert_eq!(asked("Enter passphrase for /r/trail/keys/alice's key: ").join().unwrap().as_deref(), Some("open sesame"));
+        assert_eq!(session.shown(), before, "adding the key to the agent asks nothing more");
+        let again = asked("Enter passphrase for /r/trail/keys/alice's key: ");
+        let (id, ..) = shown(&session);
+        assert!(session.decline(id));
+        assert_eq!(again.join().unwrap(), None, "a second question goes to the person");
     }
 
     #[test]

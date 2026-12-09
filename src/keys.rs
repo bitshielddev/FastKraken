@@ -421,8 +421,16 @@ pub(crate) fn adding(key: &Path, agent: &Path, keychain: bool) -> Command {
     if keychain {
         command.arg("--apple-use-keychain");
     }
-    command.arg(key);
+    command.arg("--").arg(key);
     command
+}
+
+pub(crate) fn unlocked(name: &str, keychain: bool) -> String {
+    if keychain {
+        format!("{name} is unlocked for ssh until you log out, and its passphrase is kept in your Keychain.")
+    } else {
+        format!("{name} is unlocked for ssh until the agent stops.")
+    }
 }
 
 pub(crate) fn add_to_agent(key: &Path, agent: Option<&Path>, keychain: bool) -> Result<(), String> {
@@ -946,14 +954,7 @@ fn add(tab: &mut Tab, key: PathBuf, cx: &mut Context<Tab>) {
         "Adding the key to the SSH agent…",
         None,
         move || add_to_agent(&key, agent.as_deref(), keychain),
-        move |_, _| {
-            let detail = if keychain {
-                format!("{name} is unlocked for ssh until you log out, and its passphrase is kept in your Keychain.")
-            } else {
-                format!("{name} is unlocked for ssh until the agent stops.")
-            };
-            Notice::new(Tone::Success, "Key added to the agent", detail)
-        },
+        move |_, _| Notice::new(Tone::Success, "Key added to the agent", unlocked(&name, keychain)),
         cx,
     );
 }
@@ -1533,7 +1534,7 @@ mod tests {
         let agent = Path::new("/tmp/fk-agent.sock");
         let plain = adding(key, agent, false);
         let args: Vec<_> = plain.get_args().collect();
-        assert_eq!(args, [key.as_os_str()]);
+        assert_eq!(args, [std::ffi::OsStr::new("--"), key.as_os_str()]);
         assert!(plain.get_envs().any(|(name, value)| name == "SSH_AUTH_SOCK" && value == Some(agent.as_os_str())));
         assert!(plain.get_envs().any(|(name, value)| name == "SSH_ASKPASS_REQUIRE" && value.is_some_and(|value| value == "force")));
         if executable(Path::new(APPLE_SSH_ADD)) {

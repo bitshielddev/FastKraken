@@ -1766,8 +1766,24 @@ pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) ->
 pub(crate) const INPUT_LIMIT: usize = 8 * 1024;
 
 const STOPPING: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const STOPPED: &str = "Git was stopped before it finished.";
+const KEPT_SAID: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+enum Limit<'a> {
+    At(std::time::Instant),
+    Quiet(std::time::Duration, &'a std::sync::atomic::AtomicBool),
+}
 
 pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time::Instant) -> Result<Output> {
+    answer(command, input, Limit::At(deadline))
+}
+
+pub(crate) fn heard(command: &mut Command, quiet: std::time::Duration, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
+    answer(command, &[], Limit::Quiet(quiet, stop))
+}
+
+fn answer(command: &mut Command, input: &[u8], limit: Limit) -> Result<Output> {
     use std::{
         fs::File,
         os::{
@@ -1787,6 +1803,13 @@ pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time:
         .spawn()
         .map_err(|e| format!("Run bundled Git: {e}"))?;
     let group = child.id() as libc::pid_t;
+    let _running = matches!(limit, Limit::Quiet(..)).then(|| Running::add(group));
+    let mut heard = Instant::now();
+    let until = |heard: Instant| match limit {
+        Limit::At(deadline) => deadline,
+        Limit::Quiet(quiet, _) => heard + quiet,
+    };
+    let stopped = || matches!(limit, Limit::Quiet(_, stop) if stop.load(std::sync::atomic::Ordering::SeqCst));
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
@@ -1799,11 +1822,15 @@ pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time:
     let mut buffer = [0; 16 * 1024];
     let mut late = false;
     while pipes.iter().any(Option::is_some) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let left = until(heard).saturating_duration_since(Instant::now());
+        if left.is_zero() || stopped() {
             late = true;
             break;
         }
+        let left = match limit {
+            Limit::At(_) => left,
+            Limit::Quiet(..) => left.min(Duration::from_millis(250)),
+        };
         let mut polled = pipes.each_ref().map(|pipe| libc::pollfd {
             fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             events: libc::POLLIN,
@@ -1820,9 +1847,19 @@ pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time:
         for (index, poll) in polled.iter().enumerate() {
             let Some(pipe) = pipes[index].as_mut().filter(|_| poll.revents != 0) else { continue };
             let ended = loop {
+                if stopped() || Instant::now() >= until(heard) {
+                    late = true;
+                    break false;
+                }
                 match pipe.read(&mut buffer) {
                     Ok(0) => break true,
-                    Ok(read) => said[index].extend_from_slice(&buffer[..read]),
+                    Ok(read) => {
+                        heard = Instant::now();
+                        said[index].extend_from_slice(&buffer[..read]);
+                        if index == 1 && matches!(limit, Limit::Quiet(..)) && said[index].len() > KEPT_SAID {
+                            said[index].drain(..KEPT_SAID / 2);
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break false,
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break true,
@@ -1839,7 +1876,7 @@ pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time:
         false => loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if Instant::now() < until(heard) && !stopped() => {
                     thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(5));
                 }
@@ -1857,7 +1894,7 @@ pub(crate) fn answered(command: &mut Command, input: &[u8], deadline: std::time:
         ended(&mut child, Instant::now() + STOPPING);
         unsafe { libc::kill(-group, libc::SIGKILL) };
         ended(&mut child, Instant::now() + Duration::from_secs(1));
-        return Err(UNANSWERED.to_owned());
+        return Err(if stopped() { STOPPED } else { UNANSWERED }.to_owned());
     };
     let [stdout, stderr] = said;
     Ok(Output { status, stdout, stderr })
@@ -2666,6 +2703,39 @@ pub(crate) mod tests {
             thread::sleep(std::time::Duration::from_millis(20));
         }
         true
+    }
+
+    #[test]
+    fn a_heard_command_waits_while_it_talks_and_ends_when_quiet_stopped_or_quitting() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::time::{Duration, Instant};
+        let going = AtomicBool::new(false);
+        let talking = "for i in 1 2 3 4 5 6; do echo tick >&2; sleep 0.1; done; echo done";
+        let output = heard(Command::new("/bin/sh").args(["-c", talking]), Duration::from_millis(400), &going).unwrap();
+        assert_eq!((output.status.success(), output.stdout.as_slice()), (true, b"done\n".as_slice()), "a command that keeps talking is not cut off");
+        let started = Instant::now();
+        assert_eq!(heard(Command::new("/bin/sh").args(["-c", "sleep 20"]), Duration::from_millis(300), &going).unwrap_err(), UNANSWERED);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let running = thread::spawn(move || heard(Command::new("/bin/sh").args(["-c", "sleep 20.25"]), Duration::from_secs(60), &flag));
+        let ours = |group: &libc::pid_t| {
+            let shown = Command::new("/bin/ps").args(["-o", "command=", "-p", &group.to_string()]).output().unwrap();
+            String::from_utf8_lossy(&shown.stdout).contains("20.25")
+        };
+        let started = Instant::now();
+        let group = loop {
+            let groups = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(group) = groups.into_iter().find(ours) {
+                break group;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "the command was not listed for quitting to stop");
+            thread::sleep(Duration::from_millis(10));
+        };
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(running.join().unwrap().unwrap_err(), STOPPED);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!RUNNING.lock().unwrap_or_else(|e| e.into_inner()).contains(&group));
     }
 
     #[test]

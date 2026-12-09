@@ -1441,6 +1441,37 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
     );
 }
 
+pub(crate) fn close_refusal(ui: &Ui) -> Option<String> {
+    if ui.repos.signing.is_some() {
+        return Some("Finish or cancel the sign-in before closing the Overview".to_owned());
+    }
+    if let Some(running) = ui.jobs.refusal() {
+        return Some(format!("{running}. Cancel it or let it finish before closing the Overview."));
+    }
+    (!ui.jobs.idle_but_background()).then(|| "Wait for the current operation to finish".to_owned())
+}
+
+fn add_unlocked(keys: Vec<PathBuf>, agent: Option<&Path>, keychain: bool, add: impl Fn(&Path, Option<&Path>, bool) -> Result<(), String>) -> (Vec<PathBuf>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut details = Vec::new();
+    for key in keys {
+        let name = key.file_name().unwrap_or(key.as_os_str()).to_string_lossy();
+        let detail = match agent {
+            Some(agent) => match add(&key, Some(agent), keychain) {
+                Ok(()) => {
+                    let detail = crate::keys::unlocked(&name, keychain);
+                    added.push(key);
+                    detail
+                }
+                Err(error) => format!("{name} could not be added to the SSH agent, so background fetches will need its passphrase again. {error}"),
+            },
+            None => format!("No SSH agent is running, so {name} was not added to one, and background fetches will need its passphrase again."),
+        };
+        details.push(detail);
+    }
+    (added, details)
+}
+
 pub(crate) fn sign_in_blocked(ui: &Ui, cx: &App) -> Option<String> {
     if ui.repos.running() {
         return Some(BUSY.to_owned());
@@ -1467,6 +1498,7 @@ fn sign_in(tab: &mut Tab, path: PathBuf, cx: &mut Context<Tab>) {
     let link = crate::jobs::Link::interactive();
     if let Some(session) = link.session() {
         session.keep_by_default();
+        session.remember_passphrases_from(repo.root.clone());
     }
     let progress = format!("Fetching {name}…");
     let spinner = tab.ui.notices.progress(progress.clone());
@@ -1475,29 +1507,38 @@ fn sign_in(tab: &mut Tab, path: PathBuf, cx: &mut Context<Tab>) {
     crate::jobs::tick(&mut tab.ui, Instant::now());
     crate::jobs::watch(tab, cx);
     let prune = settings::settings(cx).prune_on_fetch;
-    let key = asked.as_ref().and_then(overview::fetch::Asked::key).map(PathBuf::from);
     let work = move || {
         link.enter(|| {
-            let places = crate::keys::Places::here();
-            if let (Some(key), Some(agent)) = (key, places.agent.as_deref()) {
-                let _ = crate::keys::add_to_agent(&key, Some(agent), places.keychain);
-            }
-            overview::fetch::by_hand(&repo, prune)
+            let (setup, result) = overview::fetch::by_hand(&repo, prune);
+            let declined = link.declined();
+            let (added, details) = match (&result, link.session()) {
+                (Ok(_), Some(session)) if !declined => {
+                    let keys = session.unlocked();
+                    session.reuse_unlocked();
+                    let places = crate::keys::Places::here();
+                    add_unlocked(keys, places.agent.as_deref(), places.keychain, crate::keys::add_to_agent)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            (setup, result, declined, added, details)
         })
     };
-    Tab::work(cx, work, move |tab, result, cx| {
+    Tab::work(cx, work, move |tab, (setup, result, declined, added, details), cx| {
         tab.ui.repos.signing = None;
         let ended = tab.ui.jobs.end_network(id);
         crate::askpass::poll(tab, cx);
-        let stopped = ended.as_ref().is_none_or(|job| job.link.cancelled() || job.link.declined());
+        let stopped = declined || ended.as_ref().is_none_or(|job| job.link.cancelled());
         let notice = match &result {
             _ if stopped => Notice::new(Tone::Info, "Sign-in cancelled", format!("{name} was not fetched.")),
-            Ok(fetched) => Notice::new(Tone::Success, format!("Signed in and fetched {name}"), fetched.clone()),
+            Ok(fetched) => {
+                let detail: Vec<String> = std::iter::once(fetched.clone()).chain(details).filter(|line| !line.trim().is_empty()).collect();
+                Notice::new(Tone::Success, format!("Signed in and fetched {name}"), detail.join(" "))
+            }
             Err(trouble) => Notice::new(Tone::Error, format!("Fetching {name} failed"), trouble.sentence()),
         };
         tab.ui.notices.finish(spinner, notice);
         let result = (!stopped).then(|| result.map(|_| ()));
-        overview::end_sign_in(&common, result, asked.as_ref(), cx);
+        overview::end_sign_in(&common, setup, result, asked.as_ref(), &added, cx);
         cx.notify();
     });
     cx.notify();
@@ -1543,8 +1584,18 @@ pub(crate) struct Live {
     pub(crate) detail: Vec<String>,
 }
 
+pub(crate) fn tracking(summary: &overview::Summary, entry: Option<&overview::fetch::Fetched>, now: i64) -> String {
+    let line = summary.tracking();
+    let remote = summary.upstream.is_some() && !matches!(summary.place, overview::Place::Unborn(_));
+    match overview::fetch::as_of(entry, now).filter(|_| remote) {
+        Some(as_of) => format!("{line}, {as_of}"),
+        None => line,
+    }
+}
+
 pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option<(Kind, &Step)>, now: i64) -> Live {
     let mut live = Live { state: None, branch: ("Checking…".to_owned(), Ink::Quiet), sync: None, changes: None, detail: Vec::new() };
+    let entry = record.and_then(|record| record.fetch.as_deref());
     match record.and_then(|record| record.state.as_ref()) {
         _ if row.missing => live.branch = ("No longer there".to_owned(), Ink::Quiet),
         Some(overview::State::Missing) => live.branch = ("No longer there".to_owned(), Ink::Quiet),
@@ -1569,6 +1620,9 @@ pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option
                 _ => Ink::Quiet,
             };
             live.sync = Some((summary.sync(), ink));
+            if summary.sync == Some((0, 0)) && overview::fetch::unfetched(entry) {
+                live.sync = Some(("Unknown".to_owned(), Ink::Warn));
+            }
             let ink = match summary.changes {
                 changes if changes.conflicted > 0 => Ink::Bad,
                 changes if changes.paths == 0 => Ink::Quiet,
@@ -1576,12 +1630,16 @@ pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option
             };
             live.changes = Some((summary.changed(), ink));
             live.detail = summary.detail(now);
+            let plain = summary.tracking();
+            if let Some(line) = live.detail.iter_mut().find(|line| **line == plain) {
+                *line = tracking(summary, entry, now);
+            }
         }
         None => {}
     }
     if row.missing || matches!(record.and_then(|record| record.state.as_ref()), Some(overview::State::Missing)) {
         live.detail.insert(0, GONE.to_owned());
-    } else if let Some(entry) = record.and_then(|record| record.fetch.as_ref()) {
+    } else if let Some(entry) = entry {
         if entry.at.is_some() || entry.trouble.is_none() {
             live.detail.push(crate::autofetch::last_fetched(entry.at, now));
         }
@@ -2174,6 +2232,29 @@ pub(crate) fn star<T: Desk>(id: impl Into<gpui::ElementId>, favourite: bool, act
 mod tests {
     use super::*;
     use crate::repository::tests::Fixture;
+
+    #[test]
+    fn keys_unlocked_while_signing_in_are_added_to_the_agent_and_the_notice_says_so() {
+        let added = std::cell::RefCell::new(Vec::new());
+        let add = |key: &Path, agent: Option<&Path>, keychain: bool| {
+            added.borrow_mut().push((key.to_owned(), agent.map(Path::to_owned), keychain));
+            Ok(())
+        };
+        let agent = Path::new("/tmp/agent.sock");
+        let key = vec![PathBuf::from("/k/id_trail")];
+        assert_eq!(add_unlocked(Vec::new(), Some(agent), true, add), (Vec::new(), Vec::new()), "a password unlocks no key");
+        let (unlocked, details) = add_unlocked(key.clone(), Some(agent), true, add);
+        assert_eq!(unlocked, key);
+        assert_eq!(details, ["id_trail is unlocked for ssh until you log out, and its passphrase is kept in your Keychain."]);
+        assert_eq!(added.borrow().as_slice(), [(PathBuf::from("/k/id_trail"), Some(agent.to_owned()), true)]);
+        let (unlocked, details) = add_unlocked(key.clone(), None, true, add);
+        assert!(unlocked.is_empty());
+        assert_eq!(details, ["No SSH agent is running, so id_trail was not added to one, and background fetches will need its passphrase again."]);
+        assert_eq!(added.borrow().len(), 1, "without an agent nothing is tried");
+        let (unlocked, details) = add_unlocked(key, Some(agent), false, |_, _, _| Err("ssh-add could not add the key: bad passphrase".to_owned()));
+        assert!(unlocked.is_empty());
+        assert_eq!(details, ["id_trail could not be added to the SSH agent, so background fetches will need its passphrase again. ssh-add could not add the key: bad passphrase"]);
+    }
 
     fn text(f: &Fixture, dir: &Path, args: &[&str]) -> String {
         let bytes = checked(f.repo.command().current_dir(dir).args(args)).unwrap();

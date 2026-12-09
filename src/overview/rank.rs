@@ -299,13 +299,11 @@ pub(crate) fn homely(path: &Path) -> String {
 
 pub(crate) fn troubled(fetched: Option<&Fetched>) -> Option<Verdict> {
     let fetched = fetched?;
-    match fetched.trouble.as_ref()? {
-        Trouble::SignIn { asked } => Some(Verdict::lasting(Condition::SignIn, asked.reason(), asked)),
-        Trouble::Offline { host } if fetched.failures >= 2 => {
-            let reason = host.as_ref().map_or_else(|| "Can't reach the remote".to_owned(), |host| format!("Can't reach {host}"));
-            Some(Verdict::lasting(Condition::Offline, reason, host))
-        }
-        Trouble::Failed { said } if fetched.failures >= 2 => Some(Verdict::lasting(Condition::FetchFailed, format!("Fetch keeps failing: {said}"), said)),
+    let trouble = fetched.trouble.as_ref()?;
+    match trouble {
+        Trouble::SignIn { asked } => Some(Verdict::lasting(Condition::SignIn, trouble.reason(), asked)),
+        Trouble::Offline { host } if fetched.failures >= 2 => Some(Verdict::lasting(Condition::Offline, trouble.reason(), host)),
+        Trouble::Failed { said } if fetched.failures >= 2 => Some(Verdict::lasting(Condition::FetchFailed, trouble.reason(), said)),
         _ => None,
     }
 }
@@ -738,8 +736,8 @@ mod tests {
         assert_eq!(judged(&fetched), Some((Condition::Offline, "Can't reach github.com".into())));
         fetched.note(Err(Trouble::Failed { said: "bad object".into() }), NOW + 120);
         assert_eq!(judged(&fetched), Some((Condition::FetchFailed, "Fetch keeps failing: bad object".into())));
-        fetched.note(Err(Trouble::SignIn { asked: Asked::Passphrase { key: "/k/id".into() } }), NOW + 180);
-        assert_eq!(judged(&fetched), Some((Condition::SignIn, "Fetch needs your SSH key passphrase".into())));
+        fetched.note(Err(Trouble::SignIn { asked: Asked::Passphrase { key: "/k/id".into(), host: None } }), NOW + 180);
+        assert_eq!(judged(&fetched), Some((Condition::SignIn, "Needs your SSH key passphrase".into())));
         assert_eq!(Condition::SignIn.section(), Section::Needs);
         assert_eq!((Condition::SignIn.icon(), Condition::Offline.icon()), (Some("lock"), Some("cloud")));
         let stopped = State::Ready(Summary { operation: Some(Operation { kind: Kind::Merge, branch: None, step: None }), ..summary() });
