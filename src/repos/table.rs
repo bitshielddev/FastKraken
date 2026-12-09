@@ -258,7 +258,10 @@ impl Ranked {
 }
 
 pub(crate) fn judged(row: Listed, record: Option<&Record>, kept: bool, confirm: Duration, now: i64) -> Ranked {
-    let verdict = rank::judge(&row.path, record.and_then(|record| record.state.as_ref()), row.missing, record.and_then(|record| record.fetch.as_deref()), now);
+    let verdict = match record {
+        Some(record) => record.verdict(&row.path, row.missing, now),
+        None => rank::judge(&row.path, None, row.missing, None, now),
+    };
     let summary = record.and_then(Record::summary);
     let attention = record.map(|record| &record.attention);
     let (ahead, behind) = summary.and_then(|summary| summary.sync).unwrap_or_default();
@@ -1101,6 +1104,19 @@ fn table_row<T: Desk>(
 ) -> Stateful<Div> {
     let row = &ranked.row;
     let (sizes, _) = widths(layout);
+    let hosting = overview::shared(cx).and_then(|model| {
+        let row = model.read(cx).cache().record(&row.path)?.hosted()?;
+        let ink = if row.stale(view::now()) { palette().text_3 } else {
+            match row.checks().map(|checks| checks.state) {
+                Some(crate::github::RunState::Failed) => palette().deleted,
+                Some(crate::github::RunState::Running) => palette().accent,
+                Some(crate::github::RunState::Passed) => palette().added,
+                _ => palette().text_2,
+            }
+        };
+        let label = row.request_text().or_else(|| row.checks_text())?;
+        Some((label, ink, row.checks_text()))
+    });
     let (state_text, state_tint) = cells.state;
     let state_ink = state_tint.map_or(palette().text_3, tint);
     let path = row.path.clone();
@@ -1176,7 +1192,13 @@ fn table_row<T: Desk>(
         .child(cell(sizes.branch, cells.branch, palette().text_2))
         .child(cell(sizes.sync, cells.sync.map(|text| sync_text(text, sizes.sync)), palette().text_2))
         .child(cell(sizes.changes, cells.changes, if ranked.changed { palette().modified } else { palette().text_3 }))
-        .when(layout.request, |d| d.child(cell(REQUEST, None, palette().text_3)))
+        .when(layout.request, |d| {
+            let (label, ink, note) = hosting.map_or((None, palette().text_3, None), |(label, ink, note)| (Some(label), ink, note));
+            match note {
+                Some(note) => d.child(div().id(("repos-pr", index)).tooltip(kit::tip(note)).child(cell(REQUEST, label, ink))),
+                None => d.child(cell(REQUEST, label, ink)),
+            }
+        })
         .when(layout.last, |d| d.child(cell(LAST, cells.last, palette().text_3)))
         .when(layout.fetched, |d| {
             let ink = if cells.stale { palette().modified } else { palette().text_3 };
@@ -1207,6 +1229,7 @@ pub(crate) fn next_action(ranked: &Ranked, offers: &[super::panel::Offered; 3]) 
     let path = ranked.row.path.clone();
     let run = |kind: Kind| offers.iter().find(|offer| offer.kind == kind && offer.blocked.is_none()).map(|_| Action::RunOn(kind, vec![path.clone()]));
     match ranked.condition()? {
+        Condition::ChecksFailed | Condition::ChecksRunning => Some(("View checks", Action::OpenChecks(path))),
         Condition::SignIn => Some(("Sign in…", Action::SignIn(path))),
         Condition::Offline | Condition::FetchFailed => run(Kind::Fetch).map(|action| ("Retry", action)),
         Condition::Behind => run(Kind::Pull).map(|action| ("Pull", action)),

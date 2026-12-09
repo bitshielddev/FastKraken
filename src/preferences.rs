@@ -85,6 +85,7 @@ pub(crate) enum Action {
     ToggleReopen,
     ToggleLoginPath,
     FetchEvery(u32),
+    ToggleCheckNotices,
     ChooseCloneFolder,
     CloneFolder(Option<PathBuf>),
 }
@@ -184,6 +185,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             Settings::update(cx, |s| s.login_path = on);
             crate::environment::use_login_shell(on, cx);
         }
+        Action::ToggleCheckNotices => Settings::update(cx, |s| s.overview_checks_notices = !s.overview_checks_notices),
         Action::FetchEvery(minutes) => Settings::update(cx, |s| s.fetch_every = Some(minutes.min(MAX_FETCH_MINUTES))),
         Action::ChooseCloneFolder => {
             let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -503,6 +505,14 @@ fn general<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> Div {
             "Reopen the last repositories when FastKraken starts",
             "Each opens in its own tab again. A repository or tab you closed is not reopened.",
             view::Action::Preferences(Action::ToggleReopen),
+            cx,
+        ))
+        .child(tick(
+            "preferences-failed-checks",
+            chosen.overview_checks_notices,
+            "Notify me when GitHub checks fail",
+            "Show a notice when the repository and the Overview are both in the background.",
+            view::Action::Preferences(Action::ToggleCheckNotices),
             cx,
         ))
         .child(setting(

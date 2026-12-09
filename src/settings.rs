@@ -37,6 +37,7 @@ pub(crate) struct Settings {
     #[serde(default)]
     pub(crate) stash_in_the_way: bool,
     pub(crate) prune_on_fetch: bool,
+    pub(crate) overview_checks_notices: bool,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) default_branch: String,
     pub(crate) reopen_last: bool,
@@ -131,6 +132,7 @@ impl Default for Settings {
             push_new_tags: false,
             stash_in_the_way: false,
             prune_on_fetch: true,
+            overview_checks_notices: true,
             default_branch: "main".to_owned(),
             reopen_last: true,
             fetch_every: None,
@@ -845,6 +847,7 @@ mod tests {
             push_new_tags: true,
             stash_in_the_way: true,
             prune_on_fetch: false,
+            overview_checks_notices: false,
             default_branch: "trunk".to_owned(),
             reopen_last: false,
             fetch_every: Some(0),

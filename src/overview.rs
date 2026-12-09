@@ -1,5 +1,6 @@
 pub(crate) mod fetch;
 pub(crate) mod foreground;
+pub(crate) mod hosted;
 pub(crate) mod fingerprint;
 pub(crate) mod pace;
 pub(crate) mod probe;
@@ -74,6 +75,7 @@ pub(crate) struct Record {
     pub(crate) attention: Attention,
     pub(crate) fetch: Option<Arc<fetch::Fetched>>,
     pub(crate) fetching: bool,
+    hosting: Option<Box<hosted::Observation>>,
     repo: Option<Repository>,
     fingerprint: Option<Fingerprint>,
     pointing: Option<u64>,
@@ -115,6 +117,17 @@ impl Record {
             Some(State::Ready(summary)) => Some(summary),
             _ => None,
         }
+    }
+
+    pub(crate) fn hosted(&self) -> Option<&hosted::Observation> {
+        let observed = self.hosting.as_deref()?;
+        let summary = self.summary()?;
+        (hosting_branch(summary) == observed.branch.as_deref() && summary.upstream == observed.upstream).then_some(observed)
+    }
+
+    pub(crate) fn verdict(&self, path: &Path, missing: bool, now: i64) -> Option<Verdict> {
+        let ordinary = rank::judge(path, self.state.as_ref(), missing, self.fetch.as_deref(), now);
+        rank::checks(ordinary, self.hosted(), now)
     }
 
     fn confirming(&self, pace: &Pace) -> Option<Instant> {
@@ -348,6 +361,7 @@ pub(crate) struct Cache {
     foreground: Option<PathBuf>,
     recheck_foreground: Option<Instant>,
     pub(crate) lane: fetch::Lane,
+    hosting: hosted::Lane,
 }
 
 impl Cache {
@@ -394,11 +408,13 @@ impl Cache {
         self.running = false;
         self.foreground = None;
         self.recheck_foreground = None;
+        self.hosting.stop();
         self.queue.clear();
         self.visible.clear();
         self.glancing.clear();
         for record in self.records.values_mut() {
             record.attention.unview();
+            record.hosting = None;
             record.queued = None;
             record.work = 0;
             record.urgent = false;
@@ -452,6 +468,9 @@ impl Cache {
                     record.lapsed.get_or_insert(now);
                 }
                 record.listed = false;
+                if !kept.contains(path) {
+                    record.hosting = None;
+                }
                 record.live = false;
                 record.library = false;
             }
@@ -728,8 +747,8 @@ impl Cache {
             record.first = None;
             record.last = None;
         }
-        record.pointing = Some(observed.fingerprint.pointing());
         let checked = Checked {
+            pointing: Some(observed.fingerprint.pointing()),
             state: Some(State::Ready(observed.summary)),
             repo: Some(repo.clone()),
             activity: observed.fingerprint.activity(),
@@ -747,9 +766,15 @@ impl Cache {
             record.seen = Some(showing);
             record.checks += u32::from(counted);
             record.repo = checked.repo;
+            let refs_changed = record.fingerprint.as_ref().zip(checked.fingerprint.as_ref())
+                .is_some_and(|(before, after)| !before.same_hosting_refs(after));
             record.fingerprint = checked.fingerprint;
+            if record.hosting.as_ref().zip(record.repo.as_ref()).is_some_and(|(row, repo)| !row.matches_config(repo)) {
+                record.hosting = None;
+            }
             record.fetched = checked.fetched;
             record.activity = checked.activity.or(record.activity);
+            let branch_before = record.summary().and_then(hosting_branch).map(str::to_owned);
             if let Some(state) = checked.state {
                 if !matches!(state, State::Ready(_)) {
                     record.health.failed();
@@ -766,7 +791,10 @@ impl Cache {
                 }
                 record.fetch = self.lane.history.get(&common).cloned();
             }
-            let verdict = rank::judge(path, record.state.as_ref(), false, record.fetch.as_deref(), wall);
+            if record.summary().and_then(hosting_branch).map(str::to_owned) != branch_before || refs_changed {
+                self.hosting.earlier(now + hosted::AFTER_CHANGE);
+            }
+            let verdict = record.verdict(path, false, wall);
             record.attention.observe(verdict.as_ref(), now);
             let trial = record.health.trial();
             if checked.probed {
@@ -783,7 +811,7 @@ impl Cache {
             }
             if let Some(pointing) = checked.pointing {
                 record.pointing = Some(pointing);
-                record.counts += 1;
+                record.counts += u32::from(counted);
             }
             if record.health.trial() && !trial && self.running {
                 record.work |= CHECK;
@@ -1113,7 +1141,7 @@ impl Cache {
         for (path, record) in self.records.iter_mut() {
             if record.repo.as_ref().is_some_and(|repo| repo.common_dir() == common) {
                 record.fetch = entry.clone();
-                let verdict = rank::judge(path, record.state.as_ref(), false, record.fetch.as_deref(), wall);
+                let verdict = record.verdict(path, false, wall);
                 record.attention.observe(verdict.as_ref(), now);
                 shared.push(path.clone());
             }
@@ -1190,7 +1218,7 @@ impl Cache {
         record.seen = Some(showing);
         if !record.check_superseded {
             record.state = Some(State::Unanswered);
-            let verdict = rank::judge(path, record.state.as_ref(), false, record.fetch.as_deref(), crate::view::now());
+            let verdict = record.verdict(path, false, crate::view::now());
             record.attention.observe(verdict.as_ref(), Instant::now());
         }
         self.limiter.give();
@@ -1303,6 +1331,50 @@ pub(crate) fn report(repo: &Repository, observed: foreground::Observed, cx: &mut
         overview.arm(cx);
         cx.notify();
     });
+}
+
+fn hosting_branch(summary: &Summary) -> Option<&str> {
+    match &summary.place {
+        Place::Branch(branch) => Some(branch.as_str()),
+        _ => None,
+    }
+}
+
+pub(crate) fn report_hosting(repo: &Repository, mut observed: hosted::Observation, cx: &mut App) {
+    if !covers_hosting(repo, cx) || crate::tabs::foreground_root(cx) != Some(repo.root.as_path()) {
+        return;
+    }
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        if let Some(previous) = overview.cache.record(&repo.root).and_then(Record::hosted).filter(|row| row.remote == observed.remote) {
+            observed.result.default_branch = previous.result.default_branch.clone();
+            if let (Some(previous), Some(current)) = (&previous.result.pull, &mut observed.result.pull)
+                && previous.head_sha == current.head_sha
+                && previous.checks.as_ref().is_some_and(|prior| current.checks.as_ref().is_none_or(|checks| checks.counts.total() < prior.counts.total()))
+            {
+                return;
+            }
+        }
+        overview.hosting_landed(vec![(repo.root.clone(), observed)], cx);
+    });
+}
+
+pub(crate) fn replay_hosting(cx: &mut App) -> bool {
+    if !crate::acceptance::replaying() || crate::github::replay_api().is_none() {
+        return false;
+    }
+    let Some(model) = shared(cx) else { return false };
+    model.update(cx, |overview, cx| {
+        if !overview.cache.running {
+            return false;
+        }
+        let now = Instant::now();
+        overview.cache.hosting.replay = true;
+        overview.cache.hosting.earlier(now);
+        overview.poll_hosting(now, cx);
+        overview.arm(cx);
+        true
+    })
 }
 
 pub(crate) fn covers_hosting(repo: &Repository, cx: &App) -> bool {
@@ -1587,6 +1659,7 @@ impl Overview {
         let now = Instant::now();
         self.cache.limiter.cap = if self.active { LIMIT } else { IDLE_LIMIT };
         self.cache.show(now, &self.pace);
+        self.cache.hosting.earlier(now + Duration::from_secs(1));
         self.rewatch = Some(now);
         cx.notify();
     }
@@ -1661,7 +1734,103 @@ impl Overview {
         if let Some((common, path)) = job {
             self.fetch(common, path, cx);
         }
+        self.poll_hosting(now, cx);
         self.arm(cx);
+    }
+
+    fn poll_hosting(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if self.cache.hosting.running || self.cache.hosting.due.is_none_or(|at| at > now) || (crate::acceptance::replaying() && !self.cache.hosting.replay) {
+            return;
+        }
+        self.cache.hosting.due = None;
+        let memory = crate::settings::memory(cx);
+        let mut memberships = HashMap::<PathBuf, Vec<u64>>::new();
+        if let Some(memory) = memory {
+            for collection in &memory.collections {
+                for path in collection.paths() {
+                    memberships.entry(path).or_default().push(collection.id);
+                }
+            }
+        }
+        let inputs: Vec<_> = self.cache.members.iter().take(self.cache.boundary).filter_map(|path| {
+            let record = self.cache.record(path)?;
+            let summary = record.summary()?;
+            Some(hosted::Input {
+                repo: record.repository()?.clone(),
+                branch: hosting_branch(summary).map(str::to_owned),
+                upstream: summary.upstream.clone(),
+                collections: memberships.remove(path).unwrap_or_default(),
+            })
+        }).collect();
+        if inputs.is_empty() {
+            self.cache.hosting.earlier(now + hosted::EVERY);
+            return;
+        }
+        let round = self.cache.hosting.round;
+        self.cache.hosting.running = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cache.hosting.cancel = Some(cancel.clone());
+        let mut poll = std::mem::take(&mut self.cache.hosting.poll);
+        let task = cx.background_executor().spawn(async move {
+            let found = poll.gather(inputs, crate::view::now(), &cancel);
+            (poll, found)
+        });
+        cx.spawn(async move |overview, cx| {
+            let (poll, found) = task.await;
+            let _ = overview.update(cx, |overview, cx| {
+                if overview.cache.hosting.round != round || !overview.cache.running {
+                    return;
+                }
+                overview.cache.hosting.running = false;
+                overview.cache.hosting.cancel = None;
+                overview.cache.hosting.poll = poll;
+                overview.hosting_landed(found, cx);
+            });
+        }).detach();
+    }
+
+    fn hosting_landed(&mut self, found: Vec<(PathBuf, hosted::Observation)>, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let wall = crate::view::now();
+        let toasts = crate::settings::peek(cx, |settings| settings.overview_checks_notices);
+        let showing_overview = crate::tabs::strip(cx).is_some_and(|strip| strip.front == 0 && crate::tabs::pinned(cx));
+        for (path, found) in found {
+            let Some(record) = self.cache.records.get_mut(&path).filter(|record| record.listed && !record.library) else { continue };
+            if record.summary().is_none_or(|summary| hosting_branch(summary) != found.branch.as_deref() || summary.upstream != found.upstream)
+                || record.repository().is_none_or(|repo| !found.matches_config(repo))
+            {
+                continue;
+            }
+            if let Some(previous) = record.hosted() {
+                if previous.at > found.at {
+                    continue;
+                }
+                if found.result.pull.is_none() && found.result.default_branch.is_none()
+                    && matches!(found.result.unavailable, Some(crate::github::overview::Unavailable::Response))
+                {
+                    continue;
+                }
+            }
+            let failed = found.checks().is_some_and(|checks| checks.state == crate::github::RunState::Failed);
+            if failed && let Some(sha) = found.sha() {
+                let first = self.cache.hosting.first_failure(&path, sha);
+                if first && toasts && !showing_overview && crate::tabs::foreground_root(cx) != Some(path.as_path()) {
+                    let name = crate::settings::memory(cx).and_then(|memory| memory.name_of(&path))
+                        .map(str::to_owned).unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                    let notice = crate::notice::Notice::new(crate::view::Tone::Error, format!("Checks failed in {name}"), found.checks_text().unwrap_or_default());
+                    crate::tabs::ask(cx, crate::tabs::Request::Tell(notice));
+                }
+            }
+            record.hosting = Some(Box::new(found));
+            let verdict = record.verdict(&path, false, wall);
+            record.attention.observe(verdict.as_ref(), now);
+        }
+        let running = self.cache.records.values().any(|record| record.hosted().is_some_and(|row| {
+            !row.stale(wall) && row.checks().is_some_and(|checks| checks.state == crate::github::RunState::Running)
+        }));
+        self.cache.hosting.settled(now, running);
+        self.arm(cx);
+        cx.notify();
     }
 
     fn fetch(&mut self, common: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
@@ -1812,7 +1981,11 @@ impl Overview {
         let now = Instant::now();
         let due = match self.held {
             Some(at) => Some(at),
-            None => self.cache.wake(now, &self.pace, self.active).into_iter().chain(self.rewatch).chain(self.cache.lane.wake.filter(|_| self.cache.running)).min(),
+            None => self.cache.wake(now, &self.pace, self.active).into_iter()
+                .chain(self.rewatch)
+                .chain(self.cache.lane.wake.filter(|_| self.cache.running))
+                .chain(self.cache.hosting.due.filter(|_| self.cache.running && !self.cache.hosting.running && (!crate::acceptance::replaying() || self.cache.hosting.replay)))
+                .min(),
         };
         let Some(at) = due else {
             self.timer = None;

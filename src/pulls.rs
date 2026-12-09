@@ -946,7 +946,31 @@ fn checks(tab: &mut Tab, cx: &mut Context<Tab>) {
                     checks.trouble = Some(trouble);
                 }
             }
+            let hosted = tab.repo.as_ref().and_then(|repo| {
+                let host = tab.ui.pulls.hosts.get(&checks.remote)?;
+                let branch = tab.ui.branch.clone();
+                let target = crate::github::overview::Target::from_remote(&format!("https://github.com/{}", host.full_name), None)?;
+                let remote = format!("{}/{}", target.owner, target.name);
+                let page = format!("https://github.com/{remote}/pull/{}", pull.number);
+                let current = current(&tab.ui).is_some_and(|(remote, selected)| {
+                    remote == checks.remote && selected.number == pull.number && selected.head_sha == pull.head_sha
+                });
+                (tab.front && current && checks.trouble.is_none() && pull.number > 0).then(|| crate::overview::hosted::Observation::tab(
+                    repo, branch, tab.ui.upstream.clone(), remote,
+                    crate::github::overview::Pull {
+                        number: pull.number,
+                        title: pull.title.clone(),
+                        state: pull.state,
+                        head_sha: pull.head_sha.clone(),
+                        checks: crate::github::overview::Checks::from_runs(&checks.runs),
+                        page,
+                    },
+                ))
+            });
             tab.ui.pulls.checks = Some(checks);
+            if let (Some(repo), Some(hosted)) = (&tab.repo, hosted) {
+                crate::overview::report_hosting(repo, hosted, cx);
+            }
             tell(tab);
             cx.notify();
         },

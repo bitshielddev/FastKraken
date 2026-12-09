@@ -772,6 +772,7 @@ impl Replay<'_> {
         }
         self.pass();
         self.overview_fetching(base).await?;
-        self.overview_bulk(base).await
+        self.overview_bulk(base).await?;
+        self.overview_hosting(base).await
     }
 }

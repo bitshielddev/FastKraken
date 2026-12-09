@@ -16,6 +16,7 @@ pub(crate) const OLD_STASH: i64 = 14 * 86_400;
 pub(crate) enum Condition {
     Conflicted,
     Paused,
+    ChecksFailed,
     SignIn,
     Offline,
     FetchFailed,
@@ -29,6 +30,7 @@ pub(crate) enum Condition {
     Unpublished,
     Behind,
     BehindChanged,
+    ChecksRunning,
     Changed,
     Stashed,
     Detached,
@@ -80,6 +82,7 @@ impl Condition {
         match self {
             Self::Conflicted
             | Self::Paused
+            | Self::ChecksFailed
             | Self::SignIn
             | Self::Offline
             | Self::FetchFailed
@@ -95,10 +98,11 @@ impl Condition {
     pub(crate) fn tint(self) -> Tint {
         match self {
             Self::Conflicted | Self::Paused => Tint::Stopped,
-            Self::SignIn | Self::Offline | Self::FetchFailed | Self::Missing | Self::Unopenable | Self::Failed | Self::Unanswered => Tint::Broken,
+            Self::ChecksFailed | Self::SignIn | Self::Offline | Self::FetchFailed | Self::Missing | Self::Unopenable | Self::Failed | Self::Unanswered => Tint::Broken,
             Self::Diverged | Self::Gone => Tint::Decide,
             Self::Ahead | Self::Unpublished => Tint::Push,
             Self::Behind | Self::BehindChanged => Tint::Behind,
+            Self::ChecksRunning => Tint::Push,
             Self::Changed => Tint::Changed,
             Self::Stashed | Self::Detached => Tint::Faint,
             Self::Quiet => Tint::Quiet,
@@ -115,6 +119,7 @@ impl Condition {
             | Self::Missing
             | Self::Unopenable
             | Self::Failed
+            | Self::ChecksFailed
             | Self::Unanswered => Some(Tint::Broken),
             Self::Diverged | Self::Gone => Some(Tint::Decide),
             Self::Behind => Some(Tint::Behind),
@@ -124,6 +129,8 @@ impl Condition {
 
     pub(crate) fn icon(self) -> Option<&'static str> {
         match self {
+            Self::ChecksFailed => Some("alert"),
+            Self::ChecksRunning => Some("history"),
             Self::SignIn => Some("lock"),
             Self::Offline | Self::FetchFailed => Some("cloud"),
             _ => None,
@@ -325,6 +332,23 @@ pub(crate) fn judge(path: &Path, state: Option<&State>, missing: bool, fetched: 
         State::Unanswered => Verdict::new(Condition::Unanswered, "Not answering"),
         State::Ready(summary) => judged(summary, now),
     })
+}
+
+pub(crate) fn checks(before: Option<Verdict>, row: Option<&super::hosted::Observation>, wall: i64) -> Option<Verdict> {
+    let Some(row) = row.filter(|row| !row.stale(wall)) else { return before };
+    let Some(checks) = row.checks() else { return before };
+    let condition = before.as_ref()?.condition;
+    let may_report = match checks.state {
+        crate::github::RunState::Failed => !matches!(condition, Condition::Conflicted | Condition::Paused | Condition::Missing | Condition::Unopenable | Condition::Failed | Condition::Unanswered),
+        crate::github::RunState::Running => condition >= Condition::Changed,
+        _ => false,
+    };
+    if !may_report {
+        return before;
+    }
+    let reason = row.checks_text()?;
+    let condition = if checks.state == crate::github::RunState::Failed { Condition::ChecksFailed } else { Condition::ChecksRunning };
+    Some(Verdict::lasting(condition, reason, row.sha()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

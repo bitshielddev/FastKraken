@@ -562,7 +562,31 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
             body = body.child(incoming).child(mine);
         }
     }
-    let request = div().flex().flex_col().child(section("Pull request", None)).child(kit::muted("Nothing known yet"));
+    let mut request = div().flex().flex_col().child(section("Pull request", None));
+    if let Some(hosted) = record.and_then(overview::Record::hosted) {
+        if let Some(pull) = &hosted.result.pull {
+            request = request.child(kit::link("overview-pr-open", format!("#{} {}", pull.number, pull.title),
+                view::Action::Handoff(crate::handoff::Action::OpenUrl(pull.page.clone())), cx));
+        }
+        if let Some(summary) = hosted.checks_text() {
+            request = request.child(kit::muted(summary)).child(kit::link("overview-pr-checks", "View checks",
+                view::Action::Repos(Action::OpenChecks(path.clone())), cx));
+        }
+        if let Some(summary) = hosted.default_text() {
+            request = request.child(kit::muted(summary));
+        }
+        if hosted.result.pull.is_none() && hosted.checks().is_none() {
+            let text = match hosted.result.unavailable {
+                Some(crate::github::overview::Unavailable::Access) => "GitHub access unavailable",
+                Some(_) => "GitHub did not answer",
+                None => "No pull request for this branch",
+            };
+            request = request.child(kit::muted(text));
+        } else if hosted.stale(now) {
+            request = request.child(kit::muted(format!("Last checked {}", crate::overview::rank::age(now.saturating_sub(hosted.at)))));
+        }
+    }
+    let request = (record.and_then(overview::Record::hosted).is_some()).then_some(request);
     let one = |kind| view::Action::Repos(Action::RunOn(kind, vec![path.clone()]));
     let mut footer = div().flex_shrink_0().px_3().py_2().flex().flex_wrap().gap_2().border_t_1().border_color(rgb(palette().line));
     let condition = ranked.condition();
@@ -588,7 +612,7 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         };
         footer = footer.child(kit::btn(id, label).small().icon(icon).enabled(offer.blocked.is_none()).tip(offer.tip).on(one(offer.kind), cx));
     }
-    frame.child(scroll.child(header).child(callout).child(body).child(request)).child(footer)
+    frame.child(scroll.child(header).child(callout).child(body).children(request)).child(footer)
 }
 
 #[cfg(test)]

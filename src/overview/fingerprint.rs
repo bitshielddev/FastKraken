@@ -174,6 +174,13 @@ impl Fingerprint {
         self.refs.iter().take(1).chain(self.rest.iter().take(1 + MARKERS.len())).flatten().map(|stamp| stamp.seconds).max()
     }
 
+    pub(crate) fn same_hosting_refs(&self, other: &Self) -> bool {
+        self.upstream == other.upstream
+            && self.tracked == other.tracked
+            && self.rest.last() == other.rest.last()
+            && self.refs.get(1..1 + POINTERS.len()) == other.refs.get(1..1 + POINTERS.len())
+    }
+
     pub(crate) fn pointing(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         (&self.upstream, &self.refs, &self.tracked).hash(&mut hasher);

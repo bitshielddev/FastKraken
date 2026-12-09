@@ -398,6 +398,7 @@ pub(crate) struct Shown {
     pub(crate) stale: bool,
     pub(crate) pinned: bool,
     pub(crate) needs: Option<(usize, bool)>,
+    pub(crate) checks_failed: bool,
     pub(crate) held: Vec<PathBuf>,
 }
 
@@ -493,6 +494,12 @@ impl Shown {
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
             needs: pinned.then(|| needs(open.ui.repos.shown(), cx)).flatten(),
+            checks_failed: open.repo.as_ref().is_some_and(|repo| {
+                crate::overview::shared(cx).is_some_and(|model| {
+                    model.read(cx).cache().record(&repo.root).and_then(crate::overview::Record::hosted)
+                        .is_some_and(|row| !row.stale(crate::view::now()) && row.checks().is_some_and(|checks| checks.state == crate::github::RunState::Failed))
+                })
+            }),
             held: match &open.repo {
                 Some(repo) if crate::autofetch::held(&open.ui.jobs, open.ui.operation.active()) => vec![repo.common_dir().to_owned(), repo.root.clone()],
                 Some(_) => Vec::new(),
@@ -1433,6 +1440,10 @@ fn button<T: Desk>(index: usize, offset: usize, shown: &Shown, front: bool, cx: 
     } else {
         None
     };
+    let mark = mark.or_else(|| shown.checks_failed.then(|| {
+        div().size(px(7.)).rounded_full().bg(rgb(palette().deleted))
+    }));
+    let tip = if shown.checks_failed { format!("{tip}\nGitHub checks failed") } else { tip };
     let close = kit::icon_btn(
         ("tab-close", index),
         "x",

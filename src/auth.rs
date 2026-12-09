@@ -270,6 +270,51 @@ pub(crate) fn signed_in() -> Result<Option<Connection>> {
     Ok(active(&client)?.map(|(account, tokens)| Connection { client, token: tokens.access_token, account }))
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct OverviewAccount {
+    registration_id: String,
+    registration_slug: String,
+    account: u64,
+}
+
+pub(crate) struct OverviewAccounts {
+    directory: PathBuf,
+    settings: Settings,
+}
+
+impl OverviewAccounts {
+    pub(crate) fn read() -> Result<Self> {
+        let directory = directory()?;
+        let settings = load(&directory)?;
+        Ok(Self { directory, settings })
+    }
+
+    pub(crate) fn active(&self) -> Option<OverviewAccount> {
+        let client = client().ok()?;
+        let account = *self.settings.active.get(client.client_id())?;
+        Some(OverviewAccount { registration_id: client.client_id().into(), registration_slug: client.slug().into(), account })
+    }
+
+    pub(crate) fn bound(&self, repo: &Repository, remote: &str, address: &str) -> Option<OverviewAccount> {
+        let common = repo.common_dir().as_os_str().as_bytes();
+        let binding = self.settings.bindings.iter().find(|binding| binding.directory == common && binding.remote == remote && binding.url == address)?;
+        Some(OverviewAccount {
+            registration_id: binding.registration.id.clone(),
+            registration_slug: binding.registration.slug.clone(),
+            account: binding.account,
+        })
+    }
+
+    pub(crate) fn connect(&self, account: &OverviewAccount, cached: Option<Client>) -> Result<Option<Connection>> {
+        let client = match cached {
+            Some(client) => client,
+            None => Client::new(&account.registration_id, &account.registration_slug)?,
+        };
+        let session = fresh(&self.directory, &client, account.account)?;
+        Ok(session.map(|tokens| Connection { client, token: tokens.access_token, account: account.account }))
+    }
+}
+
 pub(crate) struct CloneAccess {
     destination: Vec<u8>,
     url: String,

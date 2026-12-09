@@ -314,6 +314,7 @@ pub(crate) enum Action {
     Mute(PathBuf, bool),
     Reveal(PathBuf),
     SignIn(PathBuf),
+    OpenChecks(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1234,6 +1235,13 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             *shown = (*shown != Some(path.clone())).then_some(path);
         }
         Action::SignIn(path) => sign_in(tab, path, cx),
+        Action::OpenChecks(path) => {
+            let page = overview::shared(cx).and_then(|model| model.read(cx).cache().record(&path)
+                .and_then(overview::Record::hosted).and_then(overview::hosted::Observation::checks_page));
+            if let Some(page) = page {
+                crate::handoff::open_url(cx, &page);
+            }
+        }
         Action::OpenTicked => {
             for path in ticked(&tab.ui, cx) {
                 if !tabs::open_elsewhere(path.clone(), |_, _| {}, cx) {

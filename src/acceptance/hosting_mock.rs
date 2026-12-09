@@ -31,6 +31,8 @@ pub(super) struct Hosted {
     pub(super) user: Option<(u64, String)>,
     pub(super) installations: Vec<Installed>,
     pub(super) repositories: BTreeMap<String, Value>,
+    pub(super) graphql: BTreeMap<String, Value>,
+    queries: Vec<Value>,
     version: u64,
     pub(super) asked: Vec<Asked>,
 }
@@ -127,6 +129,10 @@ impl Hosting {
     pub(super) fn asked(&self) -> Vec<Asked> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).asked.clone()
     }
+
+    pub(super) fn graphql_queries(&self) -> Vec<Value> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).queries.clone()
+    }
 }
 
 impl Drop for Hosting {
@@ -142,10 +148,10 @@ impl Drop for Hosting {
 fn handle(mut stream: TcpStream, state: &Mutex<Hosted>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let mut reader = BufReader::new((&stream).take(16 * 1024));
+    let mut reader = BufReader::new((&stream).take(128 * 1024));
     let mut first = String::new();
     reader.read_line(&mut first)?;
-    let (mut authorized, mut since) = (false, None);
+    let (mut authorized, mut since, mut length) = (false, None, None);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -161,14 +167,37 @@ fn handle(mut stream: TcpStream, state: &Mutex<Hosted>) -> io::Result<()> {
             if key.eq_ignore_ascii_case("if-none-match") {
                 since = Some(value.trim().to_owned());
             }
+            if key.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse::<usize>().ok();
+            }
         }
     }
     let mut parts = first.split_ascii_whitespace();
     let (method, path) = (parts.next().unwrap_or_default().to_owned(), parts.next().unwrap_or_default().to_owned());
+    let query = if authorized && method == "POST" && path == "/graphql" {
+        if let Some(length) = length.filter(|length| *length <= 64 * 1024) {
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            serde_json::from_slice::<Value>(&body).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let etag = format!("\"replay-{}\"", state.version);
     let (status, body) = if !authorized {
         (401, json!({"message": "Bad credentials"}))
+    } else if method == "POST" && path == "/graphql" {
+        match query {
+            Some(query) => {
+                let reply = graphql(&state, &query);
+                state.queries.push(query);
+                reply
+            }
+            None => (400, json!({"message": "Missing GraphQL request"})),
+        }
     } else if method != "GET" {
         (404, json!({}))
     } else {
@@ -186,6 +215,21 @@ fn handle(mut stream: TcpStream, state: &Mutex<Hosted>) -> io::Result<()> {
         "HTTP/1.1 {status} Replay\r\nContent-Type: application/json\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+fn graphql(state: &Hosted, query: &Value) -> (u16, Value) {
+    let Some(variables) = query["variables"].as_object() else {
+        return (400, json!({"message": "Missing GraphQL variables"}));
+    };
+    let mut data = serde_json::Map::new();
+    for (key, owner) in variables {
+        let Some((index, owner)) = key.strip_prefix("owner").and_then(|index| index.parse::<usize>().ok()).zip(owner.as_str()) else { continue };
+        let Some(name) = variables.get(&format!("name{index}")).and_then(Value::as_str) else { continue };
+        let repository = format!("{owner}/{name}").to_ascii_lowercase();
+        data.insert(format!("r{index}"), state.graphql.get(&repository).cloned().unwrap_or(Value::Null));
+    }
+    data.insert("rateLimit".to_owned(), json!({"cost": 1, "remaining": 4999, "resetAt": "2027-01-16T09:00:00Z"}));
+    (200, json!({"data": data}))
 }
 
 fn route(state: &Hosted, path: &str) -> (u16, Value) {
