@@ -1093,7 +1093,10 @@ fn delete_collection(tab: &mut Tab, id: u64, cx: &mut Context<Tab>) {
     Memory::update(cx, |memory| gone = delete(&mut memory.collections, id));
     let Some((at, collection)) = gone else { return };
     if tab.ui.repos.shown() == Some(id) {
-        repos::shown_now(tab, None, cx);
+        let next = settings::memory(cx)
+            .and_then(|memory| memory.collections.get(at).or_else(|| at.checked_sub(1).and_then(|before| memory.collections.get(before))))
+            .map(|collection| collection.id);
+        repos::show_page(tab, next.map_or(repos::Page::New, repos::Page::Collection), cx);
     }
     let detail = match collection.paths.len() {
         0 => "It was empty.".to_owned(),

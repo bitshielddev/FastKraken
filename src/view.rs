@@ -3276,6 +3276,8 @@ pub fn render<T: Desk>(
             "Desk DiffText"
         } else if crate::rebase_editor::keyed(ui) {
             "Desk RebaseEditor"
+        } else if crate::repos::managing(ui) {
+            "Desk Overview"
         } else {
             "Desk"
         })
@@ -3443,6 +3445,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Conflict(crate::conflict::Action::Close), w, cx);
             } else if ui.search.open() {
                 app.dispatch(Action::Search(crate::search::Action::Close), w, cx);
+            } else if crate::repos::managing(ui) && !ui.repos.picked().is_empty() {
+                app.dispatch(Action::Repos(crate::repos::Action::PickNone), w, cx);
             } else if crate::repos::managing(ui) && ui.repos.focus().is_some() {
                 app.dispatch(Action::Repos(crate::repos::Action::Unfocus), w, cx);
             } else if crate::start::clear_filter(ui, cx) {

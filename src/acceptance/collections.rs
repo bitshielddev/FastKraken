@@ -14,6 +14,7 @@ pub(super) struct Row {
     pub(super) title: String,
     pub(super) disabled: Option<String>,
     pub(super) action: Option<Action>,
+    pub(super) check: Option<bool>,
     children: Vec<Row>,
 }
 
@@ -23,6 +24,7 @@ fn row(entry: commands::Entry) -> Row {
         title: entry.title,
         disabled: entry.disabled,
         action: entry.action,
+        check: entry.check,
         children: entry.children.into_iter().map(row).collect(),
     }
 }
@@ -452,7 +454,15 @@ impl Replay<'_> {
         if detail != "The 3 repositories in it are untouched." || offers != ["Undo"] {
             return Err(format!("Deleting said {detail:?} offering {offers:?}").into());
         }
-        self.until("the Library after the delete", |tab| tab.ui.repos.open && tab.ui.repos.shown().is_none()).await?;
+        let next = before.get(at + 1).map(|collection| collection.id);
+        self.until("the next collection after the delete", move |tab| {
+            tab.ui.repos.open
+                && match next {
+                    Some(next) => tab.ui.repos.shown() == Some(next),
+                    None => tab.ui.repos.page() == repos::Page::New,
+                }
+        })
+        .await?;
         if self.kept_now()?.iter().any(|collection| collection.id == id) || !api.is_dir() || !larch.is_dir() {
             return Err("Deleting the collection did not take it away, or took a repository with it".into());
         }
@@ -721,9 +731,16 @@ impl Replay<'_> {
         self.collection_notice(&format!("Tabs is linked to {}", collections::homely(&projects))).await?;
         self.palette_choose("unlink", |row| row.id == "collection.unlink").await?;
         self.collection_notice("Tabs is no longer linked to a folder").await?;
+        let kept = self.kept_now()?;
+        let at = kept.iter().position(|collection| collection.id == second.id).ok_or("Tabs is gone")?;
+        let next = kept.get(at + 1).or_else(|| at.checked_sub(1).and_then(|before| kept.get(before))).map(|collection| collection.id);
         self.palette_choose("delete collection", |row| row.id == "collection.delete").await?;
         self.collection_notice("Deleted the collection Tabs").await?;
-        self.until("the Library after deleting from the palette", |tab| tab.ui.repos.shown().is_none()).await?;
+        self.until("the next collection after deleting from the palette", move |tab| match next {
+            Some(next) => tab.ui.repos.shown() == Some(next),
+            None => tab.ui.repos.page() == repos::Page::New,
+        })
+        .await?;
         if self.kept_now()?.iter().any(|collection| collection.id == second.id) {
             return Err("Delete from the palette kept the collection".into());
         }

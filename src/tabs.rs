@@ -634,6 +634,9 @@ fn forward(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     mirror(tab, cx);
     let refs = tab.stale.take().unwrap_or(false);
     tab.refresh(refs, cx);
+    if is_overview(tab) {
+        crate::repos::brought(tab, cx);
+    }
     cx.notify();
 }
 
@@ -760,6 +763,7 @@ impl Workspace {
             tab.update(cx, |tab, _| tab.front = index == front);
         }
         if base == 1 && front != 0 {
+            crate::overview::hold(cx);
             self.tabs[0].update(cx, |tab, cx| crate::repos::relist(tab, cx));
         }
         let opened = !here.is_empty() || self.tabs.len() > 1 + base || self.tabs[base].read(cx).ui.opening.is_some();
@@ -1105,7 +1109,11 @@ impl Workspace {
             if at == index {
                 tab.update(cx, |tab, cx| forward(tab, window, cx));
             } else {
-                tab.update(cx, |tab, _| tab.front = false);
+                tab.update(cx, |tab, cx| {
+                    if std::mem::replace(&mut tab.front, false) && is_overview(tab) {
+                        crate::repos::relist(tab, cx);
+                    }
+                });
             }
         }
         self.sync(cx);

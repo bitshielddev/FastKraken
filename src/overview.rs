@@ -26,6 +26,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
 const MENDING: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(2);
 const REWATCH: Duration = Duration::from_millis(100);
+pub(crate) const HOLD: Duration = Duration::from_millis(300);
 
 const CHECK: u8 = 1;
 const ASK: u8 = 2;
@@ -67,7 +68,7 @@ pub(crate) struct Record {
     probed: Option<Instant>,
     checked: Option<Instant>,
     seen: Option<u64>,
-    listed: bool,
+    pub(crate) listed: bool,
     library: bool,
     work: u8,
     probe: bool,
@@ -112,10 +113,7 @@ impl Record {
     pub(crate) fn notes(&self, now: Instant, pace: &Pace) -> Vec<String> {
         let mut notes = Vec::new();
         if self.listed && !self.live && self.library {
-            notes.push(format!(
-                "Not watched live: the Library is checked each time it is shown, and every {} minutes. Add it to a collection to watch it live.",
-                pace.unwatched.as_secs() / 60
-            ));
+            notes.push("Not watched live: the Library is checked each time it is shown. Add it to a collection to watch it live.".to_owned());
         } else if self.listed && !self.live {
             notes.push(format!(
                 "Not watched live: only {LIVE} repositories in collections are. Checked each time it is shown, and every {} minutes.",
@@ -293,6 +291,7 @@ pub(crate) struct Cache {
     records: HashMap<PathBuf, Record>,
     members: Vec<PathBuf>,
     live: usize,
+    boundary: usize,
     visible: HashSet<PathBuf>,
     queue: BTreeSet<(Urgency, u64, PathBuf)>,
     limiter: Limiter,
@@ -373,17 +372,23 @@ impl Cache {
 
     fn list(&mut self, paths: Vec<PathBuf>, live: usize, now: Instant, pace: &Pace) -> bool {
         let limit = live.min(LIVE);
-        if paths == self.members && limit == self.live && self.listed == self.showing {
+        if paths == self.members && limit == self.live && live == self.boundary && self.listed == self.showing {
             return false;
         }
         let before: Vec<PathBuf> = self.members.iter().take(self.live).cloned().collect();
         let listed: HashSet<PathBuf> = self.members.iter().cloned().collect();
         let watched: HashSet<&PathBuf> = before.iter().collect();
         let staying: HashSet<&PathBuf> = paths.iter().take(limit).collect();
+        let rewatch = staying != watched;
         let kept: HashSet<&PathBuf> = paths.iter().collect();
         let running = self.running;
         for path in self.members.iter().filter(|path| !kept.contains(path)) {
             if let Some(record) = self.records.get_mut(path) {
+                if let Some((urgency, seq)) = record.queued.take() {
+                    self.queue.remove(&(urgency, seq, path.clone()));
+                }
+                record.work = 0;
+                record.urgent = false;
                 record.dirty = 0;
                 record.first = None;
                 record.last = None;
@@ -412,6 +417,7 @@ impl Cache {
         }
         self.members = paths;
         self.live = limit;
+        self.boundary = live;
         self.listed = self.showing;
         let showing = self.showing;
         let unseen: Vec<PathBuf> = self
@@ -423,14 +429,16 @@ impl Cache {
         for path in unseen {
             self.want(&path, CHECK);
         }
-        self.members.iter().take(limit).ne(before.iter())
+        rewatch
     }
 
-    fn glance(&mut self, paths: &[PathBuf]) {
+    fn glance(&mut self, paths: &[PathBuf], now: Instant, pace: &Pace) {
         for path in paths {
-            if self.records.get(path).is_some_and(|record| record.listed && !record.live) {
-                self.want(path, CHECK);
+            let Some(record) = self.records.get_mut(path).filter(|record| record.listed && !record.live) else { continue };
+            if record.probed.is_none_or(|at| now.saturating_duration_since(at) >= pace.lapse) {
+                record.probe = true;
             }
+            self.want(path, CHECK);
         }
     }
 
@@ -689,7 +697,8 @@ impl Cache {
     }
 
     fn places(&self) -> Vec<watcher::Place> {
-        self.members
+        let mut places: Vec<watcher::Place> = self
+            .members
             .iter()
             .take(self.live)
             .filter_map(|path| {
@@ -698,7 +707,9 @@ impl Cache {
                 git.dedup();
                 Some(watcher::Place { key: path.clone(), root: repo.root.clone(), git })
             })
-            .collect()
+            .collect();
+        places.sort_by(|one, other| one.key.cmp(&other.key));
+        places
     }
 
     fn due(&self, record: &Record, now: Instant, pace: &Pace, active: bool) -> Option<Instant> {
@@ -851,6 +862,7 @@ pub(crate) struct Overview {
     listening: Option<Task<()>>,
     timer: Option<(Instant, Task<()>)>,
     rewatch: Option<Instant>,
+    held: Option<Instant>,
     pumping: bool,
 }
 
@@ -865,6 +877,7 @@ impl Default for Overview {
             listening: None,
             timer: None,
             rewatch: None,
+            held: None,
             pumping: false,
         }
     }
@@ -927,8 +940,31 @@ pub(crate) fn listing(paths: Vec<PathBuf>, live: usize, cx: &mut App) {
 
 pub(crate) fn glance(paths: &[PathBuf], cx: &mut App) {
     let Some(model) = shared(cx) else { return };
-    model.update(cx, |overview, _| overview.cache.glance(paths));
+    model.update(cx, |overview, _| {
+        let pace = overview.pace;
+        overview.cache.glance(paths, Instant::now(), &pace);
+    });
     later(&model, cx);
+}
+
+pub(crate) fn hold(cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, _| {
+        if overview.cache.running {
+            overview.held = Some(Instant::now() + HOLD);
+        }
+    });
+}
+
+pub(crate) fn release(cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    if model.read(cx).held.is_none() {
+        return;
+    }
+    model.update(cx, |overview, cx| {
+        overview.held = None;
+        overview.pump(cx);
+    });
 }
 
 pub(crate) fn visible(paths: Vec<PathBuf>, cx: &mut App) {
@@ -992,6 +1028,9 @@ impl Overview {
         self.rewatch.is_none() && self.cache.settled()
     }
 
+    pub(crate) fn held(&self) -> bool {
+        self.held.is_some()
+    }
 
     pub(crate) fn traffic(&self, path: &Path) -> Traffic {
         self.watching.as_ref().and_then(|watching| watching.router.lock().ok().map(|router| router.traffic(path))).unwrap_or_default()
@@ -1011,6 +1050,7 @@ impl Overview {
         self.listening = None;
         self.timer = None;
         self.rewatch = None;
+        self.held = None;
     }
 
     fn released(&mut self, cx: &mut Context<Self>) {
@@ -1040,6 +1080,11 @@ impl Overview {
             return;
         }
         let now = Instant::now();
+        if self.held.is_some_and(|at| at > now) {
+            self.arm(cx);
+            return;
+        }
+        self.held = None;
         if self.rewatch.is_some_and(|at| at <= now) {
             self.rebuild(cx);
         }
@@ -1169,8 +1214,11 @@ impl Overview {
 
     fn arm(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let due = self.cache.wake(now, &self.pace, self.active);
-        let Some(at) = due.into_iter().chain(self.rewatch).min() else {
+        let due = match self.held {
+            Some(at) => Some(at),
+            None => self.cache.wake(now, &self.pace, self.active).into_iter().chain(self.rewatch).min(),
+        };
+        let Some(at) = due else {
             self.timer = None;
             return;
         };
@@ -1455,7 +1503,7 @@ mod tests {
             }
         }
         assert_eq!(cache.pending(), 0);
-        cache.glance(&all);
+        cache.glance(&all, Instant::now(), &Pace::default());
         assert_eq!(started(&mut cache), paths(&["/c", "/d"]));
         assert!(cache.list(all.clone(), 3, Instant::now(), &Pace::default()));
         assert!(cache.record(Path::new("/c")).is_some_and(|record| record.live && !record.library));
@@ -1464,6 +1512,55 @@ mod tests {
         let live = crowd.iter().filter(|path| cache.record(path).is_some_and(|record| record.live)).count();
         let library = crowd.iter().filter(|path| cache.record(path).is_some_and(|record| record.library)).count();
         assert_eq!((live, library, cache.live), (LIVE, 0, LIVE));
+    }
+
+    #[test]
+    fn a_reordered_list_keeps_the_watcher_and_a_wider_boundary_moves_the_library_mark() {
+        let pace = Pace::default();
+        let mut cache = shown(Instant::now());
+        assert!(cache.list(paths(&["/a", "/b"]), 2, Instant::now(), &pace));
+        assert!(!cache.list(paths(&["/b", "/a"]), 2, Instant::now(), &pace));
+        assert_eq!(cache.listed_paths(), paths(&["/b", "/a"]));
+        let all: Vec<PathBuf> = (0..LIVE + 11).map(|number| PathBuf::from(format!("/r{number:02}"))).collect();
+        assert!(cache.list(all.clone(), LIVE + 10, Instant::now(), &pace));
+        let last = &all[LIVE + 10];
+        assert!(cache.record(last).is_some_and(|record| record.library && !record.live));
+        assert!(!cache.list(all.clone(), LIVE + 11, Instant::now(), &pace));
+        assert!(cache.record(last).is_some_and(|record| record.listed && !record.library && !record.live));
+    }
+
+    #[test]
+    fn a_glance_probes_a_row_last_probed_a_minute_ago_and_trusts_the_fingerprint_sooner() {
+        let pace = Pace::default();
+        let begun = Instant::now();
+        let mut cache = shown(begun);
+        let all = paths(&["/live", "/shelf"]);
+        cache.list(all.clone(), 1, begun, &pace);
+        while let Some(job) = cache.next(begun, &pace) {
+            cache.land(&job.path, probed(5), begun);
+        }
+        let soon = begun + Duration::from_secs(10);
+        cache.glance(&all, soon, &pace);
+        let jobs = started_at(&mut cache, soon);
+        assert_eq!(jobs.iter().map(|job| job.path.clone()).collect::<Vec<_>>(), paths(&["/shelf"]));
+        assert!(!jobs.into_iter().next().map(known_of).is_some_and(|known| known.probe));
+        cache.land(Path::new("/shelf"), Checked::default(), soon);
+        let later = begun + pace.lapse;
+        cache.glance(&all, later, &pace);
+        let job = cache.next(later, &pace).unwrap();
+        assert!(job.path == Path::new("/shelf") && known_of(job).probe);
+        assert!(cache.next(later, &pace).is_none());
+    }
+
+    #[test]
+    fn a_repository_that_leaves_the_list_drops_its_queued_check() {
+        let pace = Pace::default();
+        let mut cache = shown(Instant::now());
+        cache.list(paths(&["/a", "/b"]), 1, Instant::now(), &pace);
+        assert_eq!(cache.pending(), 2);
+        cache.list(paths(&["/a"]), 1, Instant::now(), &pace);
+        assert_eq!(cache.pending(), 1);
+        assert_eq!(started(&mut cache), paths(&["/a"]));
     }
 
     #[test]
@@ -2129,7 +2226,7 @@ mod tests {
         record.library = true;
         assert_eq!(
             record.notes(now, &pace),
-            vec!["Not watched live: the Library is checked each time it is shown, and every 30 minutes. Add it to a collection to watch it live.".to_owned()]
+            vec!["Not watched live: the Library is checked each time it is shown. Add it to a collection to watch it live.".to_owned()]
         );
         record.library = false;
         record.live = true;

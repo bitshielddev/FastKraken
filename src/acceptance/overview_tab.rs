@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     collections::{self, Collection},
     commands::Target,
+    overview::Pace,
     repos::{self, Page},
     settings::Memory,
     tabs,
@@ -124,6 +125,21 @@ impl Replay<'_> {
         if !offered.contains(&"overview.close") || ["tab.close", "tab.rename", "tab.move-left", "tab.move-right"].iter().any(|id| offered.contains(id)) {
             return Err(format!("The Overview's tab menu offers {offered:?}").into());
         }
+        let page = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.page())?;
+        let picker = self.menu_of(Target::Picker)?;
+        let names: Vec<String> = self.kept_now()?.into_iter().map(|collection| collection.name).collect();
+        let titles_offered: Vec<&str> = picker.iter().take(names.len() + 2).map(|row| row.title.as_str()).collect();
+        let wanted: Vec<&str> = names.iter().map(String::as_str).chain([repos::LIBRARY, "New collection…"]).collect();
+        let checked: Vec<&str> = picker.iter().filter(|row| row.check == Some(true)).map(|row| row.title.as_str()).collect();
+        if titles_offered != wanted || checked != [label.as_str()] {
+            return Err(format!("The collection picker offers {titles_offered:?} with {checked:?} checked").into());
+        }
+        let library = picker.iter().find(|row| row.id == "overview.library").and_then(|row| row.action.clone());
+        self.action(library.ok_or("The picker has no Library")?)?;
+        self.until("the Library from the picker", |tab| tab.ui.repos.page() == Page::Library(None)).await?;
+        let back = self.menu_of(Target::Picker)?.into_iter().find(|row| row.title == label).and_then(|row| row.action);
+        self.action(back.ok_or("The picker lost the collection")?)?;
+        self.until("the collection again from the picker", move |tab| tab.ui.repos.page() == page).await?;
         let second = self.menu_of(Target::Tab(1))?;
         let offered = ids(&second);
         let left = second.iter().find(|row| row.id == "tab.move-left").and_then(|row| row.disabled.clone());
@@ -268,6 +284,16 @@ impl Replay<'_> {
         if listed.is_none() || focus != listed {
             return Err(format!("The down arrow focused {focus:?}, not the first row {listed:?}").into());
         }
+        let first_row = listed.clone().ok_or("The Library is empty")?;
+        self.key("space")?;
+        let ticked = first_row.clone();
+        self.until("Space ticking the focused row", move |tab| tab.ui.repos.picked().iter().eq([&ticked])).await?;
+        self.key("escape")?;
+        self.until("Escape clearing the ticks and keeping the focus", |tab| tab.ui.repos.picked().is_empty() && tab.ui.repos.focus().is_some())
+            .await?;
+        self.key("escape")?;
+        self.until("Escape then clearing the focus", |tab| tab.ui.repos.focus().is_none()).await?;
+        self.action(Action::Repos(repos::Action::Focus(first_row)))?;
         self.action(Action::Repos(repos::Action::Focus(spruce.clone())))?;
         self.key("enter")?;
         self.arranged("Return bringing Spruce's tab", (5, 3), |tab| tab.ui.repo == "Spruce").await?;
@@ -312,6 +338,10 @@ impl Replay<'_> {
             return Err(format!("With Larch in front state.json remembers the Overview as {remembered}").into());
         }
         self.relaunch_with(|memory| memory["overview"] = json!({"shown": "library", "front": false})).await?;
+        if !self.overview_read(|_, model, _| model.held())? {
+            return Err("The Overview behind Larch began checking before Larch's own status".into());
+        }
+        self.until_overview("the checks begun once Larch's status landed", |_, model, _| !model.held()).await?;
         self.arranged("Larch in front with the Overview behind on the Library", (3, 2), |tab| tab.ui.repo == "Larch").await?;
         self.overview_first("a relaunch with the Library remembered", Page::Library(None))?;
         self.calm("the Overview behind still watching", |model| model.cache().running() && model.watched().contains(&rowan.to_path_buf())).await?;
@@ -406,10 +436,26 @@ impl Replay<'_> {
         })
         .await?;
         let found = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.found().to_vec())?;
-        if repos::suggestions(&suggest, &found, &[]) != [(trio.clone(), 3)] {
-            return Err(format!("The start page suggests {:?} from {found:?}", repos::suggestions(&suggest, &found, &[])).into());
+        let offered = self.tab.read_with(self.cx, |tab, cx| {
+            repos::suggested(&tab.ui, cx).map(|rows| rows.into_iter().map(|(path, count, add)| (path, count, add.label, add.enabled, add.action)).collect::<Vec<_>>())
+        })?;
+        let add = match offered.as_deref() {
+            Some([(path, 3, label, true, action)]) if *path == trio && label == "Add" => action.clone(),
+            _ => {
+                let shown: Option<Vec<(PathBuf, usize)>> = offered.map(|rows| rows.into_iter().map(|(path, count, ..)| (path, count)).collect());
+                return Err(format!("The start page suggests {shown:?} from {found:?}").into());
+            }
+        };
+        let starting = self.tab.read_with(self.cx, |_, cx| repos::offers(cx).into_iter().map(|offer| (offer.label, offer.enabled)).collect::<Vec<_>>())?;
+        let wanted = [("Add a folder…".to_owned(), true), ("Choose repositories…".to_owned(), true), ("Use open tabs (2)".to_owned(), true)];
+        if starting != wanted {
+            return Err(format!("The start page offers {starting:?}").into());
         }
-        self.action(Action::Collections(collections::Action::FolderChosen(trio.clone())))?;
+        let projects: Vec<&str> = self.menu_of(Target::Projects)?.iter().map(|row| row.id).collect();
+        if projects.get(..3) != Some(&["overview.projects-look", "overview.projects-change", "overview.projects-forget"][..]) {
+            return Err(format!("The projects folder's menu offers {projects:?}").into());
+        }
+        self.action(add)?;
         let (title, lines, named) = self.name_prompt().await?;
         let said = format!("It holds the 3 repositories found within three folders of {}. Repositories cloned there later join it too.", collections::homely(&trio));
         if title != "New collection" || named != "trio" || lines != [said] {
@@ -425,9 +471,9 @@ impl Replay<'_> {
         }
         self.action(Action::Collections(collections::Action::Delete(made)))?;
         self.collection_notice("Deleted the collection Trio").await?;
-        self.action(Action::Repos(repos::Action::Show(Page::New)))?;
-        self.until("the start page again", |tab| tab.ui.repos.page() == Page::New).await?;
-        self.action(Action::Collections(collections::Action::FromTabs))?;
+        self.until("the start page again once the last collection is deleted", |tab| tab.ui.repos.page() == Page::New).await?;
+        let tabs_offer = self.tab.read_with(self.cx, |_, cx| repos::offers(cx).into_iter().find(|offer| offer.id == "overview-use-tabs").map(|offer| offer.action))?;
+        self.action(tabs_offer.ok_or("The start page has no Use open tabs")?)?;
         let (_, lines, named) = self.name_prompt().await?;
         if named != "Open tabs" || lines != ["It holds the 2 repositories open in tabs."] {
             return Err(format!("Use open tabs asked {lines:?} with {named:?}").into());
@@ -445,7 +491,8 @@ impl Replay<'_> {
         self.until("Open tabs shown in the Overview", move |tab| tab.ui.repos.page() == Page::Collection(tabbed.id)).await?;
         self.action(Action::Repos(repos::Action::Show(Page::New)))?;
         self.until("the start page once more", |tab| tab.ui.repos.page() == Page::New).await?;
-        self.action(Action::Repos(repos::Action::Show(Page::Library(None))))?;
+        let choose = self.tab.read_with(self.cx, |_, cx| repos::offers(cx).into_iter().find(|offer| offer.id == "overview-choose").map(|offer| offer.action))?;
+        self.action(choose.ok_or("The start page has no Choose repositories")?)?;
         let oak = planted[0].clone();
         self.until("the Library listing the projects folder", move |tab| tab.ui.repos.page() == Page::Library(None)).await?;
         let listed = self.tab.read_with(self.cx, move |tab, cx| repos::rows(&tab.ui, cx).iter().any(|row| row.path == oak))?;
@@ -453,6 +500,79 @@ impl Replay<'_> {
             return Err("Choose repositories did not list the projects folder".into());
         }
         self.cx.update(move |cx| Memory::update(cx, |memory| memory.collections = saved.into_iter().filter(|collection| collection.id != pines).collect()))?;
+        self.pass();
+        self.overview_library(&planted, base).await
+    }
+
+    async fn overview_library(&mut self, planted: &[PathBuf], base: &Path) -> Result<()> {
+        self.start("OVW34");
+        let oak = planted[0].clone();
+        let ash = planted[1].clone();
+        let ghost = base.join("ghost-gone");
+        let (favoured, recent) = (oak.clone(), ash.clone());
+        let marked = ghost.clone();
+        self.cx.update(move |cx| {
+            Memory::update(cx, |memory| {
+                memory.set_favourite(&favoured, true);
+                memory.add_recent(&favoured, 1);
+                memory.add_recent(&recent, 2);
+                memory.add_recent(&marked, 3);
+            })
+        })?;
+        let counts = |tab: &Tab, cx: &App| {
+            let memory = settings::memory(cx);
+            [
+                memory.map_or(0, |memory| memory.favourites().len()),
+                memory.map_or(0, |memory| memory.recents.len()),
+                tab.ui.repos.found().len(),
+            ]
+        };
+        for (at, source) in [repos::Source::Favourites, repos::Source::Recent, repos::Source::Projects].into_iter().enumerate() {
+            let page = Page::Library(Some(source));
+            self.action(Action::Repos(repos::Action::Show(page)))?;
+            self.until("a Library source shown", move |tab| tab.ui.repos.page() == page).await?;
+            let (listed, counted) = self.tab.read_with(self.cx, |tab, cx| (repos::rows(&tab.ui, cx), counts(tab, cx)[at]))?;
+            if listed.len() != counted || !listed.iter().any(|row| row.path == oak) {
+                return Err(format!("{source:?} lists {} rows against a count of {counted}, oak listed {}", listed.len(), listed.iter().any(|row| row.path == oak)).into());
+            }
+        }
+        self.action(Action::Repos(repos::Action::PickAll))?;
+        let every = self.tab.read_with(self.cx, |tab, cx| repos::ticked(&tab.ui, cx).len())?;
+        if every != planted.len() {
+            return Err(format!("Select all on the projects folder ticked {every} of {}", planted.len()).into());
+        }
+        self.action(Action::Repos(repos::Action::PickNone))?;
+        self.set_pace(Pace { lapse: Duration::ZERO, ..Pace::default() })?;
+        self.calm("the projects folder checked", |model| model.cache().record(&oak).is_some_and(|record| record.summary().is_some() && record.listed)).await?;
+        self.key("cmd-1")?;
+        self.arranged("Rowan in front with the Overview behind on the projects folder", (3, 1), |tab| tab.ui.repo == "Rowan").await?;
+        self.calm("the Library left unlisted behind other tabs", |model| model.cache().record(&oak).is_some_and(|record| !record.listed)).await?;
+        let probes = self.overview_read(|_, model, _| model.cache().record(&oak).map_or(0, |record| record.probes))?;
+        fs::write(oak.join("probe-new.txt"), "new\n")?;
+        self.pause(CALM * 2).await?;
+        let behind = self.overview_read(|_, model, _| model.cache().record(&oak).map_or(0, |record| record.probes))?;
+        if behind != probes {
+            return Err(format!("The Library was checked behind another tab: {probes} probes, then {behind}").into());
+        }
+        self.key("ctrl-cmd-o")?;
+        self.arranged("the Overview in front again", (3, 0), tabs::is_overview).await?;
+        self.until_overview("oak's new file seen once the Overview is shown again", |_, model, _| {
+            model.cache().record(&oak).and_then(|record| record.summary()).is_some_and(|summary| summary.changes.untracked == 1)
+        })
+        .await?;
+        self.set_pace(Pace::default())?;
+        fs::remove_file(oak.join("probe-new.txt"))?;
+        self.action(Action::Repos(repos::Action::Show(Page::Library(Some(repos::Source::Recent)))))?;
+        self.until("Recent shown", |tab| tab.ui.repos.page() == Page::Library(Some(repos::Source::Recent))).await?;
+        self.action(Action::Repos(repos::Action::Focus(ghost.clone())))?;
+        self.action(Action::Repos(repos::Action::OpenFocused))?;
+        self.refused_with("opening a missing repository refused in place", "ghost-gone no longer exists").await?;
+        self.pause(Duration::from_millis(200)).await?;
+        if self.tab.tabs(self.cx)? != (3, 0) || !self.tab.read_with(self.cx, |tab, _| tabs::is_overview(tab))? {
+            return Err(format!("Opening a missing repository left the tabs {:?}", self.strip_titles()?).into());
+        }
+        let forgotten = ghost.clone();
+        self.cx.update(move |cx| Memory::update(cx, |memory| memory.remove_recent(&forgotten)))?;
         self.pass();
         Ok(())
     }

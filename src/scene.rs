@@ -385,7 +385,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             at: gpui::point(px(90. + 160. * index as f32), px(62.)),
         }))),
         "manage" | "library" => Some(Action::Repos(crate::repos::Action::Open)),
-        "overview" => Some(Action::Repos(crate::repos::Action::Toggle)),
+        "overview" => (!crate::repos::managing(&tab.ui)).then_some(Action::Repos(crate::repos::Action::Toggle)),
         "overviewnew" => Some(Action::Repos(crate::repos::Action::Show(crate::repos::Page::New))),
         "projects" => Some(Action::Repos(crate::repos::Action::UseProjects(argument.into()))),
         "favourite" => Some(Action::Repos(crate::repos::Action::Favourite(argument.into(), true))),
@@ -513,8 +513,12 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
                 .timer(Duration::from_millis(millis))
                 .await
         };
-        let settled = |tab: &Tab| {
-            tab.repo.is_some()
+        let settled = |tab: &Tab, cx: &App| {
+            let ready = match tab.repo {
+                Some(_) => true,
+                None => crate::repos::managing(&tab.ui) && crate::overview::shared(cx).is_none_or(|model| model.read(cx).settled()),
+            };
+            ready
                 && tab.settled()
                 && !tab.ui.loading_diff()
                 && !tab.loading_status
@@ -533,7 +537,7 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
         };
         for _ in 0..200 {
             pause(cx, 50).await;
-            if handle.read_with(cx, |tab, _| settled(tab)).unwrap_or(false) {
+            if handle.read_with(cx, |tab, cx| settled(tab, cx)).unwrap_or(false) {
                 break;
             }
         }
@@ -542,7 +546,7 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
             let _ = handle.update(cx, |tab, window, cx| step(tab, part, window, cx));
             for _ in 0..100 {
                 pause(cx, 50).await;
-                if handle.read_with(cx, |tab, _| settled(tab)).unwrap_or(true) {
+                if handle.read_with(cx, |tab, cx| settled(tab, cx)).unwrap_or(true) {
                     break;
                 }
             }

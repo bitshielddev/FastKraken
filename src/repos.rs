@@ -35,6 +35,8 @@ const SUGGESTED: usize = 8;
 pub(crate) const HEADING: &str = "Overview";
 pub(crate) const LIBRARY: &str = "Library";
 pub(crate) const BUSY: &str = "Wait for the repositories being fetched or pulled to finish, or stop them";
+pub(crate) const KEYED: &str = "Overview && !CommitField";
+const PICKER: usize = 16;
 
 pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
@@ -63,6 +65,19 @@ pub(crate) const COMMANDS: &[Command] = &[
     )
     .words(&["stop watching", "close the overview"])
     .icon("x"),
+    Command::new(
+        "overview.tick",
+        Group::Manage,
+        |_, _| "Tick the focused repository".into(),
+        |ui, target, _| {
+            if *target == Target::Repo && managing(ui) && ui.repos.focus.is_some() { Availability::Enabled } else { Availability::Hidden }
+        },
+        |ui, _| ui.repos.focus.clone().map(|path| view::Action::Repos(Action::Pick(path))),
+    )
+    .words(&["tick", "untick", "select repository", "check"])
+    .icon("check")
+    .keys("space")
+    .scope(KEYED),
     Command::new(
         "repo.manage",
         Group::Repository,
@@ -248,13 +263,6 @@ impl Source {
             Self::Projects => Section::Projects,
         }
     }
-
-    fn holds(self, section: &Section) -> bool {
-        matches!(
-            (self, section),
-            (Self::Favourites, Section::Favourites) | (Self::Recent, Section::Recent) | (Self::Projects, Section::Projects)
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -396,6 +404,16 @@ pub(crate) fn listed(memory: &Memory, found: &[PathBuf], open: &[PathBuf], exist
     gathered(memory, candidates, open, exists)
 }
 
+pub(crate) fn sourced(memory: &Memory, source: Source, found: &[PathBuf], open: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Vec<Listed> {
+    let paths: Vec<PathBuf> = match source {
+        Source::Favourites => memory.favourites().into_iter().collect(),
+        Source::Recent => memory.recents.iter().map(|recent| recent.path()).collect(),
+        Source::Projects => found.to_vec(),
+    };
+    let section = source.section();
+    gathered(memory, paths.into_iter().map(|path| (path, section.clone())), open, exists)
+}
+
 pub(crate) fn collected(memory: &Memory, collection: &Collection, open: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Vec<Listed> {
     let section = Section::Collection(collection.name.clone());
     gathered(memory, collection.paths().into_iter().map(|path| (path, section.clone())), open, exists)
@@ -437,57 +455,68 @@ pub(crate) fn shown_collection<'a>(ui: &Ui, memory: &'a Memory) -> Option<&'a Co
     ui.repos.shown().and_then(|id| collections::find(&memory.collections, id))
 }
 
-pub(crate) fn rows(ui: &Ui, cx: &App) -> Vec<Listed> {
+fn rows_by(ui: &Ui, cx: &App, exists: impl Fn(&Path) -> bool) -> Vec<Listed> {
     let Some(memory) = settings::memory(cx) else { return Vec::new() };
     let open = tabs::open_roots(cx);
     match ui.repos.page {
-        Page::Collection(_) => shown_collection(ui, memory).map(|collection| collected(memory, collection, &open, Path::exists)).unwrap_or_default(),
-        Page::Library(source) => {
-            let mut rows = listed(memory, &ui.repos.found, &open, Path::exists);
-            if let Some(source) = source {
-                rows.retain(|row| source.holds(&row.section));
-            }
-            rows
-        }
+        Page::Collection(_) => shown_collection(ui, memory).map(|collection| collected(memory, collection, &open, &exists)).unwrap_or_default(),
+        Page::Library(None) => listed(memory, &ui.repos.found, &open, &exists),
+        Page::Library(Some(source)) => sourced(memory, source, &ui.repos.found, &open, &exists),
         Page::New => Vec::new(),
     }
 }
 
+pub(crate) fn rows(ui: &Ui, cx: &App) -> Vec<Listed> {
+    rows_by(ui, cx, Path::exists)
+}
+
+fn present(rows: &[Listed]) -> Vec<PathBuf> {
+    rows.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect()
+}
+
 pub(crate) fn watched(memory: &Memory, lead: Option<u64>) -> Vec<PathBuf> {
-    let total: usize = memory.collections.iter().map(|collection| collection.paths.len()).sum();
-    let first = lead.filter(|_| total > overview::LIVE).and_then(|id| collections::find(&memory.collections, id));
     let mut seen = BTreeSet::new();
-    first
-        .into_iter()
-        .chain(memory.collections.iter())
-        .flat_map(Collection::paths)
-        .filter(|path| seen.insert(path.clone()))
-        .collect()
+    let union: Vec<PathBuf> = memory.collections.iter().flat_map(Collection::paths).filter(|path| seen.insert(path.clone())).collect();
+    let Some(first) = lead.filter(|_| union.len() > overview::LIVE).and_then(|id| collections::find(&memory.collections, id)) else {
+        return union;
+    };
+    let mut seen = BTreeSet::new();
+    first.paths().into_iter().chain(union).filter(|path| seen.insert(path.clone())).collect()
 }
 
 pub(crate) fn relist(tab: &mut Tab, cx: &mut Context<Tab>) {
+    relisted(tab, cx);
+}
+
+fn relisted(tab: &mut Tab, cx: &mut Context<Tab>) -> Vec<PathBuf> {
     if !tab.ui.repos.watching() {
-        return;
+        return Vec::new();
     }
-    let Some(memory) = settings::memory(cx) else { return };
     if let Page::Collection(id) = tab.ui.repos.page
-        && collections::find(&memory.collections, id).is_none()
+        && settings::memory(cx).is_some_and(|memory| collections::find(&memory.collections, id).is_none())
     {
-        tab.ui.repos.page = Page::Library(None);
+        tab.ui.repos.page = opening_page(cx);
         tab.ui.repos.picked.clear();
         tab.ui.repos.focus = None;
     }
-    let (paths, live) = members(&tab.ui, cx);
+    let shown = if tab.front { present(&rows(&tab.ui, cx)) } else { Vec::new() };
+    let (paths, live) = members(&tab.ui, &shown, cx);
     overview::listing(paths, live, cx);
+    shown
 }
 
-pub(crate) fn members(ui: &Ui, cx: &App) -> (Vec<PathBuf>, usize) {
+pub(crate) fn brought(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let shown = relisted(tab, cx);
+    overview::glance(&shown, cx);
+}
+
+pub(crate) fn members(ui: &Ui, shown: &[PathBuf], cx: &App) -> (Vec<PathBuf>, usize) {
     let Some(memory) = settings::memory(cx) else { return (Vec::new(), 0) };
     let mut paths = watched(memory, ui.repos.shown());
     let live = paths.len();
     if matches!(ui.repos.page, Page::Library(_)) {
         let kept: BTreeSet<PathBuf> = paths.iter().cloned().collect();
-        paths.extend(rows(ui, cx).into_iter().filter(|row| !row.missing && !kept.contains(&row.path)).map(|row| row.path));
+        paths.extend(shown.iter().filter(|path| !kept.contains(*path)).cloned());
     }
     (paths, live)
 }
@@ -503,7 +532,15 @@ pub(crate) fn label(ui: &Ui, cx: &App) -> String {
 }
 
 pub(crate) fn ticked(ui: &Ui, cx: &App) -> Vec<PathBuf> {
-    rows(ui, cx).into_iter().filter(|row| !row.missing && ui.repos.picked.contains(&row.path)).map(|row| row.path).collect()
+    let picked = &ui.repos.picked;
+    if picked.is_empty() {
+        return Vec::new();
+    }
+    rows_by(ui, cx, |path| !picked.contains(path) || path.exists())
+        .into_iter()
+        .filter(|row| !row.missing && picked.contains(&row.path))
+        .map(|row| row.path)
+        .collect()
 }
 
 pub(crate) fn display_name(root: &Path, cx: &App) -> Option<String> {
@@ -883,7 +920,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::OpenRepository(path) => {
             tab.ui.repos.focus = Some(path.clone());
-            if !tabs::open_elsewhere(path.clone(), |_, _| {}, cx) {
+            if !path.exists() {
+                crate::init::refused(tab, path, crate::init::Unopenable::Missing, cx);
+            } else if !tabs::open_elsewhere(path.clone(), |_, _| {}, cx) {
                 tab.open(path, cx);
             }
         }
@@ -952,16 +991,14 @@ pub(crate) fn shown_now(tab: &mut Tab, id: Option<u64>, cx: &mut Context<Tab>) {
 
 pub(crate) fn show_page(tab: &mut Tab, page: Page, cx: &mut Context<Tab>) {
     set_page(tab, page, cx);
-    relist(tab, cx);
-    let shown: Vec<PathBuf> = rows(&tab.ui, cx).into_iter().filter(|row| !row.missing).map(|row| row.path).collect();
-    overview::glance(&shown, cx);
+    brought(tab, cx);
     cx.notify();
 }
 
 fn set_page(tab: &mut Tab, page: Page, cx: &mut Context<Tab>) {
     let page = match page {
         Page::Collection(id) if settings::memory(cx).is_none_or(|memory| collections::find(&memory.collections, id).is_none()) => {
-            Page::Library(None)
+            opening_page(cx)
         }
         page => page,
     };
@@ -1221,17 +1258,34 @@ enum Line {
     Row(Listed),
 }
 
+pub(crate) fn capped(name: &str) -> String {
+    match name.char_indices().nth(PICKER) {
+        Some((end, _)) => format!("{}…", name[..end].trim_end()),
+        None => name.to_owned(),
+    }
+}
+
+fn counted(verb: &str, count: usize) -> String {
+    match count {
+        0 => verb.to_owned(),
+        count => format!("{verb} {count}"),
+    }
+}
+
 pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let state = &ui.repos;
-    let picked = ticked(ui, cx).len();
-    let running = state.running();
-    let picker = kit::btn("overview-picker", label(ui, cx))
+    let named = label(ui, cx);
+    let picker = kit::btn("overview-picker", capped(&named))
         .ghost()
         .icon("grid")
         .trailing("chevron-down")
-        .tip("Show a collection or the Library")
+        .tip(format!("{named}\nShow a collection or the Library"))
         .menu(|at| view::Action::Menu(Some(view::Menu::Object { target: Target::Picker, at })), cx);
+    if state.page == Page::New {
+        return bar.child(view::held(picker));
+    }
+    let picked = ticked(ui, cx).len();
     let views = kit::segmented()
         .child(kit::segment("overview-repositories", "Repositories", Some("list"), true, view::Action::Repos(Action::Show(state.page)), cx))
         .child(later("overview-features", "Features", "Features come in a later version."))
@@ -1240,36 +1294,43 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         let done = batch.rows.iter().filter(|(_, step)| matches!(step, Step::Done(_))).count();
         format!("{} {} of {}…", batch.kind.doing(), done + batch.running.min(1), batch.rows.len())
     });
-    bar.child(view::held(picker))
+    let bar = bar
+        .child(view::held(picker))
         .child(div().w(px(1.)).h(px(18.)).mx_1().flex_shrink_0().bg(rgb(palette().line_strong)))
-        .child(view::held(views))
-        .child(kit::grow())
-        .children(progress.map(kit::muted))
-        .when(running, |d| d.child(view::held(kit::btn("repos-stop", "Stop").small().on(view::Action::Repos(Action::Stop), cx))))
-        .child(view::held(
-            kit::btn("repos-refresh", "Refresh")
-                .ghost()
-                .icon("fetch")
-                .hint("⌘R")
-                .tip("Check the shown repositories again, including files edited since the last check.")
-                .on(view::Action::Repos(Action::Refresh), cx),
-        ))
-        .child(view::held(
-            kit::btn("repos-fetch", format!("Fetch {}", repositories(picked)))
-                .icon("fetch")
-                .small()
-                .enabled(picked > 0 && !running)
-                .tip(format!("Fetch the ticked repositories from every remote, at most {LIMIT} at a time."))
-                .on(view::Action::Repos(Action::Run(Kind::Fetch)), cx),
-        ))
-        .child(view::held(
-            kit::btn("repos-pull", format!("Pull {}", repositories(picked)))
-                .icon("arrow-down")
-                .small()
-                .enabled(picked > 0 && !running)
-                .tip("Fast-forward each ticked repository's branch from its upstream. A branch with commits of its own is left for you to merge or rebase.")
-                .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
-        ))
+        .child(view::held(views));
+    let bar = match progress {
+        Some(progress) => bar
+            .child(div().flex_1().min_w_0().flex().justify_end().child(kit::fit(progress).size(TEXT_SMALL).color(palette().text_3)))
+            .child(view::held(kit::btn("repos-stop", "Stop").small().on(view::Action::Repos(Action::Stop), cx))),
+        None => bar.child(kit::grow()),
+    };
+    let bar = bar.child(view::held(
+        kit::btn("repos-refresh", "Refresh")
+            .ghost()
+            .icon("fetch")
+            .hint("⌘R")
+            .tip("Check the shown repositories again, including files edited since the last check.")
+            .on(view::Action::Repos(Action::Refresh), cx),
+    ));
+    if state.running() {
+        return bar;
+    }
+    bar.child(view::held(
+        kit::btn("repos-fetch", counted("Fetch", picked))
+            .icon("fetch")
+            .small()
+            .enabled(picked > 0)
+            .tip(format!("Fetch the ticked repositories from every remote, at most {LIMIT} at a time."))
+            .on(view::Action::Repos(Action::Run(Kind::Fetch)), cx),
+    ))
+    .child(view::held(
+        kit::btn("repos-pull", counted("Pull", picked))
+            .icon("arrow-down")
+            .small()
+            .enabled(picked > 0)
+            .tip("Fast-forward each ticked repository's branch from its upstream. A branch with commits of its own is left for you to merge or rebase.")
+            .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
+    ))
 }
 
 fn later(id: &'static str, label: &'static str, tip: &'static str) -> gpui::Stateful<Div> {
@@ -1288,9 +1349,10 @@ fn later(id: &'static str, label: &'static str, tip: &'static str) -> gpui::Stat
 }
 
 pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
-    let (paths, live) = members(app.ui(), cx);
+    let listed = rows(app.ui(), cx);
+    let (paths, live) = members(app.ui(), &present(&listed), cx);
     overview::listing(paths, live, cx);
-    div().flex_1().min_h_0().flex().child(sidebar(app, cx)).child(centre(app, cx))
+    div().flex_1().min_h_0().flex().child(sidebar(app, cx)).child(centre(app, listed, live, cx))
 }
 
 fn side_label(text: &'static str) -> Div {
@@ -1418,15 +1480,10 @@ fn sidebar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             cx,
         )),
     };
-    side.child(kit::grow()).child(
-        div()
-            .px_3()
-            .py_3()
-            .child(kit::muted("Collections are watched live while the Overview is open. The Library is checked when shown and not watched.")),
-    )
+    side.child(kit::grow()).child(div().px_3().py_3().child(kit::muted("Collections are watched live while the Overview is open.")))
 }
 
-fn centre<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+fn centre<T: Desk>(app: &T, listed: Vec<Listed>, total: usize, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let state = &ui.repos;
     if state.page == Page::New {
@@ -1434,7 +1491,6 @@ fn centre<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
     }
     let projects = settings::memory(cx).and_then(Memory::projects);
     let collection = settings::memory(cx).and_then(|memory| shown_collection(ui, memory)).cloned();
-    let listed = rows(ui, cx);
     let picked = listed.iter().filter(|row| !row.missing && state.picked.contains(&row.path)).count();
     let title = match state.page {
         Page::Library(Some(source)) => heading(&source.section(), projects.as_deref()),
@@ -1500,13 +1556,10 @@ fn centre<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         None => "Repositories you open, star or keep in your projects folder are listed here.".to_owned(),
     };
     let footer = match &collection {
-        Some(_) => {
-            let total = settings::memory(cx).map_or(0, |memory| watched(memory, None).len());
-            (total > overview::LIVE).then(|| {
-                format!("{total} repositories are in collections. The first {} are watched live; the others are checked when shown and every 30 minutes.", overview::LIVE)
-            })
-        }
-        None => Some("The Library is checked when shown, not watched live. Add repositories to a collection to watch them.".to_owned()),
+        Some(_) => (total > overview::LIVE).then(|| {
+            format!("{total} repositories are in collections. The first {} are watched live; the others are checked when shown and every 30 minutes.", overview::LIVE)
+        }),
+        None => Some("The Library is checked each time it is shown, not watched live. Add repositories to a collection to watch them.".to_owned()),
     };
     let removing: Option<(u64, SharedString)> = collection.as_ref().map(|collection| (collection.id, collection.name.clone().into()));
     let list = if lines.is_empty() {
@@ -1618,63 +1671,107 @@ fn projects_row<T: Desk>(projects: Option<&Path>, state: &State, cx: &Context<T>
 pub(crate) fn suggestions(projects: &Path, found: &[PathBuf], linked: &[PathBuf]) -> Vec<(PathBuf, usize)> {
     let mut folders: Vec<(PathBuf, usize)> = Vec::new();
     for path in found {
-        let Ok(inner) = path.strip_prefix(projects) else { continue };
-        let mut parts = inner.components();
-        let (Some(first), Some(_)) = (parts.next(), parts.next()) else { continue };
-        let folder = projects.join(first);
-        match folders.iter_mut().find(|(known, _)| *known == folder) {
+        let Some(parent) = path.parent().filter(|parent| *parent != projects && parent.starts_with(projects)) else { continue };
+        match folders.iter_mut().find(|(known, _)| known == parent) {
             Some((_, count)) => *count += 1,
-            None => folders.push((folder, 1)),
+            None => folders.push((parent.to_owned(), 1)),
         }
     }
     folders.retain(|(folder, count)| *count >= 3 && !linked.contains(folder));
+    for (folder, count) in &mut folders {
+        *count = found.iter().filter(|path| path.starts_with(&*folder)).count();
+    }
     folders.sort();
     folders.truncate(SUGGESTED);
     folders
 }
 
-fn start_page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
-    let state = &app.ui().repos;
+pub(crate) struct Offer {
+    pub(crate) id: &'static str,
+    pub(crate) label: String,
+    pub(crate) icon: &'static str,
+    pub(crate) tip: &'static str,
+    pub(crate) enabled: bool,
+    pub(crate) action: view::Action,
+}
+
+pub(crate) fn offers(cx: &App) -> Vec<Offer> {
     let open = tabs::open_roots(cx).len();
-    let memory = settings::memory(cx);
-    let room = memory.is_none_or(|memory| memory.collections.len() < COLLECTIONS);
-    let buttons = div()
-        .flex()
-        .flex_wrap()
-        .gap_2()
-        .child(
-            kit::btn("overview-add-folder", "Add a folder…")
-                .primary()
-                .icon("folder")
-                .enabled(room)
-                .tip("Make a collection of the repositories in a folder. Ones cloned there later join it.")
-                .on(view::Action::Collections(collections::Action::FromFolder), cx),
-        )
-        .child(
-            kit::btn("overview-choose", "Choose repositories…")
-                .icon("list")
-                .tip("Tick repositories in the Library, then choose Add to collection.")
-                .on(view::Action::Repos(Action::Show(Page::Library(None))), cx),
-        )
-        .child(
-            kit::btn("overview-use-tabs", format!("Use open tabs ({open})"))
-                .icon("plus")
-                .enabled(room && open > 0)
-                .tip(if open > 0 { "Make a collection of the repositories open in tabs." } else { "Open a repository in a tab first." })
-                .on(view::Action::Collections(collections::Action::FromTabs), cx),
-        );
-    let projects = memory.and_then(Memory::projects);
-    let linked: Vec<PathBuf> = memory.map(|memory| memory.collections.iter().filter_map(Collection::folder).collect()).unwrap_or_default();
-    let suggested = match &projects {
-        Some(folder) if state.scanning() => div().child(kit::muted(format!("Looking for repositories in {}…", folder_name(folder)))),
-        Some(folder) => {
-            let found = suggestions(folder, &state.found, &linked);
-            let mut list = div().flex().flex_col().gap_1().child(kit::label(format!("Suggested from {}", folder_name(folder))));
+    let room = settings::memory(cx).is_none_or(|memory| memory.collections.len() < COLLECTIONS);
+    vec![
+        Offer {
+            id: "overview-add-folder",
+            label: "Add a folder…".to_owned(),
+            icon: "folder",
+            tip: "Make a collection of the repositories in a folder. Ones cloned there later join it.",
+            enabled: room,
+            action: view::Action::Collections(collections::Action::FromFolder),
+        },
+        Offer {
+            id: "overview-choose",
+            label: "Choose repositories…".to_owned(),
+            icon: "list",
+            tip: "Tick repositories in the Library, then choose Add to collection.",
+            enabled: true,
+            action: view::Action::Repos(Action::Show(Page::Library(None))),
+        },
+        Offer {
+            id: "overview-use-tabs",
+            label: format!("Use open tabs ({open})"),
+            icon: "plus",
+            tip: if open > 0 { "Make a collection of the repositories open in tabs." } else { "Open a repository in a tab first." },
+            enabled: room && open > 0,
+            action: view::Action::Collections(collections::Action::FromTabs),
+        },
+    ]
+}
+
+pub(crate) fn suggested(ui: &Ui, cx: &App) -> Option<Vec<(PathBuf, usize, Offer)>> {
+    let memory = settings::memory(cx)?;
+    let projects = memory.projects()?;
+    if ui.repos.scanning() {
+        return None;
+    }
+    let room = memory.collections.len() < COLLECTIONS;
+    let linked: Vec<PathBuf> = memory.collections.iter().filter_map(Collection::folder).collect();
+    let found = suggestions(&projects, &ui.repos.found, &linked);
+    Some(
+        found
+            .into_iter()
+            .map(|(path, count)| {
+                let add = Offer {
+                    id: "overview-suggest-add",
+                    label: "Add".to_owned(),
+                    icon: "plus",
+                    tip: "Make a collection linked to this folder. Repositories cloned there later join it.",
+                    enabled: room,
+                    action: view::Action::Collections(collections::Action::FolderChosen(path.clone())),
+                };
+                (path, count, add)
+            })
+            .collect(),
+    )
+}
+
+fn start_page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+    let ui = app.ui();
+    let mut buttons = div().flex().flex_wrap().gap_2();
+    for (index, offer) in offers(cx).into_iter().enumerate() {
+        let button = kit::btn(offer.id, offer.label).icon(offer.icon).enabled(offer.enabled).tip(offer.tip);
+        let button = if index == 0 { button.primary() } else { button };
+        buttons = buttons.child(button.on(offer.action, cx));
+    }
+    let projects = settings::memory(cx).and_then(Memory::projects);
+    let suggested = match (&projects, suggested(ui, cx)) {
+        (Some(folder), None) => div().child(kit::muted(format!("Looking for repositories in {}…", folder_name(folder)))),
+        (Some(folder), Some(found)) => {
+            let homely = Some(collections::homely(folder)).filter(|homely| homely.chars().count() <= 40).unwrap_or_else(|| folder_name(folder));
+            let mut list = div().flex().flex_col().gap_1().child(kit::label(format!("Folders in {homely} with several repositories")));
             if found.is_empty() {
-                list = list.child(kit::muted(format!("No folder in {} holds three or more repositories yet.", folder_name(folder))));
+                list = list.child(kit::muted(format!("No folder in {homely} holds three or more repositories yet.")));
             }
-            for (index, (path, count)) in found.into_iter().enumerate() {
-                let tip = format!("{}: a collection linked to this folder. Repositories cloned there later join it.", collections::homely(&path));
+            for (index, (path, count, add)) in found.into_iter().enumerate() {
+                let tip = format!("{}: {}", collections::homely(&path), add.tip);
                 list = list.child(
                     div()
                         .id(("overview-suggested", index))
@@ -1691,18 +1788,12 @@ fn start_page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                         .child(kit::icon("folder").size(px(13.)).text_color(rgb(palette().accent)))
                         .child(div().flex_1().min_w_0().flex().child(kit::fit(folder_name(&path)).weight(FontWeight::MEDIUM).grow()))
                         .child(kit::muted(repositories(count)))
-                        .child(
-                            kit::btn(("overview-suggest-add", index), "Add")
-                                .small()
-                                .icon("plus")
-                                .enabled(room)
-                                .on(view::Action::Collections(collections::Action::FolderChosen(path)), cx),
-                        ),
+                        .child(kit::btn((add.id, index), add.label).small().icon(add.icon).enabled(add.enabled).on(add.action, cx)),
                 );
             }
             list
         }
-        None => div()
+        (None, _) => div()
             .flex()
             .items_center()
             .gap_2()
@@ -1716,6 +1807,7 @@ fn start_page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .flex()
         .flex_col()
         .gap_3()
+        .child(kit::icon("grid").size(px(28.)).text_color(rgb(palette().text_3)))
         .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("Watch the repositories you work on together"))
         .child(div().text_color(rgb(palette().text_2)).child(
             "A collection keeps a set of repositories in view: the branch each is on, how far it is ahead or behind, and what has changed, kept up to date while the Overview is open.",
@@ -2138,6 +2230,42 @@ mod tests {
     }
 
     #[test]
+    fn each_library_source_lists_all_of_its_repositories_and_everything_lists_each_once() {
+        let mut memory = Memory::default();
+        memory.add_recent(Path::new("/p/a"), 1);
+        memory.add_recent(Path::new("/p/b"), 2);
+        memory.set_favourite(Path::new("/p/b"), true);
+        let found = [PathBuf::from("/p/a"), PathBuf::from("/p/b"), PathBuf::from("/p/c")];
+        let shown = |source: Option<Source>| -> Vec<(String, Section)> {
+            let rows = match source {
+                Some(source) => sourced(&memory, source, &found, &[], |_| true),
+                None => listed(&memory, &found, &[], |_| true),
+            };
+            rows.into_iter().map(|row| (row.path.display().to_string(), row.section)).collect()
+        };
+        let recent: Vec<String> = memory.recents.iter().map(|recent| recent.path().display().to_string()).collect();
+        assert_eq!(shown(Some(Source::Favourites)), [("/p/b".to_owned(), Section::Favourites)]);
+        assert_eq!(shown(Some(Source::Recent)).into_iter().map(|(path, _)| path).collect::<Vec<_>>(), recent);
+        assert!(shown(Some(Source::Recent)).iter().all(|(_, section)| *section == Section::Recent));
+        assert_eq!(
+            shown(Some(Source::Projects)),
+            [("/p/a".to_owned(), Section::Projects), ("/p/b".to_owned(), Section::Projects), ("/p/c".to_owned(), Section::Projects)]
+        );
+        assert_eq!(shown(None).len(), 3);
+        assert_eq!((memory.favourites().len(), memory.recents.len(), found.len()), (1, 2, 3));
+    }
+
+    #[test]
+    fn a_long_collection_name_is_shortened_on_the_picker() {
+        assert_eq!(capped("Cedar platform"), "Cedar platform");
+        assert_eq!(capped("Payments and settlement services"), "Payments and set…");
+        assert_eq!(capped("Sixteen letters!"), "Sixteen letters!");
+        assert_eq!(capped("Seventeen letters"), "Seventeen letter…");
+        assert_eq!(counted("Fetch", 0), "Fetch");
+        assert_eq!(counted("Pull", 3), "Pull 3");
+    }
+
+    #[test]
     fn every_collection_is_watched_once_and_the_shown_one_leads_only_past_the_live_limit() {
         let mut memory = Memory::default();
         let first = collections::make(&mut memory.collections, 1, "Grove", None, &[PathBuf::from("/a"), PathBuf::from("/b")]).unwrap();
@@ -2152,19 +2280,46 @@ mod tests {
         assert_eq!(led.len(), overview::LIVE + 3);
         assert_eq!(watched(&memory, Some(third))[0], crowd[0]);
         assert_eq!(watched(&memory, None)[..3], few);
+
+        let mut memory = Memory::default();
+        let wide: Vec<PathBuf> = (0..40).map(|number| PathBuf::from(format!("/r{number:02}"))).collect();
+        let a = collections::make(&mut memory.collections, 1, "Wide", None, &wide).unwrap();
+        let b = collections::make(&mut memory.collections, 2, "Narrow", None, &wide[10..]).unwrap();
+        assert_eq!(watched(&memory, Some(a)), wide);
+        assert_eq!(watched(&memory, Some(b)), wide);
     }
 
     #[test]
     fn folders_holding_three_or_more_repositories_are_suggested_unless_linked() {
         let projects = Path::new("/p");
-        let found: Vec<PathBuf> =
-            ["/p/Alder", "/p/team/a", "/p/team/b", "/p/team/deep/c", "/p/pair/a", "/p/pair/b", "/p/linked/a", "/p/linked/b", "/p/linked/c", "/q/x/a"]
-                .iter()
-                .map(PathBuf::from)
-                .collect();
+        let found: Vec<PathBuf> = [
+            "/p/Alder",
+            "/p/Birch",
+            "/p/Cedar",
+            "/p/team/a",
+            "/p/team/b",
+            "/p/team/c",
+            "/p/team/deep/d",
+            "/p/work/acme/a",
+            "/p/work/acme/b",
+            "/p/work/acme/c",
+            "/p/work/side/x",
+            "/p/pair/a",
+            "/p/pair/b",
+            "/p/linked/a",
+            "/p/linked/b",
+            "/p/linked/c",
+            "/q/x/a",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
         let linked = [PathBuf::from("/p/linked")];
-        assert_eq!(suggestions(projects, &found, &linked), [(PathBuf::from("/p/team"), 3)]);
-        assert_eq!(suggestions(projects, &found, &[]), [(PathBuf::from("/p/linked"), 3), (PathBuf::from("/p/team"), 3)]);
+        assert_eq!(suggestions(projects, &found, &linked), [(PathBuf::from("/p/team"), 4), (PathBuf::from("/p/work/acme"), 3)]);
+        assert_eq!(
+            suggestions(projects, &found, &[]),
+            [(PathBuf::from("/p/linked"), 3), (PathBuf::from("/p/team"), 4), (PathBuf::from("/p/work/acme"), 3)]
+        );
     }
 
     #[test]

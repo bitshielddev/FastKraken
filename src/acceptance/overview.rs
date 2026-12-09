@@ -79,7 +79,7 @@ fn tally(model: &Overview, path: &Path) -> Tally {
 }
 
 pub(super) fn stopped(model: &Overview) -> bool {
-    !model.cache().running() && model.watched().is_empty() && !model.armed() && !model.listening()
+    !model.cache().running() && model.watched().is_empty() && !model.armed() && !model.listening() && model.cache().limiter().running() == 0
 }
 
 fn burst(folder: &Path, name: &str) -> Result<()> {
