@@ -36,6 +36,8 @@ pub(crate) struct Collection {
     pub(crate) paths: Vec<Vec<u8>>,
     #[serde(deserialize_with = "storage::lenient_list")]
     pub(crate) hidden: Vec<Vec<u8>>,
+    #[serde(deserialize_with = "storage::lenient_list", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) top: Vec<Vec<u8>>,
 }
 
 fn bytes(path: &Path) -> Vec<u8> {
@@ -57,6 +59,27 @@ impl Collection {
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
         self.paths.contains(&bytes(path))
+    }
+
+    pub(crate) fn kept(&self) -> Vec<PathBuf> {
+        self.top.iter().map(|bytes| path_of(bytes)).collect()
+    }
+
+    pub(crate) fn keeps(&self, path: &Path) -> bool {
+        self.top.contains(&bytes(path))
+    }
+
+    pub(crate) fn keep(&mut self, path: &Path, on: bool) -> bool {
+        let path = bytes(path);
+        if on == self.top.contains(&path) || (on && !self.paths.contains(&path)) {
+            return false;
+        }
+        if on {
+            self.top.push(path);
+        } else {
+            self.top.retain(|kept| *kept != path);
+        }
+        true
     }
 
     pub(crate) fn full(&self) -> bool {
@@ -92,6 +115,7 @@ impl Collection {
         if self.paths.len() == before {
             return false;
         }
+        self.top.retain(|kept| *kept != gone);
         if self.folder().is_some_and(|folder| path.starts_with(folder)) && !self.hidden.contains(&gone) {
             self.hidden.push(gone);
             let excess = self.hidden.len().saturating_sub(HIDDEN);
@@ -116,6 +140,8 @@ impl Collection {
             !path.starts_with(&folder) || found.contains(&path) || exists(&path)
         });
         let left = before - self.paths.len();
+        let members = self.paths.clone();
+        self.top.retain(|kept| members.contains(kept));
         self.hidden.retain(|hidden| exists(&path_of(hidden)));
         let mut joined = 0;
         for path in found {
@@ -144,7 +170,7 @@ pub(crate) fn find(list: &[Collection], id: u64) -> Option<&Collection> {
     list.iter().find(|collection| collection.id == id)
 }
 
-fn find_mut(list: &mut [Collection], id: u64) -> Option<&mut Collection> {
+pub(crate) fn find_mut(list: &mut [Collection], id: u64) -> Option<&mut Collection> {
     list.iter_mut().find(|collection| collection.id == id)
 }
 
@@ -248,6 +274,7 @@ pub(crate) fn sanitized(list: Vec<Collection>) -> Vec<Collection> {
         collection.folder = collection.folder.filter(|folder| !folder.is_empty());
         collection.paths = unique(collection.paths, MEMBERS);
         let members = collection.paths.clone();
+        collection.top = unique(collection.top.into_iter().filter(|kept| members.contains(kept)).collect(), MEMBERS);
         collection.hidden = unique(collection.hidden.into_iter().filter(|hidden| !members.contains(hidden)).collect(), HIDDEN);
         kept.push(collection);
     }
@@ -288,6 +315,7 @@ fn merged_entry(before: Option<&Value>, ours: &Value, theirs: &Value) -> Value {
         let value = match key.as_str() {
             "paths" => merged_list(earlier, value, theirs.get(key), MEMBERS),
             "hidden" => merged_list(earlier, value, theirs.get(key), HIDDEN),
+            "top" => merged_list(earlier, value, theirs.get(key), MEMBERS),
             _ if earlier == Some(value) => theirs.get(key).unwrap_or(value).clone(),
             _ => value.clone(),
         };
@@ -559,6 +587,10 @@ fn ticked_rows(ui: &Ui, cx: &App) -> Vec<Entry> {
 }
 
 pub(crate) fn extend_menu(ui: &Ui, target: &Target, cx: &App, entries: &mut Vec<Entry>) {
+    if let Target::Row(path) = target {
+        entries.splice(0..0, repos::row_menu(ui, path, cx));
+        return;
+    }
     if *target == Target::Ticked {
         let rows = ticked_rows(ui, cx);
         entries.splice(0..0, rows);
@@ -817,6 +849,7 @@ pub(crate) enum Action {
     NewFor(Option<usize>),
     AddTo(u64, Option<usize>),
     AddTicked(u64),
+    AddPath(u64, PathBuf),
     Remove(u64, PathBuf),
     PutBack(u64, usize, PathBuf),
     Rename(u64),
@@ -853,6 +886,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         },
         Action::AddTo(id, at) => add_to(tab, id, at, cx),
         Action::AddTicked(id) => add_ticked(tab, id, cx),
+        Action::AddPath(id, path) => add_path(tab, id, path, cx),
         Action::Remove(id, path) => remove(tab, id, path, cx),
         Action::PutBack(id, at, path) => {
             let mut put = Err("That collection no longer exists".to_owned());
@@ -976,6 +1010,10 @@ fn add_to(tab: &mut Tab, id: u64, at: Option<usize>, cx: &mut Context<Tab>) {
         tab.refuse("That tab has no repository open".to_owned(), cx);
         return;
     };
+    add_path(tab, id, path, cx);
+}
+
+fn add_path(tab: &mut Tab, id: u64, path: PathBuf, cx: &mut Context<Tab>) {
     let mut added = Err("That collection no longer exists".to_owned());
     Memory::update(cx, |memory| {
         if let Some(collection) = find_mut(&mut memory.collections, id) {
@@ -1411,5 +1449,33 @@ mod tests {
         cedar.link(Some(Path::new("/d")));
         assert!(cedar.hidden.is_empty());
         assert_eq!(cedar.folder(), Some(PathBuf::from("/d")));
+    }
+
+    #[test]
+    fn rows_kept_at_the_top_leave_with_their_repository_and_merge_like_members() {
+        let mut collection = Collection { id: 4, name: "Ridge".into(), ..Collection::default() };
+        let (a, b) = (Path::new("/r/a"), Path::new("/r/b"));
+        collection.add(a).unwrap();
+        collection.add(b).unwrap();
+        assert!(!collection.keep(Path::new("/r/z"), true));
+        assert!(collection.keep(b, true) && !collection.keep(b, true));
+        assert_eq!(collection.kept(), [b.to_path_buf()]);
+        assert!(collection.keeps(b) && !collection.keeps(a));
+        collection.remove(b);
+        assert!(collection.kept().is_empty());
+        collection.add(b).unwrap();
+        collection.keep(a, true);
+        let before = serde_json::to_value(vec![collection.clone()]).unwrap();
+        let mut ours = collection.clone();
+        ours.keep(b, true);
+        let mut theirs = collection.clone();
+        theirs.keep(a, false);
+        let merged = merged(&serde_json::to_value(vec![ours]).unwrap(), Some(&before), &serde_json::to_value(vec![theirs]).unwrap());
+        let merged: Vec<Collection> = serde_json::from_value(merged).unwrap();
+        assert_eq!(merged[0].kept(), [b.to_path_buf()]);
+        let plain = serde_json::to_value(Collection { id: 5, name: "Plain".into(), ..Collection::default() }).unwrap();
+        assert!(plain.get("top").is_none());
+        let loaded = sanitized(vec![Collection { id: 6, name: "Odd".into(), paths: vec![b"/r/a".to_vec()], top: vec![b"/r/a".to_vec(), b"/r/x".to_vec()], ..Collection::default() }]);
+        assert_eq!(loaded[0].kept(), [a.to_path_buf()]);
     }
 }

@@ -278,8 +278,10 @@ impl Replay<'_> {
         self.key("ctrl-cmd-o")?;
         self.arranged("the Overview in front", (5, 0), tabs::is_overview).await?;
         self.action(Action::Repos(repos::Action::Unfocus))?;
+        let listed = self.tab.read_with(self.cx, |tab, cx| {
+            repos::table::shown(&tab.ui, cx).lines.iter().find_map(repos::table::Line::row).map(|row| row.row.path.clone())
+        })?;
         self.key("down")?;
-        let listed = self.tab.read_with(self.cx, |tab, cx| repos::rows(&tab.ui, cx).first().map(|row| row.path.clone()))?;
         let focus = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.focus().map(Path::to_path_buf))?;
         if listed.is_none() || focus != listed {
             return Err(format!("The down arrow focused {focus:?}, not the first row {listed:?}").into());
@@ -574,7 +576,7 @@ impl Replay<'_> {
         let forgotten = ghost.clone();
         self.cx.update(move |cx| Memory::update(cx, |memory| memory.remove_recent(&forgotten)))?;
         self.pass();
-        Ok(())
+        self.overview_table(base).await
     }
 }
 

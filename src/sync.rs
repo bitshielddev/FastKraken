@@ -771,6 +771,10 @@ pub(crate) fn fast_forward_checked_out(repo: &Repository, branch: &str, head: &s
     backend::fast_forward_checked_out(repo, branch, head)
 }
 
+pub(crate) fn push_checked_out(repo: &Repository, branch: &str, head: &str) -> Result<String, String> {
+    backend::push(repo, branch, head).map(|(said, _)| said).map_err(String::from)
+}
+
 pub(crate) fn fetch_remote(tab: &mut Tab, name: String, cx: &mut Context<Tab>) {
     if crate::remotes::validate_name(&name).is_err() {
         tab.error(format!("Fetch Failed — {name} is not a remote FastKraken can fetch."), cx);

@@ -47,6 +47,7 @@ pub(crate) enum Target {
     Ticked,
     Picker,
     Projects,
+    Row(PathBuf),
 }
 
 impl Target {

@@ -912,7 +912,7 @@ impl Ui {
             cloning: crate::clone::State::new(cx),
             init: crate::init::State::new(cx),
             start: crate::start::State::new(cx),
-            repos: Default::default(),
+            repos: crate::repos::State::new(cx),
             preferences: crate::preferences::State::new(cx),
             identity: crate::identity::State::new(cx),
             autofetch: Default::default(),
@@ -1352,6 +1352,7 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("enter", ChooseSearchResult, Some("HistorySearch > CommitField")),
         KeyBinding::new("shift-enter", PreviousSearchResult, Some("HistorySearch > CommitField")),
         KeyBinding::new("enter", ActivateControl, Some("DeskButton")),
+        KeyBinding::new("ctrl-cmd-o", crate::tabs::ShowPinned, Some("WindowMenu")),
         KeyBinding::new("space", ActivateControl, Some("DeskButton")),
     ]);
     cx.bind_keys(crate::commands::bindings());
@@ -3342,6 +3343,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Prompt(crate::prompt::Action::Next), w, cx);
             } else if app.ui().modal_open() {
                 trap(app.ui(), true, w, cx);
+            } else if crate::repos::managing(app.ui()) && app.ui().focus.is_focused(w) && app.ui().repos.focus().is_some() {
+                w.focus(&app.ui().repos.panel);
             } else {
                 w.focus_next();
             }
@@ -3391,6 +3394,13 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::FileList(crate::file_list::Action::CloseFilter(panel)), w, cx);
             } else if ui.browse.filter.focus_handle(cx).is_focused(w) && !ui.prompt.open() && ui.menu.is_none() {
                 app.dispatch(Action::Browse(crate::browse::Action::ClearFilter), w, cx);
+            } else if crate::repos::managing(ui) && ui.repos.filter.focus_handle(cx).is_focused(w) && !ui.prompt.open() && ui.menu.is_none() {
+                if ui.repos.filter.read(cx).text().is_empty() {
+                    focus(ui, w);
+                    app.dispatch(Action::Repos(crate::repos::Action::Overlay(false)), w, cx);
+                } else {
+                    app.dispatch(Action::Repos(crate::repos::Action::ClearFilter), w, cx);
+                }
             } else if ui.prompt.open() {
                 app.dispatch(Action::Prompt(crate::prompt::Action::Cancel), w, cx);
             } else if ui.palette.open() {
@@ -3445,8 +3455,14 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Conflict(crate::conflict::Action::Close), w, cx);
             } else if ui.search.open() {
                 app.dispatch(Action::Search(crate::search::Action::Close), w, cx);
+            } else if crate::repos::managing(ui) && ui.repos.panel.is_focused(w) {
+                focus(ui, w);
             } else if crate::repos::managing(ui) && !ui.repos.picked().is_empty() {
                 app.dispatch(Action::Repos(crate::repos::Action::PickNone), w, cx);
+            } else if crate::repos::managing(ui) && crate::repos::filtered(ui, cx) {
+                app.dispatch(Action::Repos(crate::repos::Action::ClearFilter), w, cx);
+            } else if crate::repos::managing(ui) && ui.repos.overlay() {
+                app.dispatch(Action::Repos(crate::repos::Action::Overlay(false)), w, cx);
             } else if crate::repos::managing(ui) && ui.repos.focus().is_some() {
                 app.dispatch(Action::Repos(crate::repos::Action::Unfocus), w, cx);
             } else if crate::start::clear_filter(ui, cx) {
@@ -3495,7 +3511,7 @@ pub fn render<T: Desk>(
             )
             .child(kit::muted(path))
     } else if !open && ui.repos.open {
-        crate::repos::page(app, cx)
+        crate::repos::page(app, unzoomed(window.viewport_size().width), cx)
     } else if !open {
         crate::start::screen(app, cx)
     } else {

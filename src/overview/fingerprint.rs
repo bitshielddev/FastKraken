@@ -46,7 +46,7 @@ fn inside(name: &str) -> Option<&Path> {
     (!name.is_empty() && path.components().all(|part| matches!(part, Component::Normal(_)))).then_some(path)
 }
 
-fn target(head: &[u8]) -> Option<String> {
+pub(crate) fn target(head: &[u8]) -> Option<String> {
     head.strip_prefix(b"ref: ").map(|target| String::from_utf8_lossy(target).trim().to_owned())
 }
 
@@ -104,6 +104,20 @@ fn section(line: &str) -> Option<(String, Option<String>)> {
     })
 }
 
+pub(crate) fn remotes(config: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in config.lines() {
+        if let Some((name, Some(remote))) = section(line)
+            && name == "remote"
+            && !remote.is_empty()
+            && !found.contains(&remote)
+        {
+            found.push(remote);
+        }
+    }
+    found
+}
+
 pub(crate) fn configured(config: &str, branch: &str) -> Option<String> {
     let mut within = false;
     let (mut remote, mut merge) = (None, None);
@@ -154,6 +168,10 @@ impl Fingerprint {
         self.upstream = upstream.map(str::to_owned);
         self.tracked = stamps(upstream_paths(repo.common_dir(), upstream));
         self
+    }
+
+    pub(crate) fn activity(&self) -> Option<i64> {
+        self.refs.iter().take(1).chain(self.rest.iter().take(1 + MARKERS.len())).flatten().map(|stamp| stamp.seconds).max()
     }
 
     pub(crate) fn pointing(&self) -> u64 {

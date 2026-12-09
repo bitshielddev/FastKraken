@@ -381,6 +381,7 @@ pub(crate) struct Shown {
     pub(crate) asking: bool,
     pub(crate) stale: bool,
     pub(crate) pinned: bool,
+    pub(crate) needs: Option<(usize, bool)>,
 }
 
 pub(crate) struct Strip {
@@ -474,9 +475,17 @@ impl Shown {
             busy: !open.settled() || open.ui.repos.running(),
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
+            needs: pinned.then(|| needs(cx)).flatten(),
             pinned,
         }
     }
+}
+
+fn needs(cx: &App) -> Option<(usize, bool)> {
+    let memory = crate::settings::memory(cx)?;
+    let model = crate::overview::shared(cx)?;
+    let paths = crate::repos::watched(memory, None);
+    Some(model.read(cx).needs(&paths)).filter(|(count, _)| *count > 0)
 }
 
 pub(crate) fn stepped(front: usize, len: usize, by: isize) -> usize {
@@ -1111,6 +1120,7 @@ impl Workspace {
             } else {
                 tab.update(cx, |tab, cx| {
                     if std::mem::replace(&mut tab.front, false) && is_overview(tab) {
+                        crate::overview::hide(cx);
                         crate::repos::relist(tab, cx);
                     }
                 });
@@ -1169,7 +1179,15 @@ impl Workspace {
                 Some((tab.repo.as_ref()?.root.clone(), tab.name.clone()?))
             })
             .collect();
-        let front = self.front().read(cx).repo.as_ref().map(|repo| repo.root.clone());
+        let front = match self.front().read(cx) {
+            shown if is_overview(shown) => self
+                .before
+                .and_then(|id| self.position(id))
+                .and_then(|index| self.tabs.get(index))
+                .and_then(|tab| tab.read(cx).repo.as_ref().map(|repo| repo.root.clone()))
+                .or_else(|| self.saved.as_ref().and_then(|saved| saved.1.clone()).filter(|root| roots.contains(root))),
+            shown => shown.repo.as_ref().map(|repo| repo.root.clone()),
+        };
         let pinned = self.tabs.first().map(|tab| tab.read(cx)).filter(|tab| is_overview(tab)).map(|tab| tab.ui.repos.page().pinned(self.front == 0));
         let session = (roots, front, named, pinned);
         if self.saved.as_ref() != Some(&session) {
@@ -1314,7 +1332,10 @@ fn pinned_button<T: Desk>(shown: &Shown, front: bool, cx: &mut Context<T>) -> im
         .when(!front, |d| d.border_color(kit::clear()).text_color(rgb(palette().text_2)).hover(|s| s.bg(rgb(palette().hover))))
         .focusable()
         .focus(if front { kit::ring } else { kit::ring_clear })
-        .tooltip(kit::tip(format!("Overview: {} (⌃⌘O)", shown.title)))
+        .tooltip(kit::tip(match shown.needs {
+            Some((count, _)) => format!("Overview: {} (⌃⌘O)\n{}", shown.title, crate::repos::needing(count)),
+            None => format!("Overview: {} (⌃⌘O)", shown.title),
+        }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |app, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             let menu = view::Menu::Object { target: Target::Tab(0), at: event.position };
@@ -1331,6 +1352,24 @@ fn pinned_button<T: Desk>(shown: &Shown, front: bool, cx: &mut Context<T>) -> im
                 .when(front, |d| d.font_weight(FontWeight::MEDIUM))
                 .child(shown.title.clone()),
         )
+        .children(shown.needs.map(|(count, unseen)| {
+            let (fill, ink) = if unseen { (palette().accent_fill, palette().accent_ink) } else { (palette().raised, palette().text_3) };
+            div()
+                .id("tab-overview-needs")
+                .flex_shrink_0()
+                .min_w(px(16.))
+                .h(px(16.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(rgb(fill))
+                .text_size(px(TEXT_TINY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ink))
+                .child(count.to_string())
+        }))
         .children(mark);
     kit::pressable(control, view::Action::Tabs(Action::Show(0)), cx)
 }

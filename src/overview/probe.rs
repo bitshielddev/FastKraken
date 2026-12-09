@@ -67,6 +67,8 @@ pub(crate) struct Summary {
     pub(crate) upstream: Option<String>,
     pub(crate) sync: Option<(usize, usize)>,
     pub(crate) stashes: usize,
+    pub(crate) stashed: Option<i64>,
+    pub(crate) unpublished: bool,
     pub(crate) changes: Changes,
     pub(crate) operation: Option<Operation>,
     pub(crate) commits: Vec<Recent>,
@@ -117,10 +119,43 @@ pub(crate) fn parse(output: &[u8]) -> Result<Summary> {
         upstream: status.upstream,
         sync,
         stashes,
+        stashed: None,
+        unpublished: false,
         changes,
         operation: None,
         commits: Vec::new(),
     })
+}
+
+pub(crate) fn oldest_stash(common_dir: &Path) -> Option<i64> {
+    let mut head = [0; 1024];
+    let mut file = std::fs::File::open(common_dir.join("logs/refs/stash")).ok()?;
+    let read = file.read(&mut head).ok()?;
+    let line = head[..read].split(|&b| b == b'\n').next()?;
+    let identity = line.split(|&b| b == b'\t').next()?;
+    let identity = String::from_utf8_lossy(identity);
+    let mut fields = identity.split_whitespace().rev();
+    let _zone = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn unpublished(repo: &Repository, summary: &Summary) -> bool {
+    let Place::Branch(name) = &summary.place else { return false };
+    if summary.upstream.is_some() || summary.head.is_none() {
+        return false;
+    }
+    let Ok(config) = std::fs::read(repo.common_dir().join("config")) else { return false };
+    let remotes = super::fingerprint::remotes(&String::from_utf8_lossy(&config));
+    let Some(remote) = remotes.iter().find(|remote| *remote == "origin").or(remotes.first()) else { return false };
+    let prefix = format!("refs/remotes/{remote}/");
+    let default = std::fs::read(repo.common_dir().join("refs/remotes").join(remote).join("HEAD"))
+        .ok()
+        .and_then(|head| super::fingerprint::target(&head))
+        .and_then(|target| target.strip_prefix(&prefix).map(str::to_owned));
+    match default {
+        Some(default) => *name != default,
+        None => !["main", "master"].contains(&name.as_str()),
+    }
 }
 
 fn operation(git_dir: &Path, conflicted: bool) -> Result<Option<Operation>> {
@@ -230,6 +265,8 @@ pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadlin
             summary.place = Place::Detached(tag.clone());
         }
     }
+    summary.stashed = if summary.stashes > 0 { oldest_stash(repo.common_dir()) } else { None };
+    summary.unpublished = unpublished(repo, &summary);
     let counted = count && summary.upstream.is_some();
     Ok(Probed { summary, processes, took, counted })
 }
@@ -288,6 +325,32 @@ mod tests {
 
     fn records(entries: &[&[u8]]) -> Vec<u8> {
         entries.iter().flat_map(|entry| entry.iter().copied().chain([0])).collect()
+    }
+
+    #[test]
+    fn the_oldest_stash_time_and_an_unpublished_branch_are_read_without_asking_git() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "Lay out the trail map"]);
+        let main = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
+        assert!(main.stashed.is_none() && !main.unpublished);
+        f.git(&["remote", "add", "origin", "https://example.invalid/trail.git"]);
+        f.git(&["switch", "-qc", "ridge"]);
+        fs::write(f.dir.join("camp.txt"), "camp\n").unwrap();
+        f.git(&["add", "camp.txt"]);
+        f.git(&["stash", "push", "-q", "-m", "Camp aside"]);
+        let log = f.dir.join(".git/logs/refs/stash");
+        let line = fs::read_to_string(&log).unwrap();
+        let (head, message) = line.split_once('\t').unwrap();
+        let mut fields: Vec<&str> = head.split(' ').collect();
+        let at = fields.len() - 2;
+        fields[at] = "1700000000";
+        fs::write(&log, format!("{}\t{message}", fields.join(" "))).unwrap();
+        let ridge = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
+        assert_eq!((ridge.stashes, ridge.stashed, ridge.unpublished), (1, Some(1_700_000_000), true));
+        f.git(&["switch", "-q", "main"]);
+        let back = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
+        assert!(!back.unpublished);
+        assert_eq!(oldest_stash(Path::new("/nowhere")), None);
     }
 
     #[test]

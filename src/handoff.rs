@@ -190,7 +190,7 @@ pub(crate) fn open_url(cx: &mut gpui::App, url: &str) {
     cx.open_url(url);
 }
 
-fn reveal(cx: &mut gpui::App, path: &Path) {
+pub(crate) fn reveal(cx: &mut gpui::App, path: &Path) {
     if crate::tools::standing_in() {
         crate::tools::record(vec!["reveal".into(), path.to_string_lossy().into_owned()]);
         return;

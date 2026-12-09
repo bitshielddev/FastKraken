@@ -1,6 +1,7 @@
 pub(crate) mod fingerprint;
 pub(crate) mod pace;
 pub(crate) mod probe;
+pub(crate) mod rank;
 pub(crate) mod watcher;
 
 use crate::{operation::Kind, repository::Repository};
@@ -9,6 +10,7 @@ use gpui::{App, AppContext, Context, Entity, Global, Subscription, Task, WeakEnt
 pub(crate) use pace::{Index, Pace};
 use pace::{Health, TREE};
 pub(crate) use probe::{Operation, Place, Summary};
+pub(crate) use rank::{Attention, Condition, Section, Verdict};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
@@ -62,6 +64,8 @@ pub(crate) struct Record {
     pub(crate) turn: u64,
     pub(crate) live: bool,
     pub(crate) health: Health,
+    pub(crate) activity: Option<i64>,
+    pub(crate) attention: Attention,
     repo: Option<Repository>,
     fingerprint: Option<Fingerprint>,
     pointing: Option<u64>,
@@ -93,6 +97,21 @@ impl Record {
         match &self.state {
             Some(State::Ready(summary)) => Some(summary),
             _ => None,
+        }
+    }
+
+    fn confirming(&self, pace: &Pace) -> Option<Instant> {
+        if self.work & CHECK != 0 || !matches!(self.state, Some(State::Ready(_) | State::Missing)) {
+            return None;
+        }
+        self.attention.pending(pace.confirm)
+    }
+
+    pub(crate) fn slow(&self) -> Option<&'static str> {
+        match self.health.index {
+            Index::Untracked => Some("Status is slow here: untracked files are counted every 10 minutes"),
+            Index::Trial | Index::Stale | Index::Refreshed => Some("Status is slow here: the index is being refreshed"),
+            Index::Normal => None,
         }
     }
 
@@ -200,6 +219,7 @@ struct Checked {
     untracked: bool,
     pointing: Option<u64>,
     entries: Option<u32>,
+    activity: Option<i64>,
 }
 
 enum Work {
@@ -250,6 +270,7 @@ fn check(path: &Path, known: Known, deadline: Instant, open: impl FnOnce(&Path) 
     };
     let before = Fingerprint::read(&repo, hint.as_deref());
     checked.fetched = crate::autofetch::fetched_at(&repo);
+    checked.activity = before.activity();
     let seen = known.fingerprint.as_ref();
     if !known.probe && (known.summary.is_some() || known.failed) && seen == Some(&before) {
         checked.fingerprint = Some(before);
@@ -293,6 +314,7 @@ pub(crate) struct Cache {
     live: usize,
     boundary: usize,
     visible: HashSet<PathBuf>,
+    glancing: HashSet<PathBuf>,
     queue: BTreeSet<(Urgency, u64, PathBuf)>,
     limiter: Limiter,
     running: bool,
@@ -348,7 +370,9 @@ impl Cache {
         self.running = false;
         self.queue.clear();
         self.visible.clear();
+        self.glancing.clear();
         for record in self.records.values_mut() {
+            record.attention.unview();
             record.queued = None;
             record.work = 0;
             record.urgent = false;
@@ -433,12 +457,42 @@ impl Cache {
     }
 
     fn glance(&mut self, paths: &[PathBuf], now: Instant, pace: &Pace) {
+        self.glancing.clear();
         for path in paths {
+            if !self.records.get(path).is_some_and(|record| record.listed && !record.live) {
+                continue;
+            }
+            self.glancing.insert(path.clone());
+            self.want(path, CHECK);
+        }
+        let shown: Vec<PathBuf> = self.visible.iter().cloned().collect();
+        self.glanced(&shown, now, pace);
+    }
+
+    fn glanced(&mut self, paths: &[PathBuf], now: Instant, pace: &Pace) {
+        for path in paths {
+            if !self.glancing.remove(path) {
+                continue;
+            }
             let Some(record) = self.records.get_mut(path).filter(|record| record.listed && !record.live) else { continue };
             if record.probed.is_none_or(|at| now.saturating_duration_since(at) >= pace.lapse) {
                 record.probe = true;
+                self.want(path, CHECK);
             }
-            self.want(path, CHECK);
+        }
+    }
+
+    fn viewing(&mut self, paths: &[PathBuf], now: Instant, active: bool) {
+        if !active {
+            for record in self.records.values_mut() {
+                record.attention.unview();
+            }
+            return;
+        }
+        for path in paths {
+            if let Some(record) = self.records.get_mut(path) {
+                record.attention.view(now);
+            }
         }
     }
 
@@ -602,12 +656,15 @@ impl Cache {
             record.repo = checked.repo;
             record.fingerprint = checked.fingerprint;
             record.fetched = checked.fetched;
+            record.activity = checked.activity.or(record.activity);
             if let Some(state) = checked.state {
                 if !matches!(state, State::Ready(_)) {
                     record.health.failed();
                 }
                 record.state = Some(state);
             }
+            let verdict = rank::judge(path, record.state.as_ref(), false, crate::view::now());
+            record.attention.observe(verdict.as_ref(), now);
             let trial = record.health.trial();
             if checked.probed {
                 record.probed = Some(now);
@@ -746,6 +803,8 @@ impl Cache {
         {
             due.push(record.deferred.map_or(at, |deferred| at.max(deferred)));
         }
+        due.extend(record.confirming(pace));
+        due.extend(record.attention.seen_at(pace.glimpse));
         due.into_iter().min()
     }
 
@@ -803,6 +862,10 @@ impl Cache {
                 work |= CHECK;
                 probe = true;
             }
+            if record.confirming(pace).is_some_and(|at| at <= now) {
+                work |= CHECK;
+            }
+            let seen = record.attention.seen_at(pace.glimpse).is_some_and(|at| at <= now);
             if record.answering()
                 && let Some(at) = record.health.repair(record.stirred.max(record.probed), pace, now)
                 && record.work & REFRESH == 0
@@ -819,6 +882,9 @@ impl Cache {
                 }
             }
             let Some(record) = self.records.get_mut(&path) else { continue };
+            if seen {
+                record.attention.look();
+            }
             if work & CHECK != 0 && record.dirty != 0 {
                 record.dirty = 0;
                 record.first = None;
@@ -846,6 +912,8 @@ impl Cache {
         record.work = 0;
         record.seen = Some(showing);
         record.state = Some(State::Unanswered);
+        let verdict = rank::judge(path, record.state.as_ref(), false, crate::view::now());
+        record.attention.observe(verdict.as_ref(), Instant::now());
         self.limiter.give();
         true
     }
@@ -969,8 +1037,30 @@ pub(crate) fn release(cx: &mut App) {
 
 pub(crate) fn visible(paths: Vec<PathBuf>, cx: &mut App) {
     let model = model(cx);
-    model.update(cx, |overview, _| overview.cache.visible(paths));
+    model.update(cx, |overview, _| {
+        let now = Instant::now();
+        let pace = overview.pace;
+        let active = overview.active;
+        overview.cache.glanced(&paths, now, &pace);
+        overview.cache.viewing(&paths, now, active);
+        overview.cache.visible(paths);
+    });
     later(&model, cx);
+}
+
+pub(crate) fn hide(cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, _| overview.cache.viewing(&[], Instant::now(), false));
+}
+
+pub(crate) fn mute(path: &Path, on: bool, cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        if let Some(record) = overview.cache.records.get_mut(path) {
+            record.attention.mute(on);
+            cx.notify();
+        }
+    });
 }
 
 pub(crate) fn force(paths: Vec<PathBuf>, cx: &mut App) {
@@ -1032,6 +1122,12 @@ impl Overview {
         self.held.is_some()
     }
 
+    pub(crate) fn needs(&self, paths: &[PathBuf]) -> (usize, bool) {
+        let confirm = self.pace.confirm;
+        let counted: Vec<&Record> = paths.iter().filter_map(|path| self.cache.records.get(path)).filter(|record| record.attention.counted(confirm)).collect();
+        (counted.len(), counted.iter().any(|record| record.attention.unseen()))
+    }
+
     pub(crate) fn traffic(&self, path: &Path) -> Traffic {
         self.watching.as_ref().and_then(|watching| watching.router.lock().ok().map(|router| router.traffic(path))).unwrap_or_default()
     }
@@ -1064,6 +1160,9 @@ impl Overview {
     fn activate(&mut self, active: bool, cx: &mut Context<Self>) {
         let woke = active && !self.active;
         self.active = active;
+        if !active {
+            self.cache.viewing(&[], Instant::now(), false);
+        }
         self.cache.limiter.cap = if active { LIMIT } else { IDLE_LIMIT };
         if !self.cache.running {
             return;
@@ -1449,6 +1548,8 @@ mod tests {
             upstream: Some("origin/main".into()),
             sync: Some((0, 0)),
             stashes: 0,
+            stashed: None,
+            unpublished: false,
             changes: Changes::default(),
             operation: None,
             commits: Vec::new(),
@@ -1486,6 +1587,30 @@ mod tests {
             Work::Check(known) => known,
             _ => panic!("{} was not a check", job.path.display()),
         }
+    }
+
+    #[test]
+    fn a_stopped_merge_is_checked_again_after_the_confirming_wait_and_then_counts() {
+        let pace = Pace::default();
+        let begun = Instant::now();
+        let mut cache = shown(begun);
+        let all = paths(&["/tangle"]);
+        cache.list(all.clone(), 1, begun, &pace);
+        let mut stopped = summary();
+        stopped.operation = Some(Operation { kind: Kind::Merge, branch: None, step: None });
+        stopped.changes.conflicted = 1;
+        stopped.changes.paths = 1;
+        while let Some(job) = cache.next(begun, &pace) {
+            cache.land(&job.path, Checked { state: Some(State::Ready(stopped.clone())), probed: true, ..Checked::default() }, begun);
+        }
+        let record = cache.record(Path::new("/tangle")).unwrap();
+        assert!(record.attention.needs() && !record.attention.counted(pace.confirm));
+        assert_eq!(cache.due(record, begun, &pace, true).filter(|at| *at <= begun + pace.confirm), Some(begun + pace.confirm));
+        let later = begun + pace.confirm;
+        cache.tick(later, &pace, true, &[]);
+        let job = cache.next(later, &pace).expect("a confirming check");
+        cache.land(&job.path, Checked::default(), later);
+        assert!(cache.record(Path::new("/tangle")).unwrap().attention.counted(pace.confirm));
     }
 
     #[test]
@@ -1547,6 +1672,11 @@ mod tests {
         cache.land(Path::new("/shelf"), Checked::default(), soon);
         let later = begun + pace.lapse;
         cache.glance(&all, later, &pace);
+        let job = cache.next(later, &pace).unwrap();
+        assert!(job.path == Path::new("/shelf") && !known_of(job).probe);
+        cache.land(Path::new("/shelf"), Checked::default(), later);
+        cache.glance(&all, later, &pace);
+        cache.glanced(&all, later, &pace);
         let job = cache.next(later, &pace).unwrap();
         assert!(job.path == Path::new("/shelf") && known_of(job).probe);
         assert!(cache.next(later, &pace).is_none());

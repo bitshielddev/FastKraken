@@ -390,6 +390,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "projects" => Some(Action::Repos(crate::repos::Action::UseProjects(argument.into()))),
         "favourite" => Some(Action::Repos(crate::repos::Action::Favourite(argument.into(), true))),
         "repopick" => Some(Action::Repos(crate::repos::Action::Pick(argument.into()))),
+        "repofocus" => Some(Action::Repos(crate::repos::Action::Focus(argument.into()))),
         "repofetch" => Some(Action::Repos(crate::repos::Action::Run(crate::repos::Kind::Fetch))),
         "promptok" => Some(Action::Prompt(crate::prompt::Action::Confirm)),
         "tickedmenu" => Some(Action::Menu(Some(Menu::Object {

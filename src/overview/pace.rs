@@ -25,6 +25,8 @@ pub(crate) struct Pace {
     pub(crate) quiet: Duration,
     pub(crate) repair: Duration,
     pub(crate) lapse: Duration,
+    pub(crate) confirm: Duration,
+    pub(crate) glimpse: Duration,
 }
 
 impl Default for Pace {
@@ -39,6 +41,8 @@ impl Default for Pace {
             quiet: Duration::from_secs(30),
             repair: Duration::from_secs(30 * 60),
             lapse: Duration::from_secs(60),
+            confirm: Duration::from_secs(10),
+            glimpse: Duration::from_secs(1),
         }
     }
 }

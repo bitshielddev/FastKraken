@@ -1,0 +1,1059 @@
+use super::{
+    Action, Chip, DEPTH, Kind, Listed, Page, Source, Step, collection_row, folder_name, heading, label, live, projects_row,
+    repositories, rows, shown_collection, side_label, side_row, start_page, step_text,
+};
+use crate::{
+    collections::{self, Collection},
+    commands::Target,
+    kit,
+    overview::{
+        self, Condition, Place, Record, Section, Verdict,
+        rank::{self, Placed, Tint},
+    },
+    settings::{self, Memory},
+    theme::*,
+    view::{self, Desk, Ui},
+};
+use crate::theme::px;
+use gpui::{App, Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollStrategy, Stateful, div, prelude::*, rgb, uniform_list};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+pub(crate) const ROW: f32 = 28.;
+pub(crate) const SIDEBAR: f32 = 220.;
+pub(crate) const PANEL: f32 = 340.;
+pub(crate) const PANEL_NARROW: f32 = 300.;
+pub(crate) const WIDE: f32 = 1300.;
+pub(crate) const ROOMY: f32 = 1100.;
+pub(crate) const SETTLE: Duration = Duration::from_secs(1);
+const CONFIRM: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Show {
+    #[default]
+    All,
+    Needs,
+    Worth,
+    Changes,
+    Behind,
+    Ahead,
+    Branch(String),
+}
+
+impl Show {
+    pub(crate) const FIXED: [Show; 6] = [Show::All, Show::Needs, Show::Worth, Show::Changes, Show::Behind, Show::Ahead];
+
+    pub(crate) fn title(&self) -> String {
+        match self {
+            Self::All => "All".to_owned(),
+            Self::Needs => Section::Needs.title().to_owned(),
+            Self::Worth => Section::Worth.title().to_owned(),
+            Self::Changes => "Has changes".to_owned(),
+            Self::Behind => "Behind".to_owned(),
+            Self::Ahead => "Ahead".to_owned(),
+            Self::Branch(name) => name.clone(),
+        }
+    }
+
+    fn icon(&self) -> &'static str {
+        match self {
+            Self::All => "list",
+            Self::Needs => "alert",
+            Self::Worth => "eye",
+            Self::Changes => "pencil",
+            Self::Behind => "arrow-down",
+            Self::Ahead => "arrow-up",
+            Self::Branch(_) => "branch",
+        }
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::All => "overview-show-all",
+            Self::Needs => "overview-show-needs",
+            Self::Worth => "overview-show-worth",
+            Self::Changes => "overview-show-changes",
+            Self::Behind => "overview-show-behind",
+            Self::Ahead => "overview-show-ahead",
+            Self::Branch(_) => "overview-show-branch",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Layout {
+    pub(crate) sidebar: bool,
+    pub(crate) panel: f32,
+    pub(crate) table: f32,
+    pub(crate) request: bool,
+    pub(crate) last: bool,
+    pub(crate) fetched: bool,
+    pub(crate) tight: bool,
+}
+
+pub(crate) fn layout(window: f32) -> Layout {
+    let sidebar = window >= ROOMY;
+    let panel = if window >= WIDE { PANEL } else { PANEL_NARROW };
+    let table = (window - panel - if sidebar { SIDEBAR } else { 0. }).max(0.);
+    Layout { sidebar, panel, table, request: table >= 720., last: table >= 800., fetched: table >= 880., tight: table < 620. }
+}
+
+struct Widths {
+    repo: f32,
+    branch: f32,
+    sync: f32,
+    changes: f32,
+}
+
+fn widths(layout: &Layout) -> Widths {
+    match layout.tight {
+        true => Widths { repo: 120., branch: 88., sync: 54., changes: 64. },
+        false => Widths { repo: 150., branch: 110., sync: 62., changes: 78. },
+    }
+}
+
+const TICK: f32 = 24.;
+const REQUEST: f32 = 70.;
+const LAST: f32 = 40.;
+const FETCHED: f32 = 50.;
+const GAP: f32 = 6.;
+const STATE: f32 = 120.;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Ranked {
+    pub(crate) row: Listed,
+    pub(crate) verdict: Option<Verdict>,
+    pub(crate) kept: bool,
+    pub(crate) muted: bool,
+    pub(crate) unseen: bool,
+    pub(crate) branch: Option<String>,
+    pub(crate) ahead: usize,
+    pub(crate) behind: usize,
+    pub(crate) changed: bool,
+    pub(crate) activity: i64,
+}
+
+impl Ranked {
+    pub(crate) fn section(&self) -> Section {
+        self.verdict.as_ref().map_or(Section::Quiet, Verdict::section)
+    }
+
+    pub(crate) fn condition(&self) -> Option<Condition> {
+        self.verdict.as_ref().map(|verdict| verdict.condition)
+    }
+
+    fn placed(&self) -> Placed {
+        Placed {
+            section: self.section(),
+            condition: self.condition().unwrap_or(Condition::Quiet),
+            kept: self.kept,
+            muted: self.muted,
+            activity: self.activity,
+            name: self.row.name.clone(),
+        }
+    }
+
+    pub(crate) fn shows(&self, show: &Show) -> bool {
+        match show {
+            Show::All => true,
+            Show::Needs => self.section() == Section::Needs,
+            Show::Worth => self.section() == Section::Worth,
+            Show::Changes => self.changed,
+            Show::Behind => self.behind > 0,
+            Show::Ahead => self.ahead > 0,
+            Show::Branch(name) => self.branch.as_deref() == Some(name.as_str()),
+        }
+    }
+
+    pub(crate) fn matches(&self, filter: &str) -> bool {
+        let filter = filter.trim().to_lowercase();
+        if filter.is_empty() {
+            return true;
+        }
+        [self.row.name.as_str(), self.row.parent.as_str(), self.branch.as_deref().unwrap_or_default()]
+            .into_iter()
+            .any(|text| text.to_lowercase().contains(&filter))
+            || self.row.path.to_string_lossy().to_lowercase().contains(&filter)
+    }
+}
+
+pub(crate) fn judged(row: Listed, record: Option<&Record>, kept: bool, confirm: Duration, now: i64) -> Ranked {
+    let verdict = rank::judge(&row.path, record.and_then(|record| record.state.as_ref()), row.missing, now);
+    let summary = record.and_then(Record::summary);
+    let attention = record.map(|record| &record.attention);
+    let (ahead, behind) = summary.and_then(|summary| summary.sync).unwrap_or_default();
+    Ranked {
+        verdict,
+        kept,
+        muted: attention.is_some_and(|attention| attention.muted()),
+        unseen: attention.is_some_and(|attention| attention.unseen() && (!attention.needs() || attention.confirmed(confirm))),
+        branch: summary.and_then(|summary| match &summary.place {
+            Place::Branch(name) => Some(name.clone()),
+            _ => None,
+        }),
+        ahead,
+        behind,
+        changed: summary.is_some_and(|summary| summary.changes.paths > 0),
+        activity: record
+            .and_then(|record| record.activity)
+            .or_else(|| summary.and_then(|summary| summary.commits.first().map(|commit| commit.time)))
+            .unwrap_or(0),
+        row,
+    }
+}
+
+pub(crate) fn kept(ui: &Ui, cx: &App) -> Vec<PathBuf> {
+    settings::memory(cx).and_then(|memory| shown_collection(ui, memory)).map(Collection::kept).unwrap_or_default()
+}
+
+pub(crate) fn ranked(ui: &Ui, cx: &App) -> Vec<Ranked> {
+    let listed = rows(ui, cx);
+    let kept = kept(ui, cx);
+    let now = view::now();
+    let model = overview::shared(cx);
+    let overview = model.as_ref().map(|model| model.read(cx));
+    let confirm = overview.map_or(CONFIRM, |overview| overview.pace().confirm);
+    listed
+        .into_iter()
+        .map(|row| {
+            let record = overview.and_then(|overview| overview.cache().record(&row.path));
+            let kept = kept.contains(&row.path);
+            judged(row, record, kept, confirm, now)
+        })
+        .collect()
+}
+
+pub(crate) fn sorted(mut ranked: Vec<Ranked>) -> Vec<Ranked> {
+    ranked.sort_by(|one, other| rank::order(&one.placed(), &other.placed()));
+    ranked
+}
+
+pub(crate) fn snapshot(ranked: &[Ranked]) -> Vec<(PathBuf, Section)> {
+    sorted(ranked.to_vec()).into_iter().map(|row| (row.row.path.clone(), row.section())).collect()
+}
+
+pub(crate) fn settled(since: Option<Instant>, ranked: &[Ranked], now: Instant) -> bool {
+    since.is_none_or(|since| now.saturating_duration_since(since) >= SETTLE) || ranked.iter().all(|row| row.verdict.is_some())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Line {
+    Heading(Section, usize),
+    Row(Ranked),
+}
+
+impl Line {
+    pub(crate) fn row(&self) -> Option<&Ranked> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Heading(..) => None,
+        }
+    }
+}
+
+pub(crate) fn lines(ranked: Vec<Ranked>, sectioned: bool, held: Option<&[(PathBuf, Section)]>) -> Vec<Line> {
+    if !sectioned {
+        return ranked.into_iter().map(Line::Row).collect();
+    }
+    let places: HashMap<&Path, (Section, usize)> =
+        held.unwrap_or_default().iter().enumerate().map(|(at, (path, section))| (path.as_path(), (*section, at))).collect();
+    let place = |row: &Ranked| places.get(row.row.path.as_path()).copied().unwrap_or((row.section(), usize::MAX));
+    let mut ranked = ranked;
+    ranked.sort_by(|one, other| {
+        let ((first, at), (second, other_at)) = (place(one), place(other));
+        first.cmp(&second).then(at.cmp(&other_at)).then_with(|| rank::order(&one.placed(), &other.placed()))
+    });
+    let mut grouped: BTreeMap<Section, Vec<Ranked>> = BTreeMap::new();
+    for row in ranked {
+        grouped.entry(place(&row).0).or_default().push(row);
+    }
+    let mut lines = Vec::new();
+    for (section, rows) in grouped {
+        lines.push(Line::Heading(section, rows.len()));
+        lines.extend(rows.into_iter().map(Line::Row));
+    }
+    lines
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) all: usize,
+    pub(crate) needs: usize,
+    pub(crate) worth: usize,
+    pub(crate) changes: usize,
+    pub(crate) behind: usize,
+    pub(crate) ahead: usize,
+}
+
+impl Counts {
+    pub(crate) fn of(&self, show: &Show) -> usize {
+        match show {
+            Show::All => self.all,
+            Show::Needs => self.needs,
+            Show::Worth => self.worth,
+            Show::Changes => self.changes,
+            Show::Behind => self.behind,
+            Show::Ahead => self.ahead,
+            Show::Branch(_) => 0,
+        }
+    }
+}
+
+pub(crate) fn counts(ranked: &[Ranked]) -> Counts {
+    let count = |show: Show| ranked.iter().filter(|row| row.shows(&show)).count();
+    Counts {
+        all: ranked.len(),
+        needs: count(Show::Needs),
+        worth: count(Show::Worth),
+        changes: count(Show::Changes),
+        behind: count(Show::Behind),
+        ahead: count(Show::Ahead),
+    }
+}
+
+pub(crate) fn checked_out(ranked: &[Ranked]) -> Vec<(String, usize)> {
+    let mut counted: BTreeMap<&str, usize> = BTreeMap::new();
+    for branch in ranked.iter().filter_map(|row| row.branch.as_deref()) {
+        *counted.entry(branch).or_default() += 1;
+    }
+    let mut shared: Vec<(String, usize)> = counted.into_iter().filter(|(_, count)| *count >= 2).map(|(name, count)| (name.to_owned(), count)).collect();
+    shared.sort_by(|(one, first), (other, second)| second.cmp(first).then_with(|| one.cmp(other)));
+    shared
+}
+
+pub(crate) fn filter_text(ui: &Ui, cx: &App) -> String {
+    ui.repos.filter.read(cx).text().trim().to_owned()
+}
+
+pub(crate) struct Shown {
+    pub(crate) all: Vec<Ranked>,
+    pub(crate) lines: Vec<Line>,
+    pub(crate) sectioned: bool,
+    pub(crate) moved: bool,
+}
+
+pub(crate) fn shown(ui: &Ui, cx: &App) -> Shown {
+    let all = ranked(ui, cx);
+    let state = &ui.repos;
+    let sectioned = settled(state.since, &all, Instant::now());
+    let filter = filter_text(ui, cx);
+    let held = state.held.as_deref();
+    let moved = held.is_some_and(|held| {
+        let live = snapshot(&all);
+        let kept: Vec<&(PathBuf, Section)> = held.iter().filter(|(path, _)| live.iter().any(|(other, _)| other == path)).collect();
+        kept.len() != live.len() || kept.iter().zip(live.iter()).any(|(one, other)| *one != other)
+    });
+    let picked: Vec<Ranked> = all.iter().filter(|row| row.shows(&state.show) && row.matches(&filter)).cloned().collect();
+    let lines = lines(picked, sectioned, held);
+    Shown { all, lines, sectioned, moved }
+}
+
+pub(crate) fn tint(tint: Tint) -> u32 {
+    let palette = palette();
+    match tint {
+        Tint::Stopped => palette.conflict,
+        Tint::Broken => palette.deleted,
+        Tint::Decide => palette.conflict,
+        Tint::Push => palette.accent,
+        Tint::Behind => palette.remote,
+        Tint::Changed => palette.modified,
+        Tint::Faint => palette.text_2,
+        Tint::Quiet => palette.text_3,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Cells {
+    pub(crate) state: (String, Option<Tint>),
+    pub(crate) branch: Option<String>,
+    pub(crate) sync: Option<String>,
+    pub(crate) changes: Option<String>,
+    pub(crate) last: Option<String>,
+    pub(crate) fetched: Option<String>,
+}
+
+pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind, &Step)>, now: i64) -> Cells {
+    let shown = live(&ranked.row, record, step, now);
+    let ready = record.and_then(Record::summary).filter(|_| !ranked.row.missing);
+    let pending = step.filter(|(_, step)| matches!(step, Step::Waiting | Step::Running));
+    let state = match (pending, &ranked.verdict) {
+        (Some((kind, step)), _) => (step_text(kind, step).0, None),
+        (None, Some(verdict)) => (verdict.reason.clone(), Some(verdict.condition.tint())),
+        (None, None) => ("…".to_owned(), None),
+    };
+    Cells {
+        state,
+        branch: ready.map(|_| shown.branch.0.clone()),
+        sync: ready.and(shown.sync.map(|(text, _)| text)),
+        changes: ready.and(shown.changes.map(|(text, _)| text)),
+        last: ready.and_then(|summary| summary.commits.first()).map(|commit| rank::short_age(now - commit.time)),
+        fetched: record.filter(|_| !ranked.row.missing).and_then(|record| record.fetched).map(|fetched| rank::short_age(now - fetched)),
+    }
+}
+
+pub(crate) fn page<T: Desk>(app: &T, window: f32, cx: &mut Context<T>) -> Div {
+    let ui = app.ui();
+    let layout = layout(window);
+    ui.repos.drawn.set(layout);
+    let listed = rows(ui, cx);
+    let present: Vec<PathBuf> = listed.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect();
+    let (paths, live_count) = super::members(ui, &present, cx);
+    overview::listing(paths, live_count, cx);
+    if ui.repos.page == Page::New {
+        return div().flex_1().min_h_0().flex().when(layout.sidebar, |d| d.child(sidebar(app, None, cx))).child(start_page(app, cx));
+    }
+    let shown = shown(ui, cx);
+    let overlay = !layout.sidebar && ui.repos.overlay;
+    let centre = centre(app, &shown, live_count, &layout, cx);
+    let panel = super::panel::panel(app, &shown, &layout, cx);
+    let side = (layout.sidebar || overlay).then(|| sidebar(app, Some(&shown.all), cx));
+    let body = div().flex_1().min_w_0().min_h_0().flex().relative().child(centre).child(panel);
+    match side {
+        Some(side) if overlay => div().flex_1().min_h_0().flex().child(
+            body.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .bottom_0()
+                    .flex()
+                    .shadow_lg()
+                    .child(side)
+                    .on_mouse_down_out(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Repos(Action::Overlay(false)), w, cx))),
+            ),
+        ),
+        Some(side) => div().flex_1().min_h_0().flex().child(side).child(body),
+        None => div().flex_1().min_h_0().flex().child(body),
+    }
+}
+
+fn sidebar<T: Desk>(app: &T, ranked: Option<&[Ranked]>, cx: &mut Context<T>) -> Stateful<Div> {
+    let ui = app.ui();
+    let state = &ui.repos;
+    let page = state.page;
+    let show_page = |page: Page| view::Action::Repos(Action::Show(page));
+    let memory = settings::memory(cx);
+    let chips: Vec<Chip> = memory.map(|memory| memory.collections.iter().map(Chip::of).collect()).unwrap_or_default();
+    let favourites = memory.map_or(0, |memory| memory.favourites().len());
+    let recents = memory.map_or(0, |memory| memory.recents.len());
+    let projects = memory.and_then(Memory::projects);
+    let mut side = div()
+        .id("overview-sidebar")
+        .w(px(SIDEBAR))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .bg(rgb(palette().panel))
+        .border_r_1()
+        .border_color(rgb(palette().line))
+        .overflow_y_scroll();
+    if let Some(ranked) = ranked {
+        let counts = counts(ranked);
+        side = side.child(div().px_2().pt_3().pb_1().flex_shrink_0().child(state.filter.clone())).child(side_label("Show"));
+        for (index, show) in Show::FIXED.iter().enumerate() {
+            side = side.child(side_row(
+                (show.id(), index),
+                show.icon(),
+                show.title(),
+                Some(counts.of(show).to_string()),
+                state.show == *show,
+                false,
+                view::Action::Repos(Action::Showing(show.clone())),
+                cx,
+            ));
+        }
+        let shared = checked_out(ranked);
+        if !shared.is_empty() {
+            side = side.child(side_label("Checked out"));
+            for (index, (name, count)) in shared.into_iter().enumerate() {
+                let show = Show::Branch(name.clone());
+                side = side.child(
+                    side_row(
+                        ("overview-checked-out", index),
+                        "branch",
+                        name.clone(),
+                        Some(count.to_string()),
+                        state.show == show,
+                        false,
+                        view::Action::Repos(Action::Showing(show)),
+                        cx,
+                    )
+                    .tooltip(kit::tip(format!("{name} is checked out in {}", repositories(count)))),
+                );
+            }
+        }
+    }
+    let needs = overview::shared(cx).map(|model| {
+        let overview = model.read(cx);
+        chips
+            .iter()
+            .map(|chip| {
+                let paths = memory.and_then(|memory| collections::find(&memory.collections, chip.id)).map(Collection::paths).unwrap_or_default();
+                overview.needs(&paths).0
+            })
+            .collect::<Vec<usize>>()
+    });
+    side = side.child(side_label("Collections"));
+    for (index, chip) in chips.iter().enumerate() {
+        let id = chip.id;
+        let icon = if chip.folder.is_some() { "folder" } else { "list" };
+        let waiting = needs.as_ref().and_then(|needs| needs.get(index).copied()).unwrap_or(0);
+        let tip = match &chip.folder {
+            Some(folder) => format!("{}, linked to {}. Right-click for more.", repositories(chip.count), collections::homely(folder)),
+            None => format!("{}. Right-click for more.", repositories(chip.count)),
+        };
+        let tip = match waiting {
+            0 => tip,
+            waiting => format!("{tip}\n{}.", super::needing(waiting)),
+        };
+        let count = match waiting {
+            0 => chip.count.to_string(),
+            waiting => format!("{waiting} · {}", chip.count),
+        };
+        side = side.child(
+            side_row(("overview-collection", index), icon, chip.name.clone(), Some(count), page == Page::Collection(id), false, show_page(Page::Collection(id)), cx)
+                .tooltip(kit::tip(tip))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |app, event: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        let menu = view::Menu::Object { target: Target::Collection(id), at: event.position };
+                        app.dispatch(view::Action::Menu(Some(menu)), w, cx);
+                    }),
+                ),
+        );
+    }
+    side = side
+        .child(side_row("overview-new", "plus", "New collection…".to_owned(), None, page == Page::New, false, show_page(Page::New), cx))
+        .child(side_label("Library"))
+        .child(side_row("overview-library", "grid", "Everything".to_owned(), None, page == Page::Library(None), false, show_page(Page::Library(None)), cx))
+        .child(side_row(
+            "overview-favourites",
+            "star",
+            "Favourites".to_owned(),
+            Some(favourites.to_string()),
+            page == Page::Library(Some(Source::Favourites)),
+            true,
+            show_page(Page::Library(Some(Source::Favourites))),
+            cx,
+        ))
+        .child(side_row(
+            "overview-recent",
+            "history",
+            "Recent".to_owned(),
+            Some(recents.to_string()),
+            page == Page::Library(Some(Source::Recent)),
+            true,
+            show_page(Page::Library(Some(Source::Recent))),
+            cx,
+        ));
+    side = match &projects {
+        Some(folder) => {
+            let count = if state.scanning() { "…".to_owned() } else { state.found.len().to_string() };
+            let menu = |at| view::Action::Menu(Some(view::Menu::Object { target: Target::Projects, at }));
+            side.child(
+                side_row(
+                    "overview-projects",
+                    "folder",
+                    format!("In {}", folder_name(folder)),
+                    Some(count),
+                    page == Page::Library(Some(Source::Projects)),
+                    true,
+                    show_page(Page::Library(Some(Source::Projects))),
+                    cx,
+                )
+                .tooltip(kit::tip(format!("{}. FastKraken looks up to {DEPTH} folders deep and skips hidden folders. Right-click to look again, change or forget it.", folder.display())))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |app, event: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        app.dispatch(menu(event.position), w, cx);
+                    }),
+                ),
+            )
+        }
+        None => side.child(side_row(
+            "overview-choose-projects",
+            "folder",
+            "Choose projects folder…".to_owned(),
+            None,
+            false,
+            true,
+            view::Action::Repos(Action::ChooseProjects),
+            cx,
+        )),
+    };
+    side.child(div().px_3().py_3().child(kit::muted("Collections are watched live while the Overview is open.")))
+}
+
+fn centre<T: Desk>(app: &T, shown: &Shown, total: usize, layout: &Layout, cx: &mut Context<T>) -> Div {
+    let ui = app.ui();
+    let state = &ui.repos;
+    let projects = settings::memory(cx).and_then(Memory::projects);
+    let collection = settings::memory(cx).and_then(|memory| shown_collection(ui, memory)).cloned();
+    let title = match state.page {
+        Page::Library(Some(source)) => heading(&source.section(), projects.as_deref()),
+        _ => label(ui, cx),
+    };
+    let header = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().flex_shrink_0().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(kit::muted(repositories(shown.all.len())));
+    let info = match (&collection, state.page) {
+        (Some(collection), _) => collection_row(collection, state.looking() == Some(collection.id), cx),
+        (None, Page::Library(None) | Page::Library(Some(Source::Projects))) => projects_row(projects.as_deref(), state, cx),
+        (None, Page::Library(Some(Source::Favourites))) => div().child(kit::muted("Star a repository in any list, or in its tab's menu, to keep it here.")),
+        _ => div().child(kit::muted("The repositories you opened most recently.")),
+    };
+    let ticked = shown.all.iter().filter(|row| !row.row.missing && state.picked.contains(&row.row.path)).count();
+    let actions = (ticked > 0).then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(kit::muted(format!("{ticked} ticked")))
+            .child(kit::btn("repos-pick-none", "Clear").ghost().small().tip("Untick every repository (Escape)").on(view::Action::Repos(Action::PickNone), cx))
+            .child(kit::grow())
+            .child(
+                kit::btn("repos-collect", format!("Add {ticked} to collection"))
+                    .icon("plus")
+                    .trailing("chevron-down")
+                    .ghost()
+                    .small()
+                    .tip("Add the ticked repositories to a collection, or make a new one of them. A repository can be in more than one collection.")
+                    .menu(|at| view::Action::Menu(Some(view::Menu::Object { target: Target::Ticked, at })), cx),
+            )
+    });
+    let footer = footer(app, shown, collection.as_ref(), total, cx);
+    let table = table(app, shown, collection.as_ref(), layout, cx);
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .px_4()
+        .pt_4()
+        .pb_3()
+        .child(header)
+        .child(info)
+        .children(actions)
+        .child(table)
+        .children(footer)
+}
+
+fn footer<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, total: usize, cx: &mut Context<T>) -> Option<Div> {
+    let state = &app.ui().repos;
+    if state.held.is_some() && shown.moved {
+        let why = if state.running() { "while repositories are fetched, pulled or pushed" } else { "while the pointer is over the list" };
+        return Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(kit::muted(format!("Order kept {why}. Some rows would move.")))
+                .child(kit::btn("repos-resort", "Re-sort").ghost().small().icon("sort").on(view::Action::Repos(Action::Resort), cx)),
+        );
+    }
+    let said = match collection {
+        Some(_) => (total > overview::LIVE).then(|| {
+            format!("{total} repositories are in collections. The first {} are watched live; the others are checked when shown and every 30 minutes.", overview::LIVE)
+        }),
+        None => Some("The Library is checked each time it is shown, not watched live. Add repositories to a collection to watch them.".to_owned()),
+    };
+    said.map(kit::muted)
+}
+
+fn header_cell(width: Option<f32>, text: &'static str) -> Div {
+    let cell = match width {
+        Some(width) => div().w(px(width)).flex_shrink_0(),
+        None => div().flex_1().min_w(px(STATE)),
+    };
+    cell.min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(TEXT_TINY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(palette().text_3)).child(text)
+}
+
+fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layout: &Layout, cx: &mut Context<T>) -> Div {
+    let ui = app.ui();
+    let state = &ui.repos;
+    let sizes = widths(layout);
+    let paths: Vec<PathBuf> = shown.lines.iter().filter_map(Line::row).filter(|row| !row.row.missing).map(|row| row.row.path.clone()).collect();
+    let all_ticked = !paths.is_empty() && paths.iter().all(|path| state.picked.contains(path));
+    let tick_all = if all_ticked { Action::PickNone } else { Action::TickAll };
+    let head = div()
+        .h(px(ROW))
+        .flex_shrink_0()
+        .px_2()
+        .flex()
+        .items_center()
+        .gap(px(GAP))
+        .border_b_1()
+        .border_color(rgb(palette().line))
+        .child(
+            div()
+                .id("repos-tick-all")
+                .w(px(TICK))
+                .h(px(TICK))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(kit::tip(if all_ticked { "Untick every row" } else { "Tick every row shown (⌘A)" }))
+                .child(kit::checkbox(all_ticked))
+                .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Repos(tick_all.clone()), w, cx))),
+        )
+        .child(header_cell(Some(sizes.repo), "Repository"))
+        .child(header_cell(None, "State"))
+        .child(header_cell(Some(sizes.branch), "Branch"))
+        .child(header_cell(Some(sizes.sync), "Sync"))
+        .child(header_cell(Some(sizes.changes), "Changes"))
+        .when(layout.request, |d| d.child(header_cell(Some(REQUEST), "Pull request")))
+        .when(layout.last, |d| d.child(header_cell(Some(LAST), "Last")))
+        .when(layout.fetched, |d| d.child(header_cell(Some(FETCHED), "Fetched")));
+    let filter = filter_text(ui, cx);
+    let body = if shown.all.is_empty() {
+        let empty = match collection {
+            Some(collection) => match collection.folder() {
+                Some(folder) => format!(
+                    "No repositories within three folders of {} yet. Ones cloned there join {}.",
+                    collections::homely(&folder),
+                    collection.name
+                ),
+                None => format!(
+                    "No repositories in {} yet. Tick some in the Library and choose Add to collection, or use Add to collection in a repository tab's menu.",
+                    collection.name
+                ),
+            },
+            None => "Repositories you open, star or keep in your projects folder are listed here.".to_owned(),
+        };
+        div().h(px(ROW * 3.)).px_3().flex().items_center().child(kit::muted(empty)).into_any_element()
+    } else if shown.lines.is_empty() {
+        let said = match (filter.is_empty(), &state.show) {
+            (false, Show::All) => format!("No repository matches “{filter}”."),
+            (false, show) => format!("No repository in {} matches “{filter}”.", show.title()),
+            (true, show) => format!("No repository is in {} now.", show.title()),
+        };
+        div()
+            .h(px(ROW * 3.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(kit::muted(said))
+            .child(kit::btn("repos-clear-filter", "Clear filter").ghost().small().on(view::Action::Repos(Action::ClearFilter), cx))
+            .into_any_element()
+    } else {
+        let lines = Rc::new(shown.lines.clone());
+        let count = lines.len();
+        let layout = *layout;
+        let scroll = state.scroll.clone();
+        div()
+            .id("repos-table")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|app, hovered: &bool, w, cx| app.dispatch(view::Action::Repos(Action::Hover(*hovered)), w, cx)))
+            .child(
+                uniform_list(
+                    "repos-list",
+                    count,
+                    cx.processor(move |app, range: Range<usize>, _, cx| {
+                        let visible: Vec<PathBuf> = range
+                            .clone()
+                            .filter_map(|index| lines.get(index).and_then(Line::row))
+                            .filter(|row| !row.row.missing)
+                            .map(|row| row.row.path.clone())
+                            .collect();
+                        overview::visible(visible, cx);
+                        let model = overview::model(cx);
+                        let now = view::now();
+                        let state = &app.ui().repos;
+                        range
+                            .filter_map(|index| lines.get(index).map(|line| (index, line)))
+                            .map(|(index, line)| match line {
+                                Line::Heading(section, count) => heading_line(index, *section, *count),
+                                Line::Row(ranked) => {
+                                    let step = state.batch.as_ref().and_then(|batch| batch.step(&ranked.row.path).map(|step| (batch.kind, step)));
+                                    let overview = model.read(cx);
+                                    let record = overview.cache().record(&ranked.row.path);
+                                    let shown = cells(ranked, record, step, now);
+                                    let slow = record.and_then(Record::slow);
+                                    let marks = (state.picked.contains(&ranked.row.path), state.focus.as_ref() == Some(&ranked.row.path));
+                                    table_row(ranked, index, shown, slow, marks, &layout, cx)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(scroll.clone())
+                .flex_1()
+                .min_h_0(),
+            )
+            .child(kit::scrollbar("repos-scrollbar", &scroll))
+            .into_any_element()
+    };
+    let loading = (!shown.sectioned).then(|| {
+        div().px_3().py_1().border_t_1().border_color(rgb(palette().line)).child(kit::muted(format!("Checking {}…", repositories(shown.all.len()))))
+    });
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(rgb(palette().line))
+        .bg(rgb(palette().panel))
+        .overflow_hidden()
+        .child(head)
+        .child(body)
+        .children(loading)
+}
+
+fn heading_line(index: usize, section: Section, count: usize) -> Stateful<Div> {
+    let ink = match section {
+        Section::Needs => palette().deleted,
+        Section::Worth => palette().text,
+        Section::Quiet => palette().text_2,
+    };
+    div()
+        .id(("repos-heading", index))
+        .w_full()
+        .h(px(ROW))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .bg(rgb(palette().canvas))
+        .child(div().flex_shrink_0().text_size(px(TEXT_SMALL)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ink)).child(section.title()))
+        .child(div().flex_shrink_0().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_3)).child(count.to_string()))
+        .child(kit::fit(section.subtitle()).size(TEXT_TINY).color(palette().text_3).grow())
+}
+
+fn cell(width: f32, text: Option<String>, ink: u32) -> Div {
+    let cell = div().w(px(width)).flex_shrink_0().min_w_0().flex();
+    match text {
+        Some(text) => cell.child(kit::fit(text).size(TEXT_SMALL).color(ink).grow()),
+        None => cell.child(kit::fit("—").size(TEXT_SMALL).color(palette().text_3)),
+    }
+}
+
+fn table_row<T: Desk>(
+    ranked: &Ranked,
+    index: usize,
+    cells: Cells,
+    slow: Option<&'static str>,
+    (picked, focused): (bool, bool),
+    layout: &Layout,
+    cx: &Context<T>,
+) -> Stateful<Div> {
+    let row = &ranked.row;
+    let sizes = widths(layout);
+    let mut tip = row.path.display().to_string();
+    if let Some(verdict) = &ranked.verdict {
+        tip.push('\n');
+        tip.push_str(&verdict.reason);
+    }
+    if let Some(slow) = slow {
+        tip.push('\n');
+        tip.push_str(slow);
+    }
+    if ranked.muted {
+        tip.push_str("\nMuted until it changes");
+    }
+    if ranked.kept {
+        tip.push_str("\nKept at the top");
+    }
+    if row.open {
+        tip.push_str("\nOpen in a tab");
+    }
+    let (state_text, state_tint) = cells.state;
+    let state_ink = state_tint.map_or(palette().text_3, tint);
+    let path = row.path.clone();
+    let pick = row.path.clone();
+    let menu_path = row.path.clone();
+    let name_ink = if ranked.muted { palette().text_3 } else { palette().text };
+    let dot = ranked.unseen.then(|| {
+        div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(ranked.condition().and_then(Condition::dot).map_or(palette().accent, tint)))
+    });
+    let repository = div()
+        .w(px(sizes.repo))
+        .flex_shrink_0()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(dot)
+        .child(kit::fit(row.name.clone()).size(TEXT_SMALL).weight(FontWeight::MEDIUM).color(name_ink).grow())
+        .when(ranked.kept, |d| d.child(kit::icon("pin").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
+        .when(ranked.muted, |d| d.child(kit::icon("eye-off").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
+        .when(row.favourite, |d| d.child(kit::icon("star-filled").size(px(11.)).flex_shrink_0().text_color(rgb(palette().accent))));
+    let state = div()
+        .flex_1()
+        .min_w(px(STATE))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(kit::fit(state_text).size(TEXT_SMALL).color(state_ink).grow())
+        .when(slow.is_some(), |d| d.child(kit::icon("history").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))));
+    kit::row(("repos-row", index), focused)
+        .h(px(ROW))
+        .px_2()
+        .gap(px(GAP))
+        .when(row.missing, |d| d.opacity(0.55))
+        .tooltip(kit::tip(tip))
+        .child(
+            div()
+                .id(("repos-pick", index))
+                .size(px(TICK))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(kit::checkbox(picked))
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    cx.stop_propagation();
+                    app.dispatch(view::Action::Repos(Action::Pick(pick.clone())), w, cx)
+                })),
+        )
+        .child(repository)
+        .child(state)
+        .child(cell(sizes.branch, cells.branch, palette().text_2))
+        .child(cell(sizes.sync, cells.sync, palette().text_2))
+        .child(cell(sizes.changes, cells.changes, if ranked.changed { palette().modified } else { palette().text_3 }))
+        .when(layout.request, |d| d.child(cell(REQUEST, None, palette().text_3)))
+        .when(layout.last, |d| d.child(cell(LAST, cells.last, palette().text_3)))
+        .when(layout.fetched, |d| d.child(cell(FETCHED, cells.fetched, palette().text_3)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |app, event: &MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                app.dispatch(view::Action::Repos(Action::Focus(menu_path.clone())), w, cx);
+                let menu = view::Menu::Object { target: Target::Row(menu_path.clone()), at: event.position };
+                app.dispatch(view::Action::Menu(Some(menu)), w, cx);
+            }),
+        )
+        .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
+            let action = if event.click_count() > 1 { Action::OpenRepository(path.clone()) } else { Action::Focus(path.clone()) };
+            app.dispatch(view::Action::Repos(action), w, cx)
+        }))
+}
+
+pub(crate) fn scroll_to(ui: &Ui, lines: &[Line], path: &Path) {
+    if let Some(at) = lines.iter().position(|line| line.row().is_some_and(|row| row.row.path == path)) {
+        ui.repos.scroll.scroll_to_item(at, ScrollStrategy::Center);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repos::Section as Kept;
+
+    fn listed(name: &str) -> Listed {
+        Listed {
+            path: PathBuf::from(format!("/r/{name}")),
+            name: name.to_owned(),
+            parent: "~/r".to_owned(),
+            section: Kept::Collection("Work".to_owned()),
+            favourite: false,
+            missing: false,
+            open: false,
+        }
+    }
+
+    fn row(name: &str, condition: Option<Condition>) -> Ranked {
+        Ranked {
+            row: listed(name),
+            verdict: condition.map(|condition| Verdict { condition, reason: format!("{condition:?}") }),
+            kept: false,
+            muted: false,
+            unseen: false,
+            branch: Some("main".to_owned()),
+            ahead: 0,
+            behind: 0,
+            changed: false,
+            activity: 0,
+        }
+    }
+
+    fn names(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| match line {
+                Line::Heading(section, count) => format!("{}:{count}", section.title()),
+                Line::Row(row) => row.row.name.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_group_into_sections_with_counts_and_a_held_order_keeps_rows_where_they_were() {
+        let rows = vec![
+            row("ash", Some(Condition::Quiet)),
+            row("birch", Some(Condition::Behind)),
+            row("cedar", Some(Condition::Conflicted)),
+            row("dogwood", Some(Condition::Changed)),
+        ];
+        let live = lines(rows.clone(), true, None);
+        assert_eq!(names(&live), ["Needs you:1", "cedar", "Worth a look:2", "birch", "dogwood", "All quiet:1", "ash"]);
+        assert_eq!(names(&lines(rows.clone(), false, None)), ["ash", "birch", "cedar", "dogwood"]);
+        let held = snapshot(&rows);
+        let mut later = rows.clone();
+        later[0].verdict = Some(Verdict { condition: Condition::Missing, reason: "gone".to_owned() });
+        later[2].verdict = Some(Verdict { condition: Condition::Quiet, reason: "fine".to_owned() });
+        assert_eq!(names(&lines(later.clone(), true, Some(&held))), ["Needs you:1", "cedar", "Worth a look:2", "birch", "dogwood", "All quiet:1", "ash"]);
+        assert_eq!(names(&lines(later, true, None)), ["Needs you:1", "ash", "Worth a look:2", "birch", "dogwood", "All quiet:1", "cedar"]);
+    }
+
+    #[test]
+    fn filters_count_every_row_and_branches_checked_out_twice_are_offered() {
+        let mut rows = vec![row("ash", Some(Condition::Quiet)), row("birch", Some(Condition::Behind)), row("cedar", Some(Condition::Paused))];
+        rows[1].behind = 3;
+        rows[1].changed = true;
+        rows[2].ahead = 1;
+        rows[2].branch = Some("topic".to_owned());
+        let counted = counts(&rows);
+        assert_eq!(counted, Counts { all: 3, needs: 1, worth: 1, changes: 1, behind: 1, ahead: 1 });
+        assert_eq!(checked_out(&rows), [("main".to_owned(), 2)]);
+        assert!(rows[2].shows(&Show::Branch("topic".to_owned())) && !rows[0].shows(&Show::Branch("topic".to_owned())));
+        assert!(rows[1].matches("BIR") && rows[1].matches("  ") && rows[1].matches("main") && !rows[1].matches("cedar"));
+        assert!(rows[0].matches("/r/ash"));
+    }
+
+    #[test]
+    fn narrow_windows_hide_the_sidebar_then_drop_columns_from_the_right() {
+        let wide = layout(1440.);
+        assert_eq!((wide.sidebar, wide.panel, wide.table), (true, PANEL, 880.));
+        assert!(wide.fetched && wide.last && wide.request && !wide.tight);
+        let usual = layout(1180.);
+        assert_eq!((usual.sidebar, usual.panel, usual.table), (true, PANEL_NARROW, 660.));
+        assert!(!usual.fetched && !usual.last && !usual.request);
+        let small = layout(1099.);
+        assert_eq!((small.sidebar, small.table), (false, 799.));
+        assert!(small.request && !small.last && !small.fetched);
+        let least = layout(860.);
+        assert!(!least.sidebar && !least.request && least.tight);
+    }
+
+    #[test]
+    fn rows_wait_for_a_first_check_or_a_second_before_they_are_sorted() {
+        let rows = vec![row("ash", Some(Condition::Quiet)), row("birch", None)];
+        let now = Instant::now();
+        assert!(!settled(Some(now), &rows, now));
+        assert!(settled(Some(now), &rows, now + SETTLE));
+        assert!(settled(Some(now), &rows[..1], now));
+        assert!(settled(None, &rows, now));
+    }
+}
