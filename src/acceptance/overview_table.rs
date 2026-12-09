@@ -775,6 +775,7 @@ impl Replay<'_> {
         self.overview_bulk(base).await?;
         self.overview_hosting(base).await?;
         self.overview_features(base).await?;
-        self.overview_activity(base).await
+        self.overview_activity(base).await?;
+        self.overview_history(base).await
     }
 }

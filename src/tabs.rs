@@ -674,6 +674,7 @@ fn forward(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     if std::mem::replace(&mut tab.front, true) {
         return;
     }
+    tab.history_park = None;
     tab.ui.title_shown = None;
     tab.ui.bar_shown.clear();
     view::focus(&tab.ui, window);
@@ -1175,10 +1176,14 @@ impl Workspace {
                 tab.update(cx, |tab, cx| forward(tab, window, cx));
             } else {
                 tab.update(cx, |tab, cx| {
-                    if std::mem::replace(&mut tab.front, false) && is_overview(tab) {
-                        crate::overview::hide(cx);
-                        crate::repos::behind(tab, cx);
-                        crate::repos::relist(tab, cx);
+                    if std::mem::replace(&mut tab.front, false) {
+                        if is_overview(tab) {
+                            crate::overview::hide(cx);
+                            crate::repos::behind(tab, cx);
+                            crate::repos::relist(tab, cx);
+                        } else {
+                            tab.park_history(cx);
+                        }
                     }
                 });
             }

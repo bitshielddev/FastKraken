@@ -179,6 +179,7 @@ struct Tab {
     status_ticket: u64,
     diff_ticket: u64,
     stream: Option<paging::HistoryStream>,
+    history_park: Option<gpui::Task<()>>,
     loading_page: bool,
     loading_status: bool,
     status_dirty: bool,
@@ -209,6 +210,7 @@ impl Tab {
             status_ticket: 0,
             diff_ticket: 0,
             stream: None,
+            history_park: None,
             loading_page: false,
             loading_status: false,
             status_dirty: false,
@@ -328,6 +330,7 @@ impl Tab {
                 tab.watcher = None;
                 tab.diff = None;
                 tab.stream = None;
+                tab.history_park = None;
                 tab.loading_page = false;
                 tab.loading_status = false;
                 tab.status_dirty = false;
@@ -430,6 +433,7 @@ impl Tab {
         self.diff = None;
         self.repo = None;
         self.stream = None;
+        self.history_park = None;
         self.loading_page = false;
         self.loading_status = false;
         self.status_dirty = false;
@@ -456,6 +460,27 @@ impl Tab {
         self.load_rows(None, wanted, cx);
     }
 
+    fn park_history(&mut self, cx: &mut Context<Self>) {
+        if self.front || self.stream.is_none() {
+            return;
+        }
+        let (epoch, ticket) = (self.epoch, self.history_ticket);
+        self.history_park = Some(cx.spawn(async move |tab, cx| {
+            cx.background_executor().timer(paging::PARK).await;
+            let _ = tab.update(cx, |tab, cx| {
+                if tab.epoch != epoch || tab.history_ticket != ticket || tab.front {
+                    return;
+                }
+                if let Some(timer) = tab.history_park.take() {
+                    timer.detach();
+                }
+                if let Some(stream) = tab.stream.take() {
+                    cx.background_executor().spawn(async move { drop(stream) }).detach();
+                }
+            });
+        }));
+    }
+
     fn load_rows(&mut self, reload: Option<paging::Reload>, wanted: usize, cx: &mut Context<Self>) {
         let reset = reload.is_some();
         if !reset && (self.loading_page || !self.ui.has_more) {
@@ -464,6 +489,7 @@ impl Tab {
         let Some(repo) = self.repo.clone() else {
             return;
         };
+        self.history_park = None;
         self.history_ticket += 1;
         let ticket = self.history_ticket;
         let epoch = self.epoch;
@@ -477,16 +503,29 @@ impl Tab {
             }
             None => (self.stream.take(), self.ui.history.len(), wanted, Vec::new(), None, None),
         };
+        let tail = if stream.is_none() && !reset {
+            self.ui.history.last().map(|row| row.oid.clone())
+        } else {
+            None
+        };
         self.loading_page = true;
         Self::work(
             cx,
-            move || paging::read(&repo, &view, stream, skip, rows, &kept, anchor.as_deref()),
-            move |tab, (stream, result), cx| {
+            move || match tail {
+                Some(tail) => paging::resume(&repo, &view, skip, rows, &tail),
+                None => Some(paging::read(&repo, &view, stream, skip, rows, &kept, anchor.as_deref())),
+            },
+            move |tab, read, cx| {
                 if tab.epoch != epoch || ticket != tab.history_ticket {
                     return;
                 }
                 tab.loading_page = false;
-                tab.stream = stream;
+                let Some((stream, result)) = read else {
+                    tab.load_history(true, cx);
+                    return;
+                };
+                tab.stream = stream.filter(paging::HistoryStream::more);
+                tab.park_history(cx);
                 match result {
                     Ok((page, more)) => {
                         tab.ui.has_more = more;

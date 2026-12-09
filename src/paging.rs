@@ -14,11 +14,12 @@ use std::{
     process::{Child, ChildStdout, Command, Output, Stdio},
     sync::atomic::AtomicBool,
     thread::{self, JoinHandle},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub(crate) const KEPT: usize = 5_000;
 pub(crate) const LOADING: &str = "Loading more commits…";
+pub(crate) const PARK: Duration = Duration::from_secs(2);
 const FIELDS: usize = 9;
 
 pub(crate) struct HistoryStream {
@@ -34,8 +35,16 @@ pub(crate) struct HistoryStream {
 }
 
 impl HistoryStream {
+    #[cfg(test)]
     pub(crate) fn open(repo: &Repository, view: &GraphView) -> Result<Self, String> {
+        Self::open_at(repo, view, 0)
+    }
+
+    fn open_at(repo: &Repository, view: &GraphView, skip: usize) -> Result<Self, String> {
         let mut command = repo.log_command(view.bodies);
+        if skip > 0 {
+            command.arg(format!("--skip={skip}"));
+        }
         command
             .args(view.history_args())
             .arg("--")
@@ -64,7 +73,7 @@ impl HistoryStream {
             started,
             at,
             ahead: None,
-            loaded: 0,
+            loaded: skip,
             done: false,
         })
     }
@@ -155,6 +164,8 @@ impl Drop for HistoryStream {
     }
 }
 
+pub(crate) type PageRead = (Option<HistoryStream>, Result<(Vec<Commit>, bool), String>);
+
 pub(crate) fn read(
     repo: &Repository,
     view: &GraphView,
@@ -163,10 +174,10 @@ pub(crate) fn read(
     rows: usize,
     wanted: &[String],
     anchor: Option<&str>,
-) -> (Option<HistoryStream>, Result<(Vec<Commit>, bool), String>) {
+) -> PageRead {
     let mut stream = match stream {
         Some(stream) => stream,
-        None => match HistoryStream::open(repo, view) {
+        None => match HistoryStream::open_at(repo, view, skip) {
             Ok(stream) => stream,
             Err(error) => return (None, Err(error)),
         },
@@ -198,6 +209,18 @@ pub(crate) fn read(
             (Some(stream), Ok((page, more)))
         }
         Err(error) => (None, Err(error)),
+    }
+}
+
+pub(crate) fn resume(repo: &Repository, view: &GraphView, skip: usize, rows: usize, tail: &str) -> Option<PageRead> {
+    let mut stream = match HistoryStream::open_at(repo, view, skip.checked_sub(1)?) {
+        Ok(stream) => stream,
+        Err(error) => return Some((None, Err(error))),
+    };
+    match stream.next(1) {
+        Ok(last) if last.first().is_some_and(|commit| commit.oid == tail) => Some(read(repo, view, Some(stream), skip, rows, &[], None)),
+        Ok(_) => None,
+        Err(error) => Some((None, Err(error))),
     }
 }
 
@@ -453,6 +476,31 @@ mod tests {
         let pid = open.child.id() as i32;
         drop(open);
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    #[test]
+    fn a_released_child_resumes_at_the_next_commit_and_detects_a_shifted_history() {
+        let f = Fixture::new();
+        commit(&f, "a.txt", "Root");
+        linear(&f, PAGE * 12);
+        let view = GraphView::default();
+        let (stream, first) = read(&f.repo, &view, None, 0, PAGE, &[], None);
+        let (first, more) = first.unwrap();
+        assert!(more);
+        let stream = stream.unwrap();
+        let pid = stream.child.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        drop(stream);
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+
+        let tail = &first.last().unwrap().oid;
+        let (_, resumed) = resume(&f.repo, &view, first.len(), 10, tail).unwrap();
+        let (resumed, more) = resumed.unwrap();
+        assert!(more);
+        assert_eq!(resumed, f.repo.history(PAGE, 10).unwrap());
+
+        f.git(&["commit", "--allow-empty", "-qm", "Moved the history"]);
+        assert!(resume(&f.repo, &view, first.len(), 10, tail).is_none());
     }
 
     #[test]

@@ -25,7 +25,7 @@ const LANE_COUNT: usize = 16;
 const TWELVE_LANES: f32 = 16. + 11. * 14. + 22.;
 const SIXTEEN_LANES: f32 = 16. + 15. * 14. + 22.;
 
-fn import(root: &Path, stream: &[u8]) -> Result<()> {
+pub(super) fn import(root: &Path, stream: &[u8]) -> Result<()> {
     let mut child = repository::bundled_command(root)?
         .args(["fast-import", "--quiet"])
         .stdin(Stdio::piped())
@@ -41,7 +41,7 @@ fn import(root: &Path, stream: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn commit_record(stream: &mut Vec<u8>, mark: usize, author: &str, subject: &str) {
+pub(super) fn commit_record(stream: &mut Vec<u8>, mark: usize, author: &str, subject: &str) {
     let time = 1_700_000_000 + mark * 60;
     stream.extend_from_slice(
         format!(
