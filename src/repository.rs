@@ -518,10 +518,18 @@ pub(crate) fn clone_command(directory: &Path) -> Result<Command> {
 }
 
 fn timeouts(command: &mut Command, read: Command) {
+    timeouts_for(command, own_ssh_command(read).is_some());
+}
+
+fn timeouts_for(command: &mut Command, own: bool) {
     command.args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"]);
-    if let Some(program) = ssh_for(own_ssh_command(read).is_some(), ssh_program()) {
+    if let Some(program) = ssh_for(own, ssh_program()) {
         command.env("GIT_SSH_COMMAND", program);
     }
+}
+
+pub(crate) fn ssh_from_environment() -> bool {
+    !cfg!(test) && ["GIT_SSH_COMMAND", "GIT_SSH"].into_iter().any(|variable| env::var_os(variable).is_some())
 }
 
 fn ssh_for(own: bool, chosen: Option<String>) -> Option<String> {
@@ -670,6 +678,14 @@ impl Repository {
     pub(crate) fn network_command(&self) -> Result<Command> {
         let mut command = self.command();
         timeouts(&mut command, self.read_command());
+        crate::auth::configure_transport(self, &mut command)?;
+        answers(&mut command);
+        Ok(command)
+    }
+
+    pub(crate) fn network_command_with(&self, own_ssh: bool) -> Result<Command> {
+        let mut command = self.command();
+        timeouts_for(&mut command, own_ssh || ssh_from_environment());
         crate::auth::configure_transport(self, &mut command)?;
         answers(&mut command);
         Ok(command)

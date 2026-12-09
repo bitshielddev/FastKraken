@@ -62,16 +62,30 @@ impl std::fmt::Debug for Credential {
 }
 
 
+pub(crate) const DECLINED: &str = "fastkraken-askpass: declined: ";
+
 pub(crate) fn helper(question: &OsStr) -> i32 {
     let socket = env::var_os(SOCKET).unwrap_or_default();
     let token = env::var(TOKEN).unwrap_or_default();
-    match ask(Path::new(&socket), &token, &question.to_string_lossy()) {
+    let question = question.to_string_lossy();
+    match ask(Path::new(&socket), &token, &question) {
         Some(answer) => {
             let mut out = std::io::stdout().lock();
             if writeln!(out, "{answer}").and_then(|_| out.flush()).is_ok() { 0 } else { 1 }
         }
+        None if token.is_empty() || socket.is_empty() => {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "{}", marker(&question)).and_then(|_| err.flush());
+            1
+        }
         None => 1,
     }
+}
+
+pub(crate) fn marker(question: &str) -> String {
+    let question = plain(question);
+    let said: Vec<&str> = question.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    format!("{DECLINED}{}", said.join(" "))
 }
 
 pub(crate) fn ask(socket: &Path, token: &str, question: &str) -> Option<String> {
@@ -336,6 +350,7 @@ struct Talk {
     declined: bool,
     shown: u32,
     chosen: Option<String>,
+    keep: bool,
 }
 
 struct Pending {
@@ -402,6 +417,14 @@ impl Session {
 
     pub(crate) fn choose_passphrase(&self, passphrase: String) {
         self.talk().chosen = Some(passphrase);
+    }
+
+    pub(crate) fn keep_by_default(&self) {
+        self.talk().keep = true;
+    }
+
+    fn kept(&self) -> bool {
+        self.talk().keep
     }
 
     fn known(&self, question: &Question) -> Option<String> {
@@ -649,7 +672,7 @@ pub(crate) fn describe(ask: &Ask) -> Spec {
             if host == "github.com" && ask.connect {
                 spec = spec.choice("Connect GitHub instead", false);
             }
-            spec.tick = Some(("Remember in Keychain".into(), false));
+            spec.tick = Some(("Remember in Keychain".into(), ask.session.kept()));
             spec
         }
         Question::Passphrase { key } => {

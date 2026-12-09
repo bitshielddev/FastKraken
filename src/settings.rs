@@ -210,6 +210,8 @@ pub(crate) struct Memory {
     pub(crate) collections: Vec<crate::collections::Collection>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) overview: Option<Pinned>,
+    #[serde(deserialize_with = "storage::lenient_list")]
+    pub(crate) fetched: Vec<crate::overview::fetch::Fetched>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -737,6 +739,7 @@ fn merged<T: Serialize>(
             (_, None) => value,
             ("repositories", Some(theirs)) => repositories(&value, before, theirs),
             ("collections", Some(theirs)) => crate::collections::merged(&value, before, theirs),
+            ("fetched", Some(theirs)) => crate::overview::fetch::merged(&value, theirs),
             (_, Some(theirs)) if before == Some(&value) => theirs.clone(),
             _ => value,
         };
@@ -807,6 +810,14 @@ mod tests {
             projects: Some(b"/tmp/projects".to_vec()),
             collections: Vec::new(),
             overview: Some(Pinned { shown: "collection".into(), collection: Some(7), front: true }),
+            fetched: vec![crate::overview::fetch::Fetched {
+                dir: b"/tmp/Cedar/.git".to_vec(),
+                at: Some(1_795_000_100),
+                tried: Some(1_795_000_160),
+                trouble: Some(crate::overview::fetch::Trouble::Offline { host: Some("github.com".into()) }),
+                failures: 1,
+                noted: 1_795_000_160,
+            }],
         };
         crate::collections::make(&mut memory.collections, 7, "Cedar platform", Some(Path::new("/tmp/cedar")), &[PathBuf::from("/tmp/cedar/api")]).unwrap();
         memory.add_recent(Path::new("/tmp/Oak"), 1_795_000_000);

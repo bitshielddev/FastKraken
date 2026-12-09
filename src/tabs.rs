@@ -318,6 +318,10 @@ pub(crate) fn root_at(index: usize, cx: &App) -> Option<PathBuf> {
     strip(cx)?.tabs.get(index)?.root.clone()
 }
 
+pub(crate) fn held(cx: &App) -> Vec<PathBuf> {
+    strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().flat_map(|shown| shown.held.iter().cloned()).collect())
+}
+
 pub(crate) fn open_roots(cx: &App) -> Vec<PathBuf> {
     strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().filter_map(|shown| shown.root.clone()).collect())
 }
@@ -382,6 +386,7 @@ pub(crate) struct Shown {
     pub(crate) stale: bool,
     pub(crate) pinned: bool,
     pub(crate) needs: Option<(usize, bool)>,
+    pub(crate) held: Vec<PathBuf>,
 }
 
 pub(crate) struct Strip {
@@ -476,6 +481,11 @@ impl Shown {
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
             needs: pinned.then(|| needs(open.ui.repos.shown(), cx)).flatten(),
+            held: match &open.repo {
+                Some(repo) if crate::autofetch::held(&open.ui.jobs, open.ui.operation.active()) => vec![repo.common_dir().to_owned(), repo.root.clone()],
+                Some(_) => Vec::new(),
+                None => open.ui.repos.working(),
+            },
             pinned,
         }
     }

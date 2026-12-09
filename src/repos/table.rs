@@ -167,7 +167,7 @@ fn sync_text(text: String, width: f32) -> String {
 const TICK: f32 = 24.;
 const REQUEST: f32 = 70.;
 const LAST: f32 = 40.;
-const FETCHED: f32 = 50.;
+const FETCHED: f32 = 64.;
 const GAP: f32 = 6.;
 const STATE: f32 = 120.;
 
@@ -257,7 +257,7 @@ impl Ranked {
 }
 
 pub(crate) fn judged(row: Listed, record: Option<&Record>, kept: bool, confirm: Duration, now: i64) -> Ranked {
-    let verdict = rank::judge(&row.path, record.and_then(|record| record.state.as_ref()), row.missing, now);
+    let verdict = rank::judge(&row.path, record.and_then(|record| record.state.as_ref()), row.missing, record.and_then(|record| record.fetch.as_ref()), now);
     let summary = record.and_then(Record::summary);
     let attention = record.map(|record| &record.attention);
     let (ahead, behind) = summary.and_then(|summary| summary.sync).unwrap_or_default();
@@ -449,13 +449,35 @@ pub(crate) struct Cells {
     pub(crate) changes: Option<String>,
     pub(crate) last: Option<String>,
     pub(crate) fetched: Option<String>,
+    pub(crate) stale: bool,
     pub(crate) detail: Vec<String>,
+}
+
+pub(crate) fn fetched_age(seconds: i64) -> String {
+    match rank::short_age(seconds).as_str() {
+        "now" => "just now".to_owned(),
+        age => format!("{age} ago"),
+    }
+}
+
+pub(crate) fn fetch_facts(record: Option<&Record>, now: i64) -> (Option<String>, bool) {
+    let Some(record) = record else { return (None, false) };
+    if record.fetching {
+        return (Some("Fetching…".to_owned()), false);
+    }
+    let at = record.fetch.as_ref().map_or(record.filled, |entry| entry.at);
+    let stale = match &record.fetch {
+        Some(entry) => entry.stale(now),
+        None => record.filled.is_some_and(|at| now - at > overview::fetch::STALE),
+    };
+    (at.map(|at| fetched_age(now - at)), stale && at.is_some() || record.fetch.as_ref().is_some_and(|entry| entry.trouble.is_some()))
 }
 
 pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind, &Step)>, now: i64) -> Cells {
     let shown = live(&ranked.row, record, step, now);
     let ready = record.and_then(Record::summary).filter(|_| !ranked.row.missing);
     let pending = step.filter(|(_, step)| matches!(step, Step::Waiting | Step::Running));
+    let fetched = fetch_facts(record.filter(|_| !ranked.row.missing), now);
     let state = match (pending, &ranked.verdict) {
         (Some((kind, step)), _) => (step_text(kind, step).0, None),
         (None, Some(verdict)) => (verdict.reason.clone(), Some(verdict.condition.tint())),
@@ -467,7 +489,8 @@ pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind
         sync: ready.and(shown.sync.map(|(text, _)| text)),
         changes: ready.and(shown.changes.map(|(text, _)| text)),
         last: ready.and_then(|summary| summary.commits.first()).map(|commit| rank::short_age(now - commit.time)),
-        fetched: record.filter(|_| !ranked.row.missing).and_then(|record| record.fetched).map(|fetched| rank::short_age(now - fetched)),
+        fetched: fetched.0,
+        stale: fetched.1,
         detail: shown.detail,
     }
 }
@@ -1090,6 +1113,7 @@ fn table_row<T: Desk>(
         .flex()
         .items_center()
         .gap_1()
+        .children(ranked.condition().and_then(Condition::icon).map(|icon| kit::icon(icon).size(px(11.)).flex_shrink_0().text_color(rgb(state_ink))))
         .child(kit::fit(state_text).size(TEXT_SMALL).color(state_ink).grow())
         .when(slow, |d| d.child(kit::icon("history").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
         .when_some(next, |d, (label, action)| {
@@ -1130,7 +1154,7 @@ fn table_row<T: Desk>(
         .child(cell(sizes.changes, cells.changes, if ranked.changed { palette().modified } else { palette().text_3 }))
         .when(layout.request, |d| d.child(cell(REQUEST, None, palette().text_3)))
         .when(layout.last, |d| d.child(cell(LAST, cells.last, palette().text_3)))
-        .when(layout.fetched, |d| d.child(cell(FETCHED, cells.fetched, palette().text_3)))
+        .when(layout.fetched, |d| d.child(cell(FETCHED, cells.fetched, if cells.stale { palette().modified } else { palette().text_3 })))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |app, event: &MouseDownEvent, w, cx| {
@@ -1156,6 +1180,8 @@ pub(crate) fn next_action(ranked: &Ranked, offers: &[super::panel::Offered; 3]) 
     let path = ranked.row.path.clone();
     let run = |kind: Kind| offers.iter().find(|offer| offer.kind == kind && offer.blocked.is_none()).map(|_| Action::RunOn(kind, vec![path.clone()]));
     match ranked.condition()? {
+        Condition::SignIn => Some(("Sign in…", Action::SignIn(path))),
+        Condition::Offline | Condition::FetchFailed => run(Kind::Fetch).map(|action| ("Retry", action)),
         Condition::Behind => run(Kind::Pull).map(|action| ("Pull", action)),
         Condition::Ahead => run(Kind::Push).map(|action| ("Push", action)),
         Condition::Quiet | Condition::Missing | Condition::Unopenable | Condition::Unanswered => None,
@@ -1264,7 +1290,7 @@ mod tests {
             let (sizes, state) = widths(&layout(window));
             assert!(state >= STATE_ROOM - 0.5, "{window}: {sizes:?} {state}");
         }
-        assert_eq!(widths(&wide), (Widths { repo: 150., branch: 110., sync: 62., changes: 78. }, 274.));
+        assert_eq!(widths(&wide), (Widths { repo: 150., branch: 110., sync: 62., changes: 78. }, 260.));
         let (usual, _) = widths(&usual);
         assert!(usual.sync == 62. && usual.changes == 78. && usual.branch < 110. && usual.repo < 150. && usual.branch > 64., "{usual:?}");
         let (least, state) = widths(&least);

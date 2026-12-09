@@ -767,6 +767,18 @@ pub(crate) fn fetch_every(repo: &Repository, prune: bool) -> Result<String, Stri
     backend::fetch_all(repo, prune)
 }
 
+pub(crate) fn prunes_tracking_only(refspec: &str) -> bool {
+    backend::tracking_only(refspec)
+}
+
+pub(crate) fn fetch_summary(output: &[u8]) -> String {
+    backend::fetched(output)
+}
+
+pub(crate) fn pruning(prune: bool) -> &'static str {
+    backend::pruning(prune)
+}
+
 pub(crate) fn fast_forward_checked_out(repo: &Repository, branch: &str, head: &str) -> Result<String, String> {
     backend::fast_forward_checked_out(repo, branch, head)
 }

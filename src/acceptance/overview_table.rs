@@ -50,11 +50,11 @@ impl Grove {
     }
 }
 
-fn utf8(path: &Path) -> Result<&str> {
+pub(super) fn utf8(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| "The sandbox path is not UTF-8".into())
 }
 
-fn own(root: &Path) -> Result<()> {
+pub(super) fn own(root: &Path) -> Result<()> {
     for (key, value) in [
         ("user.name", "Cedar Contributor"),
         ("user.email", "cedar@example.invalid"),
@@ -66,7 +66,7 @@ fn own(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cloned(base: &Path, origin: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn cloned(base: &Path, origin: &Path, name: &str) -> Result<PathBuf> {
     let path = base.join("trees").join(name);
     git(base, &["clone", "-q", utf8(origin)?, utf8(&path)?])?;
     own(&path)?;
@@ -160,11 +160,11 @@ fn ids(rows: &[Row]) -> Vec<&'static str> {
 }
 
 impl Replay<'_> {
-    fn table(&mut self) -> Result<table::Shown> {
+    pub(super) fn table(&mut self) -> Result<table::Shown> {
         Ok(self.tab.read_with(self.cx, |tab, cx| table::shown(&tab.ui, cx))?)
     }
 
-    fn needs(&mut self) -> Result<Option<(usize, bool)>> {
+    pub(super) fn needs(&mut self) -> Result<Option<(usize, bool)>> {
         Ok(self.cx.update(|cx| tabs::strip(cx).and_then(|strip| strip.tabs.first().and_then(|shown| shown.needs)))?)
     }
 
@@ -183,7 +183,7 @@ impl Replay<'_> {
         }
     }
 
-    fn ranked(&mut self, path: &Path) -> Result<table::Ranked> {
+    pub(super) fn ranked(&mut self, path: &Path) -> Result<table::Ranked> {
         let wanted = path.to_owned();
         let found = self.tab.read_with(self.cx, move |tab, cx| table::ranked(&tab.ui, cx).into_iter().find(|row| row.row.path == wanted))?;
         found.ok_or_else(|| format!("{} is not in the table", path.display()).into())
@@ -769,6 +769,6 @@ impl Replay<'_> {
             return Err(format!("Seedling's panel lists staged {staged:?}").into());
         }
         self.pass();
-        Ok(())
+        self.overview_fetching(base).await
     }
 }

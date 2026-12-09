@@ -6,7 +6,7 @@ use crate::{
     theme::*,
     view::{self, Desk, Ui},
 };
-use gpui::{Context, Window, div, prelude::*, rgb};
+use gpui::{App, Context, Window, div, prelude::*, rgb};
 use crate::theme::px;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -50,6 +50,7 @@ pub(crate) struct State {
     pub(crate) failures: u32,
     pub(crate) failed: Option<Failed>,
     pub(crate) due: bool,
+    pub(crate) covered: Option<bool>,
 }
 
 impl State {
@@ -65,9 +66,13 @@ pub(crate) fn interval(minutes: u32, failures: u32) -> Option<Duration> {
     if minutes == 0 {
         return None;
     }
-    let longest = minutes.max(BACKOFF_MINUTES);
-    let doubled = (0..failures.min(16)).fold(minutes, |every, _| every.saturating_mul(2).min(longest));
-    Some(Duration::from_secs(u64::from(doubled) * 60))
+    let minute = |count: u32| Duration::from_secs(u64::from(count) * 60);
+    Some(doubled(minute(minutes), failures, minute(minutes.max(BACKOFF_MINUTES))))
+}
+
+pub(crate) fn doubled(base: Duration, failures: u32, longest: Duration) -> Duration {
+    let longest = longest.max(base);
+    (0..failures.min(16)).fold(base, |every, _| every.saturating_mul(2).min(longest))
 }
 
 pub(crate) fn held(jobs: &jobs::State, operating: bool) -> bool {
@@ -101,7 +106,7 @@ pub(crate) fn last_fetched(fetched: Option<i64>, now: i64) -> String {
 }
 
 pub(crate) fn line(ui: &Ui) -> String {
-    if ui.jobs.background().is_some() {
+    if ui.jobs.background().is_some() || ui.autofetch.covered == Some(true) {
         return TITLE.to_owned();
     }
     last_fetched(ui.autofetch.fetched, view::now())
@@ -131,7 +136,29 @@ pub(crate) fn arm(tab: &mut Tab, cx: &mut Context<Tab>) {
     .detach();
 }
 
+fn covered(tab: &mut Tab, cx: &App) -> bool {
+    let covered = tab.repo.as_ref().and_then(|repo| crate::overview::covering(repo, cx));
+    let state = &mut tab.ui.autofetch;
+    let Some(covered) = covered else {
+        state.covered = None;
+        return false;
+    };
+    state.covered = Some(covered.running);
+    state.since = Some(Instant::now());
+    state.due = false;
+    state.failures = 0;
+    state.failed = None;
+    if covered.at.is_some() {
+        state.fetched = covered.at;
+    }
+    true
+}
+
 fn check(tab: &mut Tab, now: Instant, cx: &mut Context<Tab>) {
+    if covered(tab, cx) {
+        cx.notify();
+        return;
+    }
     if tab.ui.autofetch.due {
         resume(tab, cx);
         return;
@@ -143,6 +170,9 @@ fn check(tab: &mut Tab, now: Instant, cx: &mut Context<Tab>) {
 }
 
 fn tick(tab: &mut Tab, cx: &mut Context<Tab>) {
+    if covered(tab, cx) {
+        return;
+    }
     if tab.repo.is_none() || tab.ui.refs.remotes.is_empty() {
         tab.ui.autofetch.since = Some(Instant::now());
         return;

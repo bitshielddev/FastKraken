@@ -2186,6 +2186,7 @@ fn main() {
         environment::use_login_shell(settings::settings(cx).login_path, cx);
         engine::apply_saved(cx);
         cx.on_app_quit(|cx| {
+            overview::remember(cx);
             settings::flush(cx);
             repository::stop_running();
             askpass::stop();

@@ -18,6 +18,7 @@ mod mcp;
 pub(crate) use mcp::pause_agent_write;
 mod overview;
 mod overview_tab;
+mod overview_fetch;
 mod overview_table;
 #[cfg(feature = "publish-replay")]
 mod publishing;
@@ -61,7 +62,8 @@ const OVERVIEW: &[&str] = &[
     "OVW01", "OVW02", "OVW03", "OVW04", "OVW05", "OVW06", "OVW07", "OVW08", "OVW09", "OVW10", "OVW11", "OVW12", "OVW13", "OVW14",
     "OVW15", "OVW16", "OVW17", "OVW18", "OVW19", "OVW20", "OVW21", "OVW22", "OVW23", "OVW24", "OVW25", "OVW26",
     "OVW27", "OVW28", "OVW29", "OVW30", "OVW31", "OVW32", "OVW33", "OVW34", "OVW35", "OVW36", "OVW37", "OVW38", "OVW39", "OVW40",
-    "OVW41", "OVW42", "OVW43", "OVW44", "OVW45", "OVW46", "OVW47",
+    "OVW41", "OVW42", "OVW43", "OVW44", "OVW45", "OVW46", "OVW47", "OVW48", "OVW49", "OVW50", "OVW51", "OVW52", "OVW53",
+    "OVW54",
 ];
 
 const GAP_WAVES: &[(u8, &[&str])] =

@@ -265,6 +265,7 @@ pub(crate) enum Action {
     Keep(PathBuf, bool),
     Mute(PathBuf, bool),
     Reveal(PathBuf),
+    SignIn(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -391,6 +392,7 @@ pub(crate) struct State {
     scanning: Option<u64>,
     tickets: u64,
     batch: Option<Batch>,
+    signing: Option<PathBuf>,
     scroll: UniformListScrollHandle,
     viewer: Option<overview::Viewer>,
     memory: Option<Subscription>,
@@ -425,6 +427,7 @@ impl State {
             scanning: None,
             tickets: 0,
             batch: None,
+            signing: None,
             scroll: UniformListScrollHandle::default(),
             viewer: None,
             memory: None,
@@ -490,6 +493,11 @@ impl State {
 
     pub(crate) fn running(&self) -> bool {
         self.batch.as_ref().is_some_and(|batch| !batch.finished())
+    }
+
+    pub(crate) fn working(&self) -> Vec<PathBuf> {
+        let running = self.batch.iter().flat_map(|batch| batch.rows.iter().filter(|(_, step)| *step == Step::Running).map(|(path, _)| path.clone()));
+        running.chain(self.signing.clone()).collect()
     }
 
     pub(crate) fn shown(&self) -> Option<u64> {
@@ -1112,6 +1120,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Refresh => {}
         Action::Run(kind) => run(tab, kind, cx),
         Action::RunOn(kind, paths) => run_paths(tab, kind, paths, cx),
+        Action::SignIn(path) => sign_in(tab, path, cx),
         Action::OpenTicked => {
             for path in ticked(&tab.ui, cx) {
                 if !tabs::open_elsewhere(path.clone(), |_, _| {}, cx) {
@@ -1415,6 +1424,9 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
         cx,
         move || work(kind, &working, prune),
         move |tab, result, cx| {
+            if kind == Kind::Fetch {
+                overview::report_fetch(&path, result.as_ref().map(|_| ()).map_err(Clone::clone), cx);
+            }
             overview::refresh(&path, cx);
             let Some(batch) = tab.ui.repos.batch.as_mut().filter(|batch| batch.ticket == ticket) else { return };
             batch.finish(&path, result);
@@ -1427,6 +1439,68 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
             cx.notify();
         },
     );
+}
+
+pub(crate) fn sign_in_blocked(ui: &Ui, cx: &App) -> Option<String> {
+    if ui.repos.running() {
+        return Some(BUSY.to_owned());
+    }
+    if ui.repos.signing.is_some() || overview::signing(cx) {
+        return Some("Wait for the sign-in under way to finish".to_owned());
+    }
+    ui.jobs.refusal()
+}
+
+fn sign_in(tab: &mut Tab, path: PathBuf, cx: &mut Context<Tab>) {
+    if let Some(reason) = sign_in_blocked(&tab.ui, cx) {
+        tab.refuse(reason, cx);
+        return;
+    }
+    let (repo, common, asked) = match overview::begin_sign_in(&path, cx) {
+        Ok(started) => started,
+        Err(reason) => {
+            tab.refuse(reason, cx);
+            return;
+        }
+    };
+    let name = display_name(&path, cx).unwrap_or_else(|| folder_name(&path));
+    let link = crate::jobs::Link::interactive();
+    if let Some(session) = link.session() {
+        session.keep_by_default();
+    }
+    let progress = format!("Fetching {name}…");
+    let spinner = tab.ui.notices.progress(progress.clone());
+    let id = tab.ui.jobs.start_network(crate::jobs::Spec::fetch(None), &progress, link.clone(), Some(spinner));
+    tab.ui.repos.signing = Some(path.clone());
+    crate::jobs::tick(&mut tab.ui, Instant::now());
+    crate::jobs::watch(tab, cx);
+    let prune = settings::settings(cx).prune_on_fetch;
+    let key = asked.as_ref().and_then(overview::fetch::Asked::key).map(PathBuf::from);
+    let work = move || {
+        link.enter(|| {
+            let places = crate::keys::Places::here();
+            if let (Some(key), Some(agent)) = (key, places.agent.as_deref()) {
+                let _ = crate::keys::add_to_agent(&key, Some(agent), places.keychain);
+            }
+            overview::fetch::by_hand(&repo, prune)
+        })
+    };
+    Tab::work(cx, work, move |tab, result, cx| {
+        tab.ui.repos.signing = None;
+        let ended = tab.ui.jobs.end_network(id);
+        crate::askpass::poll(tab, cx);
+        let stopped = ended.as_ref().is_none_or(|job| job.link.cancelled() || job.link.declined());
+        let notice = match &result {
+            _ if stopped => Notice::new(Tone::Info, "Sign-in cancelled", format!("{name} was not fetched.")),
+            Ok(fetched) => Notice::new(Tone::Success, format!("Signed in and fetched {name}"), fetched.clone()),
+            Err(trouble) => Notice::new(Tone::Error, format!("Fetching {name} failed"), trouble.sentence()),
+        };
+        tab.ui.notices.finish(spinner, notice);
+        let result = (!stopped).then(|| result.map(|_| ()));
+        overview::end_sign_in(&common, result, asked.as_ref(), cx);
+        cx.notify();
+    });
+    cx.notify();
 }
 
 fn announce(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -1507,6 +1581,11 @@ pub(crate) fn live(row: &Listed, record: Option<&overview::Record>, step: Option
     }
     if row.missing || matches!(record.and_then(|record| record.state.as_ref()), Some(overview::State::Missing)) {
         live.detail.insert(0, GONE.to_owned());
+    } else if let Some(entry) = record.and_then(|record| record.fetch.as_ref()) {
+        if entry.at.is_some() || entry.trouble.is_none() {
+            live.detail.push(crate::autofetch::last_fetched(entry.at, now));
+        }
+        live.detail.extend(entry.trouble.as_ref().map(overview::fetch::Trouble::sentence));
     } else if let Some(fetched) = record.and_then(|record| record.fetched) {
         live.detail.push(crate::autofetch::last_fetched(Some(fetched), now));
     }
@@ -1921,6 +2000,10 @@ pub(crate) fn row_menu(ui: &Ui, path: &Path, cx: &App) -> Vec<crate::commands::E
         let [fetch, pull, _] = panel::offered(&ui.repos, record, row.missing);
         (fetch.blocked, pull.blocked)
     };
+    let signing = overview::shared(cx).and_then(|model| model.read(cx).cache().fetched(path).is_some_and(overview::fetch::Fetched::needs_sign_in).then_some(()));
+    if signing.is_some() && !many {
+        entries.push(entry("overview.row-sign-in", "Sign in…".to_owned(), Some("lock"), Group::Sync, act(Action::SignIn(path.to_owned())), sign_in_blocked(ui, cx)));
+    }
     entries.push(entry("overview.row-fetch", what("Fetch"), Some("fetch"), Group::Sync, act(Action::RunOn(Kind::Fetch, chosen.clone())), fetch));
     entries.push(entry("overview.row-pull", what("Pull"), Some("arrow-down"), Group::Sync, act(Action::RunOn(Kind::Pull, chosen)), pull));
     entries.push(entry(

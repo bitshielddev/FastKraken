@@ -1,3 +1,4 @@
+pub(crate) mod fetch;
 pub(crate) mod fingerprint;
 pub(crate) mod pace;
 pub(crate) mod probe;
@@ -66,6 +67,10 @@ pub(crate) struct Record {
     pub(crate) health: Health,
     pub(crate) activity: Option<i64>,
     pub(crate) attention: Attention,
+    pub(crate) fetch: Option<fetch::Fetched>,
+    pub(crate) fetching: bool,
+    pub(crate) filled: Option<i64>,
+    setup: Option<fetch::Setup>,
     repo: Option<Repository>,
     fingerprint: Option<Fingerprint>,
     pointing: Option<u64>,
@@ -223,6 +228,7 @@ struct Checked {
     repo: Option<Repository>,
     fingerprint: Option<Fingerprint>,
     fetched: Option<i64>,
+    filled: Option<i64>,
     took: Option<Duration>,
     processes: usize,
     probed: bool,
@@ -280,6 +286,7 @@ fn check(path: &Path, known: Known, deadline: Instant, open: impl FnOnce(&Path) 
     };
     let before = Fingerprint::read(&repo, hint.as_deref());
     checked.fetched = crate::autofetch::fetched_at(&repo);
+    checked.filled = fetch::filled(&repo);
     checked.activity = before.activity();
     let seen = known.fingerprint.as_ref();
     if !known.probe && (known.summary.is_some() || known.failed) && seen == Some(&before) {
@@ -334,6 +341,7 @@ pub(crate) struct Cache {
     turns: u64,
     processes: u64,
     swept: Option<Instant>,
+    pub(crate) lane: fetch::Lane,
 }
 
 impl Cache {
@@ -666,6 +674,7 @@ impl Cache {
             record.repo = checked.repo;
             record.fingerprint = checked.fingerprint;
             record.fetched = checked.fetched;
+            record.filled = checked.filled;
             record.activity = checked.activity.or(record.activity);
             if let Some(state) = checked.state {
                 if !matches!(state, State::Ready(_)) {
@@ -673,7 +682,18 @@ impl Cache {
                 }
                 record.state = Some(state);
             }
-            let verdict = rank::judge(path, record.state.as_ref(), false, crate::view::now());
+            let wall = crate::view::now();
+            if let Some(common) = record.repo.as_ref().map(|repo| repo.common_dir().to_owned()) {
+                if let Some(mtime) = record.filled {
+                    let entry = self.lane.history.entry(common.clone()).or_insert_with(|| fetch::Fetched::new(&common));
+                    if entry.outside(mtime, wall) {
+                        self.lane.dirty = true;
+                        self.lane.retry.remove(&common);
+                    }
+                }
+                record.fetch = self.lane.history.get(&common).cloned();
+            }
+            let verdict = rank::judge(path, record.state.as_ref(), false, record.fetch.as_ref(), wall);
             record.attention.observe(verdict.as_ref(), now);
             let trial = record.health.trial();
             if checked.probed {
@@ -910,6 +930,165 @@ impl Cache {
         }
     }
 
+    fn fetch_targets(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut seen = HashSet::new();
+        self.members
+            .iter()
+            .take(self.boundary)
+            .filter_map(|path| {
+                let record = self.records.get(path)?;
+                let repo = record.repo.as_ref().filter(|_| !matches!(record.state, Some(State::Missing)))?;
+                let common = repo.common_dir().to_owned();
+                seen.insert(common.clone()).then(|| (common, path.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn covers(&self, common: &Path) -> bool {
+        self.running && self.lane.on && self.lane.every.is_some() && self.fetch_targets().iter().any(|(target, _)| target == common)
+    }
+
+    pub(crate) fn fetched(&self, path: &Path) -> Option<&fetch::Fetched> {
+        let repo = self.records.get(path)?.repo.as_ref()?;
+        self.lane.history.get(repo.common_dir())
+    }
+
+    fn holds(record: &Record, common: &Path, path: &Path, held: &[PathBuf]) -> bool {
+        record.summary().is_some_and(|summary| summary.operation.is_some())
+            || held.iter().any(|place| place == common || place == path || record.repo.as_ref().is_some_and(|repo| *place == repo.root))
+    }
+
+    fn fetch_next(&self, now: Instant, wall: i64, held: &[PathBuf]) -> (Option<(PathBuf, PathBuf)>, Option<Instant>) {
+        let lane = &self.lane;
+        if !self.running || !lane.on || lane.running.is_some() {
+            return (None, None);
+        }
+        let Some(every) = lane.every else { return (None, None) };
+        if lane.row.paused(now) {
+            return (None, lane.row.until);
+        }
+        let targets = self.fetch_targets();
+        if targets.is_empty() {
+            return (None, None);
+        }
+        let period = fetch::slowed(fetch::period(every, targets.len(), lane.timing.spacing), lane.idle, now, lane.timing.idle);
+        let spread = lane.started.map_or(now, |at| at + fetch::gap(period, targets.len()));
+        let mut best: Option<(Instant, PathBuf, PathBuf)> = None;
+        let mut blocked = false;
+        for (common, path) in targets {
+            let Some(record) = self.records.get(&path) else { continue };
+            let retry = lane.retry.contains(&common);
+            let entry = lane.history.get(&common);
+            if lane.signing.as_ref() == Some(&common) || (entry.is_some_and(fetch::Fetched::needs_sign_in) && !retry) {
+                continue;
+            }
+            let at = if retry {
+                now
+            } else {
+                let last = entry.and_then(fetch::Fetched::last).max(record.fetched);
+                let due = fetch::due(last, fetch::wait(period, entry.map_or(0, |entry| entry.failures), every));
+                fetch::instant(due, wall, now).max(spread)
+            };
+            if at <= now && Self::holds(record, &common, &path, held) {
+                blocked = true;
+                continue;
+            }
+            if best.as_ref().is_none_or(|(when, _, _)| at < *when) {
+                best = Some((at, common, path));
+            }
+        }
+        let recheck = blocked.then(|| now + lane.timing.spacing.max(Duration::from_secs(1)));
+        match best {
+            Some((at, common, path)) if at <= now => (Some((common, path)), None),
+            Some((at, _, _)) => (None, Some(recheck.map_or(at, |recheck| recheck.min(at)))),
+            None => (None, recheck),
+        }
+    }
+
+    fn mark_fetching(&mut self, common: &Path, on: bool) {
+        for record in self.records.values_mut() {
+            if record.repo.as_ref().is_some_and(|repo| repo.common_dir() == common) {
+                record.fetching = on;
+            }
+        }
+    }
+
+    fn share(&mut self, common: &Path, now: Instant) -> Vec<PathBuf> {
+        let entry = self.lane.history.get(common).cloned();
+        let wall = crate::view::now();
+        let mut shared = Vec::new();
+        for (path, record) in self.records.iter_mut() {
+            if record.repo.as_ref().is_some_and(|repo| repo.common_dir() == common) {
+                record.fetch = entry.clone();
+                let verdict = rank::judge(path, record.state.as_ref(), false, record.fetch.as_ref(), wall);
+                record.attention.observe(verdict.as_ref(), now);
+                shared.push(path.clone());
+            }
+        }
+        shared
+    }
+
+    fn note_fetch(&mut self, common: &Path, result: Result<(), fetch::Trouble>, now: Instant, wall: i64) {
+        let offline = matches!(result, Err(fetch::Trouble::Offline { .. }));
+        self.lane.row.note(offline, now, self.lane.timing.pause);
+        self.lane.retry.remove(common);
+        let entry = self.lane.history.entry(common.to_owned()).or_insert_with(|| fetch::Fetched::new(common));
+        if entry.note(result, wall) {
+            self.lane.dirty = true;
+        }
+        for path in self.share(common, now) {
+            self.want(&path, CHECK);
+        }
+    }
+
+    fn fetch_landed(&mut self, common: &Path, path: &Path, landed: fetch::Landed, now: Instant, wall: i64) {
+        self.lane.running = None;
+        self.lane.fetches += 1;
+        self.processes += landed.processes as u64;
+        if let (Some(record), Some(setup)) = (self.records.get_mut(path), landed.setup) {
+            record.setup = Some(setup);
+        }
+        self.mark_fetching(common, false);
+        match landed.outcome {
+            fetch::Outcome::Done(result) => self.note_fetch(common, result, now, wall),
+            fetch::Outcome::Nowhere => {
+                self.lane.history.entry(common.to_owned()).or_insert_with(|| fetch::Fetched::new(common)).tried = Some(wall);
+            }
+        }
+    }
+
+    fn signed_in(&mut self, common: &Path, asked: Option<&fetch::Asked>) {
+        let hosts: Vec<String> = self
+            .records
+            .values()
+            .filter(|record| record.repo.as_ref().is_some_and(|repo| repo.common_dir() == common))
+            .filter_map(|record| record.setup.as_ref())
+            .flat_map(|setup| setup.hosts.iter().cloned())
+            .chain(asked.and_then(fetch::Asked::host).map(str::to_owned))
+            .collect();
+        let key = asked.and_then(fetch::Asked::key);
+        let setups: HashMap<PathBuf, &fetch::Setup> = self
+            .records
+            .values()
+            .filter_map(|record| Some((record.repo.as_ref()?.common_dir().to_owned(), record.setup.as_ref()?)))
+            .collect();
+        let retry: Vec<PathBuf> = self
+            .lane
+            .history
+            .iter()
+            .filter(|(other, entry)| other.as_path() != common && entry.needs_sign_in())
+            .filter(|(other, entry)| {
+                let asked = entry.trouble.as_ref().and_then(fetch::Trouble::asked);
+                let same_key = key.is_some() && asked.and_then(fetch::Asked::key) == key;
+                let same_host = asked.and_then(fetch::Asked::host).is_some_and(|host| hosts.iter().any(|known| known == host))
+                    || setups.get(*other).is_some_and(|setup| setup.hosts.iter().any(|host| hosts.contains(host)));
+                same_key || same_host
+            })
+            .map(|(other, _)| other.clone())
+            .collect();
+        self.lane.retry.extend(retry);
+    }
+
     fn expire(&mut self, path: &Path) -> bool {
         let showing = self.showing;
         let Some(record) = self.records.get_mut(path) else { return false };
@@ -922,7 +1101,7 @@ impl Cache {
         record.work = 0;
         record.seen = Some(showing);
         record.state = Some(State::Unanswered);
-        let verdict = rank::judge(path, record.state.as_ref(), false, crate::view::now());
+        let verdict = rank::judge(path, record.state.as_ref(), false, record.fetch.as_ref(), crate::view::now());
         record.attention.observe(verdict.as_ref(), Instant::now());
         self.limiter.give();
         true
@@ -946,8 +1125,10 @@ pub(crate) struct Overview {
 
 impl Default for Overview {
     fn default() -> Self {
+        let mut cache = Cache::default();
+        cache.lane.on = !cfg!(test) && !crate::acceptance::replaying();
         Self {
-            cache: Cache::default(),
+            cache,
             pace: Pace::default(),
             active: true,
             viewers: Vec::new(),
@@ -1095,6 +1276,89 @@ pub(crate) fn activated(active: bool, cx: &mut App) {
     model.update(cx, |overview, cx| overview.activate(active, cx));
 }
 
+pub(crate) struct Covered {
+    pub(crate) at: Option<i64>,
+    pub(crate) running: bool,
+}
+
+pub(crate) fn covering(repo: &Repository, cx: &App) -> Option<Covered> {
+    let overview = shared(cx)?;
+    let cache = &overview.read(cx).cache;
+    let common = repo.common_dir();
+    if !cache.covers(common) {
+        return None;
+    }
+    let entry = cache.lane.history.get(common);
+    let running = cache.lane.running.as_deref() == Some(common) || cache.lane.signing.as_deref() == Some(common);
+    Some(Covered { at: entry.and_then(|entry| entry.at), running })
+}
+
+pub(crate) fn signing(cx: &App) -> bool {
+    shared(cx).is_some_and(|overview| overview.read(cx).cache.lane.signing.is_some())
+}
+
+pub(crate) fn begin_sign_in(path: &Path, cx: &mut App) -> Result<(Repository, PathBuf, Option<fetch::Asked>), String> {
+    let model = model(cx);
+    model.update(cx, |overview, cx| {
+        let lane = &overview.cache.lane;
+        if lane.signing.is_some() {
+            return Err("Wait for the sign-in under way to finish".to_owned());
+        }
+        let repo = overview.cache.records.get(path).and_then(|record| record.repo.clone()).ok_or_else(|| "Wait for the first check of this repository".to_owned())?;
+        let common = repo.common_dir().to_owned();
+        if lane.running.as_ref() == Some(&common) {
+            return Err("Wait for the background fetch of this repository to finish".to_owned());
+        }
+        let asked = lane.history.get(&common).and_then(|entry| entry.trouble.as_ref()).and_then(fetch::Trouble::asked).cloned();
+        overview.cache.lane.signing = Some(common.clone());
+        overview.cache.mark_fetching(&common, true);
+        cx.notify();
+        Ok((repo, common, asked))
+    })
+}
+
+pub(crate) fn end_sign_in(common: &Path, result: Option<Result<(), fetch::Trouble>>, asked: Option<&fetch::Asked>, cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        let now = Instant::now();
+        overview.cache.lane.signing = None;
+        overview.cache.mark_fetching(common, false);
+        if let Some(result) = result {
+            let worked = result.is_ok();
+            overview.cache.note_fetch(common, result, now, crate::view::now());
+            if worked {
+                overview.cache.signed_in(common, asked);
+            }
+        }
+        overview.remember(cx);
+        overview.pump(cx);
+        cx.notify();
+    });
+}
+
+pub(crate) fn report_fetch(path: &Path, result: Result<(), String>, cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        let Some(record) = overview.cache.records.get(path) else { return };
+        let Some(common) = record.repo.as_ref().map(|repo| repo.common_dir().to_owned()) else { return };
+        let hosts = record.setup.as_ref().map(|setup| setup.hosts.clone()).unwrap_or_default();
+        let result = result.map_err(|said| fetch::classify(&said, &hosts));
+        overview.cache.note_fetch(&common, result, Instant::now(), crate::view::now());
+        overview.remember(cx);
+        cx.notify();
+    });
+}
+
+pub(crate) fn remember(cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        if overview.cache.lane.loaded {
+            overview.cache.lane.dirty = true;
+        }
+        overview.remember(cx);
+    });
+}
+
 impl Overview {
     pub(crate) fn cache(&self) -> &Cache {
         &self.cache
@@ -1106,6 +1370,41 @@ impl Overview {
 
     pub(crate) fn set_pace(&mut self, pace: Pace) {
         self.pace = pace;
+    }
+
+    pub(crate) fn set_fetching(&mut self, on: bool, every: Option<Duration>, timing: fetch::Timing, cx: &mut Context<Self>) {
+        let lane = &mut self.cache.lane;
+        lane.on = on;
+        lane.pinned = true;
+        lane.every = every;
+        lane.timing = timing;
+        lane.row = fetch::Row::default();
+        lane.started = None;
+        self.pump(cx);
+    }
+
+    fn remember(&mut self, cx: &mut App) {
+        if !std::mem::take(&mut self.cache.lane.dirty) {
+            return;
+        }
+        let list = fetch::listed(&self.cache.lane.history);
+        crate::settings::Memory::update(cx, |memory| memory.fetched = list);
+    }
+
+    fn load(&mut self, cx: &App) {
+        if self.cache.lane.loaded {
+            return;
+        }
+        let saved = crate::settings::memory(cx).map(|memory| memory.fetched.clone()).unwrap_or_default();
+        self.cache.lane.load(&saved);
+    }
+
+    fn pace_fetching(&mut self, cx: &App) {
+        if self.cache.lane.pinned {
+            return;
+        }
+        let minutes = crate::settings::peek(cx, |settings| settings.fetch_minutes());
+        self.cache.lane.every = (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -1143,6 +1442,7 @@ impl Overview {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
         let now = Instant::now();
         self.cache.limiter.cap = if self.active { LIMIT } else { IDLE_LIMIT };
         self.cache.show(now, &self.pace);
@@ -1163,6 +1463,8 @@ impl Overview {
         self.viewers.retain(|viewer| viewer.upgrade().is_some());
         if self.viewers.is_empty() && self.cache.running {
             self.stop();
+            self.cache.lane.dirty |= self.cache.lane.loaded;
+            self.remember(cx);
             cx.notify();
         }
     }
@@ -1173,6 +1475,10 @@ impl Overview {
         if !active {
             self.cache.viewing(&[], Instant::now(), false);
         }
+        self.cache.lane.idle = match (active, self.cache.lane.idle) {
+            (true, _) => None,
+            (false, idle) => Some(idle.unwrap_or_else(Instant::now)),
+        };
         self.cache.limiter.cap = if active { LIMIT } else { IDLE_LIMIT };
         if !self.cache.running {
             return;
@@ -1200,7 +1506,39 @@ impl Overview {
         while let Some(job) = self.cache.next(now, &self.pace) {
             self.launch(job, cx);
         }
+        self.pace_fetching(cx);
+        let held = crate::tabs::held(cx);
+        let (job, wake) = self.cache.fetch_next(now, crate::view::now(), &held);
+        self.cache.lane.wake = wake;
+        if let Some((common, path)) = job {
+            self.fetch(common, path, cx);
+        }
         self.arm(cx);
+    }
+
+    fn fetch(&mut self, common: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(record) = self.cache.records.get(&path) else { return };
+        let Some(repo) = record.repo.clone() else { return };
+        let setup = record.setup.clone();
+        let prune = crate::settings::peek(cx, |settings| settings.prune_on_fetch);
+        let now = Instant::now();
+        let deadline = now + fetch::DEADLINE;
+        self.cache.lane.running = Some(common.clone());
+        self.cache.lane.started = Some(now);
+        self.cache.lane.retry.remove(&common);
+        self.cache.mark_fetching(&common, true);
+        let task = cx.background_executor().spawn(async move { fetch::background(&repo, setup, prune, deadline) });
+        cx.spawn(async move |overview, cx| {
+            let landed = task.await;
+            let _ = overview.update(cx, |overview, cx| {
+                overview.cache.fetch_landed(&common, &path, landed, Instant::now(), crate::view::now());
+                overview.remember(cx);
+                overview.pump(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn launch(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -1325,7 +1663,7 @@ impl Overview {
         let now = Instant::now();
         let due = match self.held {
             Some(at) => Some(at),
-            None => self.cache.wake(now, &self.pace, self.active).into_iter().chain(self.rewatch).min(),
+            None => self.cache.wake(now, &self.pace, self.active).into_iter().chain(self.rewatch).chain(self.cache.lane.wake.filter(|_| self.cache.running)).min(),
         };
         let Some(at) = due else {
             self.timer = None;
@@ -2014,6 +2352,47 @@ mod tests {
         }
         cache.tick(noisy + Duration::from_secs(2), &pace, true, &[]);
         assert_eq!(cache.pending(), 1);
+    }
+
+    #[test]
+    fn the_fetch_lane_spreads_members_one_at_a_time_and_skips_the_library_held_repositories_and_sign_ins() {
+        let pace = Pace::default();
+        let begun = Instant::now();
+        let wall = 1_800_000_000;
+        let (a, b, library) = (Fixture::new(), Fixture::new(), Fixture::new());
+        let mut cache = shown(begun);
+        cache.list(vec![a.dir.clone(), b.dir.clone(), library.dir.clone()], 2, begun, &pace);
+        while cache.next(begun, &pace).is_some() {}
+        for f in [&a, &b, &library] {
+            cache.land(&f.dir, Checked { repo: Some(f.repo.clone()), ..probed(12) }, begun);
+        }
+        let (common_a, common_b) = (a.repo.common_dir().to_owned(), b.repo.common_dir().to_owned());
+        assert_eq!(cache.fetch_next(begun, wall, &[]), (None, None), "nothing is fetched until fetching is on");
+        cache.lane.on = true;
+        cache.lane.every = Some(Duration::from_secs(300));
+        assert_eq!(cache.fetch_next(begun, wall, &[]), (Some((common_a.clone(), a.dir.clone())), None));
+        cache.lane.running = Some(common_a.clone());
+        cache.lane.started = Some(begun);
+        assert_eq!(cache.fetch_next(begun, wall, &[]), (None, None), "one fetch at a time");
+        cache.lane.running = None;
+        cache.note_fetch(&common_a, Ok(()), begun, wall);
+        let spread = begun + Duration::from_secs(150);
+        assert_eq!(cache.fetch_next(begun, wall, &[]), (None, Some(spread)), "two repositories every five minutes start 150 s apart");
+        let (job, recheck) = cache.fetch_next(spread, wall + 150, &[b.dir.clone()]);
+        assert_eq!((job, recheck), (None, Some(spread + fetch::SPACING)), "a repository held by a tab waits");
+        assert_eq!(cache.fetch_next(spread, wall + 150, &[]).0, Some((common_b.clone(), b.dir.clone())));
+        let asked = fetch::Trouble::SignIn { asked: fetch::Asked::Passphrase { key: "/k/id".into() } };
+        cache.note_fetch(&common_b, Err(asked), spread, wall + 150);
+        assert!(cache.record(&b.dir).is_some_and(|record| record.attention.counted(pace.confirm)), "a sign-in needs you at once");
+        assert_eq!(cache.fetch_next(spread, wall + 150, &[]), (None, Some(begun + Duration::from_secs(300))), "only Library rows and a sign-in are left");
+        cache.lane.retry.insert(common_b.clone());
+        assert_eq!(cache.fetch_next(spread, wall + 150, &[]).0, Some((common_b.clone(), b.dir.clone())), "a retry after a sign-in goes at once");
+        cache.lane.retry.clear();
+        for _ in 0..3 {
+            cache.note_fetch(&common_a, Err(fetch::Trouble::Offline { host: None }), spread, wall + 150);
+        }
+        assert_eq!(cache.fetch_next(spread, wall + 150, &[]), (None, Some(spread + fetch::PAUSE)), "three offline results pause fetching");
+        assert!(library.dir.join(".git/FETCH_HEAD").metadata().is_err() && cache.fetched(&library.dir).is_none());
     }
 
     #[test]

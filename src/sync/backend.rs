@@ -41,7 +41,7 @@ pub(super) fn fetch_remote(repo: &Repository, name: &str, prune: bool) -> Result
     Ok(fetched(&output))
 }
 
-fn pruning(prune: bool) -> &'static str {
+pub(super) fn pruning(prune: bool) -> &'static str {
     if prune { "--prune" } else { "--no-prune" }
 }
 
@@ -60,17 +60,18 @@ fn prunable(repo: &Repository, remotes: &[String]) -> Result<bool, String> {
         let entry = String::from_utf8_lossy(entry);
         let Some((key, refspec)) = entry.split_once('\n') else { return true };
         let Some(name) = key.strip_prefix("remote.").and_then(|key| key.strip_suffix(".fetch")) else { return true };
-        if !remotes.iter().any(|remote| remote == name) {
-            return true;
-        }
-        match refspec.trim_start_matches('+').split_once(':') {
-            Some((_, destination)) if !refspec.starts_with('^') && !destination.is_empty() => destination.starts_with("refs/remotes/"),
-            _ => true,
-        }
+        !remotes.iter().any(|remote| remote == name) || tracking_only(refspec)
     }))
 }
 
-fn fetched(output: &[u8]) -> String {
+pub(super) fn tracking_only(refspec: &str) -> bool {
+    match refspec.trim_start_matches('+').split_once(':') {
+        Some((_, destination)) if !refspec.starts_with('^') && !destination.is_empty() => destination.starts_with("refs/remotes/"),
+        _ => true,
+    }
+}
+
+pub(super) fn fetched(output: &[u8]) -> String {
     let (mut updated, mut created, mut tags, mut deleted) = (0, 0, 0, 0);
     let (mut moved_tags, mut deleted_tags) = (0, 0);
     for line in output.split(|&b| b == b'\n') {

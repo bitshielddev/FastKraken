@@ -561,7 +561,7 @@ pub(super) fn script(path: &Path, body: &str) -> Result<()> {
 
 
 impl Replay<'_> {
-    async fn sign_in_asked(&mut self, what: &str, title: &str) -> Result<()> {
+    pub(super) async fn sign_in_asked(&mut self, what: &str, title: &str) -> Result<()> {
         let wanted = title.to_owned();
         self.during(what, move |tab| {
             matches!(tab.ui.prompt.asked(), Some(prompt::Kind::Askpass(_)))
@@ -571,7 +571,7 @@ impl Replay<'_> {
         .await
     }
 
-    async fn sign_in(&mut self, user: &str, password: &str, remember: bool) -> Result<()> {
+    pub(super) async fn sign_in(&mut self, user: &str, password: &str, remember: bool) -> Result<()> {
         let typed = self.tab.update(self.cx, |tab, window, cx| {
             let (Some(field), Some(second)) = (tab.ui.prompt.field().cloned(), tab.ui.prompt.second().cloned()) else {
                 return false;
@@ -853,7 +853,7 @@ impl Replay<'_> {
     }
 }
 
-struct Server {
+pub(super) struct Server {
     port: u16,
     seen: Arc<Mutex<Vec<Option<(String, String)>>>>,
     stop: Arc<AtomicBool>,
@@ -870,7 +870,7 @@ use std::{
 };
 
 impl Server {
-    fn start(root: &Path, user: &str, password: &str) -> Result<Self> {
+    pub(super) fn start(root: &Path, user: &str, password: &str) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -894,15 +894,15 @@ impl Server {
         Ok(Self { port, seen, stop, thread: Some(thread) })
     }
 
-    fn host(&self) -> String {
+    pub(super) fn host(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn url(&self, name: &str) -> String {
+    pub(super) fn url(&self, name: &str) -> String {
         format!("http://{}/{name}", self.host())
     }
 
-    fn seen(&self) -> Vec<Option<(String, String)>> {
+    pub(super) fn seen(&self) -> Vec<Option<(String, String)>> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

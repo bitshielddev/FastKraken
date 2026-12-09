@@ -1,4 +1,7 @@
-use super::{Place, State, Summary};
+use super::{
+    Place, State, Summary,
+    fetch::{Fetched, Trouble},
+};
 use crate::operation::Kind;
 use std::{
     cmp::Ordering,
@@ -13,6 +16,9 @@ pub(crate) const OLD_STASH: i64 = 14 * 86_400;
 pub(crate) enum Condition {
     Conflicted,
     Paused,
+    SignIn,
+    Offline,
+    FetchFailed,
     Missing,
     Unopenable,
     Failed,
@@ -72,7 +78,15 @@ impl Section {
 impl Condition {
     pub(crate) fn section(self) -> Section {
         match self {
-            Self::Conflicted | Self::Paused | Self::Missing | Self::Unopenable | Self::Failed | Self::Unanswered => Section::Needs,
+            Self::Conflicted
+            | Self::Paused
+            | Self::SignIn
+            | Self::Offline
+            | Self::FetchFailed
+            | Self::Missing
+            | Self::Unopenable
+            | Self::Failed
+            | Self::Unanswered => Section::Needs,
             Self::Quiet => Section::Quiet,
             _ => Section::Worth,
         }
@@ -81,7 +95,7 @@ impl Condition {
     pub(crate) fn tint(self) -> Tint {
         match self {
             Self::Conflicted | Self::Paused => Tint::Stopped,
-            Self::Missing | Self::Unopenable | Self::Failed | Self::Unanswered => Tint::Broken,
+            Self::SignIn | Self::Offline | Self::FetchFailed | Self::Missing | Self::Unopenable | Self::Failed | Self::Unanswered => Tint::Broken,
             Self::Diverged | Self::Gone => Tint::Decide,
             Self::Ahead | Self::Unpublished => Tint::Push,
             Self::Behind | Self::BehindChanged => Tint::Behind,
@@ -93,11 +107,31 @@ impl Condition {
 
     pub(crate) fn dot(self) -> Option<Tint> {
         match self {
-            Self::Conflicted | Self::Paused | Self::Missing | Self::Unopenable | Self::Failed | Self::Unanswered => Some(Tint::Broken),
+            Self::Conflicted
+            | Self::Paused
+            | Self::SignIn
+            | Self::Offline
+            | Self::FetchFailed
+            | Self::Missing
+            | Self::Unopenable
+            | Self::Failed
+            | Self::Unanswered => Some(Tint::Broken),
             Self::Diverged | Self::Gone => Some(Tint::Decide),
             Self::Behind => Some(Tint::Behind),
             _ => None,
         }
+    }
+
+    pub(crate) fn icon(self) -> Option<&'static str> {
+        match self {
+            Self::SignIn => Some("lock"),
+            Self::Offline | Self::FetchFailed => Some("cloud"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn immediate(self) -> bool {
+        self == Self::SignIn
     }
 }
 
@@ -263,9 +297,28 @@ pub(crate) fn homely(path: &Path) -> String {
     crate::start::homely(path, home.as_deref())
 }
 
-pub(crate) fn judge(path: &Path, state: Option<&State>, missing: bool, now: i64) -> Option<Verdict> {
+pub(crate) fn troubled(fetched: Option<&Fetched>) -> Option<Verdict> {
+    let fetched = fetched?;
+    match fetched.trouble.as_ref()? {
+        Trouble::SignIn { asked } => Some(Verdict::lasting(Condition::SignIn, asked.reason(), asked)),
+        Trouble::Offline { host } if fetched.failures >= 2 => {
+            let reason = host.as_ref().map_or_else(|| "Can't reach the remote".to_owned(), |host| format!("Can't reach {host}"));
+            Some(Verdict::lasting(Condition::Offline, reason, host))
+        }
+        Trouble::Failed { said } if fetched.failures >= 2 => Some(Verdict::lasting(Condition::FetchFailed, format!("Fetch keeps failing: {said}"), said)),
+        _ => None,
+    }
+}
+
+pub(crate) fn judge(path: &Path, state: Option<&State>, missing: bool, fetched: Option<&Fetched>, now: i64) -> Option<Verdict> {
     if missing {
         return Some(Verdict::new(Condition::Missing, format!("No longer at {}", homely(path))));
+    }
+    if let Some(State::Ready(summary)) = state
+        && stopped(summary).is_none()
+        && let Some(verdict) = troubled(fetched)
+    {
+        return Some(verdict);
     }
     Some(match state? {
         State::Missing => Verdict::new(Condition::Missing, format!("No longer at {}", homely(path))),
@@ -339,7 +392,7 @@ impl Attention {
     }
 
     pub(crate) fn confirmed(&self, confirm: Duration) -> bool {
-        self.since.is_some() && u128::from(self.held) >= confirm.as_millis()
+        self.since.is_some() && (self.condition.is_some_and(Condition::immediate) || u128::from(self.held) >= confirm.as_millis())
     }
 
     pub(crate) fn pending(&self, confirm: Duration) -> Option<Instant> {
@@ -405,7 +458,7 @@ mod tests {
     }
 
     fn verdict(summary: Summary) -> (Condition, String) {
-        let verdict = judge(Path::new("/r/a"), Some(&State::Ready(summary)), false, NOW).unwrap();
+        let verdict = judge(Path::new("/r/a"), Some(&State::Ready(summary)), false, None, NOW).unwrap();
         (verdict.condition, verdict.reason)
     }
 
@@ -526,7 +579,7 @@ mod tests {
     #[test]
     fn a_missing_folder_an_unopenable_one_a_failed_status_and_a_hung_one_need_you() {
         let path = Path::new("/nowhere/cedar/api");
-        let judged = |state: Option<State>, missing: bool| judge(path, state.as_ref(), missing, NOW).map(|verdict| (verdict.condition, verdict.reason));
+        let judged = |state: Option<State>, missing: bool| judge(path, state.as_ref(), missing, None, NOW).map(|verdict| (verdict.condition, verdict.reason));
         assert_eq!(judged(None, false), None);
         assert_eq!(judged(None, true), Some((Condition::Missing, "No longer at /nowhere/cedar/api".into())));
         assert_eq!(judged(Some(State::Missing), false), Some((Condition::Missing, "No longer at /nowhere/cedar/api".into())));
@@ -638,6 +691,7 @@ mod tests {
                 Path::new("/r/a"),
                 Some(&State::Ready(Summary { stashes: 1, stashed: Some(NOW - 15 * 86_400), ..summary() })),
                 false,
+                None,
                 NOW + (days - 15) * 86_400,
             );
             verdict.unwrap()
@@ -668,5 +722,39 @@ mod tests {
         assert_eq!(short_age(21 * 86_400), "3w");
         assert_eq!(short_age(100 * 86_400), "3mo");
         assert_eq!(short_age(800 * 86_400), "2y");
+    }
+
+    #[test]
+    fn fetch_trouble_needs_you_and_a_sign_in_counts_at_once() {
+        use crate::overview::fetch::Asked;
+        let path = Path::new("/r/a");
+        let ready = State::Ready(summary());
+        let mut fetched = Fetched::new(Path::new("/r/a/.git"));
+        let judged = |fetched: &Fetched| judge(path, Some(&ready), false, Some(fetched), NOW).map(|verdict| (verdict.condition, verdict.reason));
+        assert_eq!(judged(&fetched), Some((Condition::Quiet, "Clean and up to date".into())));
+        fetched.note(Err(Trouble::Offline { host: Some("github.com".into()) }), NOW);
+        assert_eq!(judged(&fetched).map(|(condition, _)| condition), Some(Condition::Quiet), "one offline fetch is not trouble yet");
+        fetched.note(Err(Trouble::Offline { host: Some("github.com".into()) }), NOW + 60);
+        assert_eq!(judged(&fetched), Some((Condition::Offline, "Can't reach github.com".into())));
+        fetched.note(Err(Trouble::Failed { said: "bad object".into() }), NOW + 120);
+        assert_eq!(judged(&fetched), Some((Condition::FetchFailed, "Fetch keeps failing: bad object".into())));
+        fetched.note(Err(Trouble::SignIn { asked: Asked::Passphrase { key: "/k/id".into() } }), NOW + 180);
+        assert_eq!(judged(&fetched), Some((Condition::SignIn, "Fetch needs your SSH key passphrase".into())));
+        assert_eq!(Condition::SignIn.section(), Section::Needs);
+        assert_eq!((Condition::SignIn.icon(), Condition::Offline.icon()), (Some("lock"), Some("cloud")));
+        let stopped = State::Ready(Summary { operation: Some(Operation { kind: Kind::Merge, branch: None, step: None }), ..summary() });
+        assert_eq!(judge(path, Some(&stopped), false, Some(&fetched), NOW).map(|verdict| verdict.condition), Some(Condition::Paused));
+        let start = Instant::now();
+        let mut attention = Attention::default();
+        attention.observe(judge(path, Some(&ready), false, Some(&fetched), NOW).as_ref(), start);
+        assert!(attention.counted(Duration::from_secs(10)), "a sign-in is counted without the wait");
+        fetched.note(Ok(()), NOW + 240);
+        let mut offline = Fetched::new(Path::new("/r/a/.git"));
+        offline.note(Err(Trouble::Offline { host: None }), NOW);
+        offline.note(Err(Trouble::Offline { host: None }), NOW + 1);
+        let mut attention = Attention::default();
+        attention.observe(judge(path, Some(&ready), false, Some(&offline), NOW).as_ref(), start);
+        assert!(!attention.counted(Duration::from_secs(10)), "other trouble waits for the second check");
+        assert_eq!(judge(path, Some(&ready), false, Some(&fetched), NOW).map(|verdict| verdict.condition), Some(Condition::Quiet));
     }
 }

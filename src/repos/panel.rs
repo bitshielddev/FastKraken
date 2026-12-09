@@ -447,12 +447,20 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         Some(State::Failed(error) | State::Unopenable(error)) => notes.extend(error.lines().next().map(str::to_owned)),
         _ => {}
     }
+    if let Some(trouble) = record.and_then(|record| record.fetch.as_ref()).and_then(|entry| entry.trouble.as_ref()) {
+        notes.push(trouble.sentence());
+    }
     if ranked.muted {
         notes.push("Muted until it changes.".to_owned());
     }
     if ranked.kept {
         notes.push("Kept at the top of its section.".to_owned());
     }
+    let fetched = match table::fetch_facts(record.filter(|_| !ranked.row.missing), now) {
+        (Some(text), stale) if text.starts_with("Fetching") => Some((text, stale)),
+        (Some(text), stale) => Some((format!("Fetched {text}"), stale)),
+        (None, _) => None,
+    };
     let callout = div()
         .mt_3()
         .px_3()
@@ -464,8 +472,19 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         .border_l_2()
         .border_color(rgb(ink))
         .bg(rgb(palette().canvas))
-        .child(div().text_size(px(TEXT_SMALL)).font_weight(FontWeight::MEDIUM).text_color(rgb(ink)).child(reason))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(ranked.condition().and_then(overview::Condition::icon).map(|icon| kit::icon(icon).size(px(12.)).flex_shrink_0().text_color(rgb(ink))))
+                .child(div().text_size(px(TEXT_SMALL)).font_weight(FontWeight::MEDIUM).text_color(rgb(ink)).child(reason)),
+        )
         .children(summary.map(|summary| div().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_2)).child(summary.tracking())))
+        .children(fetched.map(|(text, stale)| {
+            let ink = if stale { palette().modified } else { palette().text_2 };
+            div().text_size(px(TEXT_TINY)).text_color(rgb(ink)).child(text)
+        }))
         .children(notes.into_iter().map(|note| div().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_3)).child(note)));
     let detail = state.detail.as_ref().filter(|detail| detail.path == path);
     let mut body = div().flex().flex_col();
@@ -542,8 +561,22 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
     let request = div().flex().flex_col().child(section("Pull request", None)).child(kit::muted("Nothing known yet"));
     let one = |kind| view::Action::Repos(Action::RunOn(kind, vec![path.clone()]));
     let mut footer = div().flex_shrink_0().px_3().py_2().flex().flex_wrap().gap_2().border_t_1().border_color(rgb(palette().line));
+    let condition = ranked.condition();
+    if condition == Some(overview::Condition::SignIn) {
+        let blocked = super::sign_in_blocked(app.ui(), cx);
+        footer = footer.child(
+            kit::btn("overview-panel-sign-in", "Sign in…")
+                .small()
+                .icon("lock")
+                .enabled(blocked.is_none())
+                .tip(blocked.unwrap_or_else(|| "Fetch this repository once, answering what Git or ssh asks".to_owned()))
+                .on(view::Action::Repos(Action::SignIn(path.clone())), cx),
+        );
+    }
+    let retry = matches!(condition, Some(overview::Condition::Offline | overview::Condition::FetchFailed));
     for offer in offered(state, record, ranked.row.missing) {
         let (id, label, icon) = match offer.kind {
+            Kind::Fetch if retry => ("overview-panel-fetch", "Retry", "fetch"),
             Kind::Fetch => ("overview-panel-fetch", "Fetch", "fetch"),
             Kind::Pull => ("overview-panel-pull", "Pull", "arrow-down"),
             Kind::Push => ("overview-panel-push", "Push", "arrow-up"),
