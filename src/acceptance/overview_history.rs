@@ -31,12 +31,23 @@ impl Replay<'_> {
         self.action(Action::Tabs(tabs::Action::Show(at)))?;
         let reopened = root.clone();
         self.until("Shore back in front", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == reopened)).await?;
+        let target = before.clone().ok_or("Shore has no loaded commit for its menu")?;
+        self.action(Action::Menu(Some(view::Menu::Object {
+            target: crate::commands::Target::Commit(target.clone()),
+            at: Default::default(),
+        })))?;
         self.action(Action::More)?;
         let expected = git(&root, &["log", "-1", &format!("--skip={PAGE}"), "--format=%H"])?;
         self.until("the first unloaded commit is appended", move |tab| {
             tab.ui.history.get(PAGE - 1).map(|commit| &commit.oid) == before.as_ref()
                 && tab.ui.history.get(PAGE).is_some_and(|commit| commit.oid == expected.trim())
         }).await?;
+        if !self.tab.read_with(self.cx, |tab, _| {
+            matches!(&tab.ui.menu, Some(view::Menu::Object { target: crate::commands::Target::Commit(oid), .. }) if *oid == target)
+        })? {
+            return Err("Appending history dismissed the open commit menu".into());
+        }
+        self.action(Action::Dismiss)?;
         self.pass();
         Ok(())
     }

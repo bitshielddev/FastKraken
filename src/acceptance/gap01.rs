@@ -1742,6 +1742,38 @@ impl Replay<'_> {
         .await?;
         self.press(None)?;
         self.until("the menu closed by a press beside it", |tab| tab.ui.menu.is_none()).await?;
+
+        self.action(Action::Highlight(crate::highlight::Action::Show(first.clone())))?;
+        self.tab.update(self.cx, |tab, _, _| tab.ui.changes = Default::default())?;
+        self.press(Some(menu_of(&first)))?;
+        let cursor = commands::Cursor { row: Some(0), ..Default::default() };
+        self.action(Action::MenuHover(cursor))?;
+        for action in [
+            Action::Highlight(crate::highlight::Action::Leave(first.clone())),
+            Action::Highlight(crate::highlight::Action::Enter(head.clone())),
+            Action::Highlight(crate::highlight::Action::Leave(head.clone())),
+            Action::Changes(crate::changes::Action::Load(vec![first.clone(), head.clone()])),
+            Action::Worktree(crate::worktree::Action::Count),
+            Action::More,
+        ] {
+            self.action(action.clone())?;
+            if !self.tab.read_with(self.cx, |tab, _| {
+                matches!(&tab.ui.menu, Some(view::Menu::Object { target: Target::Commit(oid), .. }) if *oid == first)
+                    && tab.ui.menu_cursor == cursor
+            })? {
+                return Err(format!("The commit menu or its hovered choice changed during {action:?}").into());
+            }
+        }
+        self.until("change counts loaded without closing the commit menu", |tab| {
+            tab.ui.changes.of(&first).is_some()
+                && tab.ui.changes.of(&head).is_some()
+                && !tab.ui.highlight.showing()
+                && matches!(&tab.ui.menu, Some(view::Menu::Object { target: Target::Commit(oid), .. }) if *oid == first)
+        })
+        .await?;
+        self.action(Action::Highlight(crate::highlight::Action::Show(first.clone())))?;
+        self.until("the explicit highlight command closing the menu", |tab| tab.ui.menu.is_none()).await?;
+        self.action(Action::Highlight(crate::highlight::Action::Leave(first.clone())))?;
         self.press(Some(open_repo()))?;
         self.until("the repository menu open once more", repo_menu).await?;
         self.key("escape")?;

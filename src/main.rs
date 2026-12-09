@@ -1751,7 +1751,17 @@ impl Tab {
         if !self.ui.prompt.open() && self.ui.init.open() && !chrome && !matches!(action, Action::Init(_)) {
             return;
         }
-        if !matches!(action, Action::Menu(Some(_))) && self.ui.menu.take().is_some() {
+        // Hover transitions and lazy history loading continue underneath an open menu.
+        let keeps_menu = matches!(
+            action,
+            Action::Menu(Some(_))
+                | Action::Highlight(highlight::Action::Enter(_) | highlight::Action::Leave(_))
+                | Action::Repos(repos::Action::Hover(_))
+                | Action::Changes(changes::Action::Load(_))
+                | Action::Worktree(worktree::Action::Count)
+                | Action::More
+        );
+        if !keeps_menu && self.ui.menu.take().is_some() {
             cx.notify();
         }
         if matches!(

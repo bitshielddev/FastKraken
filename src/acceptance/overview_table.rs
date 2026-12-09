@@ -369,11 +369,31 @@ impl Replay<'_> {
             quiet.zip(at).is_some_and(|(quiet, at)| at > quiet)
         })
         .await?;
+        self.action(Action::Menu(Some(view::Menu::Object {
+            target: Target::Row(tangle.to_owned()),
+            at: Default::default(),
+        })))?;
+        let cursor = crate::commands::Cursor { row: Some(0), ..Default::default() };
+        self.action(Action::MenuHover(cursor))?;
         self.action(Action::Repos(repos::Action::Hover(false)))?;
         if self.tab.read_with(self.cx, |tab, _| tab.ui.repos.held())? {
             return Err("The order stayed held after the pointer left".into());
         }
+        let same_menu = |tab: &Tab| {
+            matches!(&tab.ui.menu, Some(view::Menu::Object { target: Target::Row(path), .. }) if path == tangle)
+                && tab.ui.menu_cursor == cursor
+        };
+        if !self.tab.read_with(self.cx, |tab, _| same_menu(tab))? {
+            return Err("Entering the row menu dismissed it or changed its hovered choice".into());
+        }
         self.action(Action::Repos(repos::Action::Hover(true)))?;
+        if !self.tab.read_with(self.cx, |tab, _| same_menu(tab) && tab.ui.repos.held())? {
+            return Err("Returning to the table lost the menu or did not hold its order".into());
+        }
+        self.key("escape")?;
+        if self.tab.read_with(self.cx, |tab, _| tab.ui.menu.is_some())? {
+            return Err("Escape did not dismiss the row menu after hovering".into());
+        }
         self.key("cmd-2")?;
         self.until("another tab in front of the held Overview", |tab| !tabs::is_overview(tab)).await?;
         self.key("ctrl-cmd-o")?;
