@@ -321,6 +321,14 @@ fn merged_entry(before: Option<&Value>, ours: &Value, theirs: &Value) -> Value {
         };
         merged.insert(key.clone(), value);
     }
+    if !ours.contains_key("top")
+        && let Some(earlier) = before.and_then(|before| before.get("top"))
+    {
+        match merged_list(Some(earlier), &Value::Array(Vec::new()), theirs.get("top"), MEMBERS) {
+            Value::Array(kept) if kept.is_empty() => merged.remove("top"),
+            kept => merged.insert("top".to_owned(), kept),
+        };
+    }
     Value::Object(merged)
 }
 
@@ -850,6 +858,7 @@ pub(crate) enum Action {
     AddTo(u64, Option<usize>),
     AddTicked(u64),
     AddPath(u64, PathBuf),
+    AddDropped(u64, Vec<PathBuf>),
     Remove(u64, PathBuf),
     PutBack(u64, usize, PathBuf),
     Rename(u64),
@@ -887,6 +896,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::AddTo(id, at) => add_to(tab, id, at, cx),
         Action::AddTicked(id) => add_ticked(tab, id, cx),
         Action::AddPath(id, path) => add_path(tab, id, path, cx),
+        Action::AddDropped(id, paths) => add_dropped(tab, id, paths, cx),
         Action::Remove(id, path) => remove(tab, id, path, cx),
         Action::PutBack(id, at, path) => {
             let mut put = Err("That collection no longer exists".to_owned());
@@ -1036,6 +1046,19 @@ fn add_ticked(tab: &mut Tab, id: u64, cx: &mut Context<Tab>) {
         tab.refuse("Tick the repositories to add first".to_owned(), cx);
         return;
     }
+    add_paths(tab, id, paths, "ticked", cx);
+}
+
+fn add_dropped(tab: &mut Tab, id: u64, dropped: Vec<PathBuf>, cx: &mut Context<Tab>) {
+    let paths = unique_paths(dropped.into_iter().filter(|path| repos::is_repository(path)).collect());
+    if paths.is_empty() {
+        tab.refuse("Only a repository's folder can join a collection".to_owned(), cx);
+        return;
+    }
+    add_paths(tab, id, paths, "dropped", cx);
+}
+
+fn add_paths(tab: &mut Tab, id: u64, paths: Vec<PathBuf>, which: &str, cx: &mut Context<Tab>) {
     let mut counted = None;
     Memory::update(cx, |memory| {
         if let Some(collection) = find_mut(&mut memory.collections, id) {
@@ -1056,7 +1079,7 @@ fn add_ticked(tab: &mut Tab, id: u64, cx: &mut Context<Tab>) {
     };
     let what = match added.as_slice() {
         [] => {
-            let reason = if out > 0 { full(&name) } else { format!("The ticked repositories are already in {name}") };
+            let reason = if out > 0 { full(&name) } else { format!("The {which} repositories are already in {name}") };
             tab.refuse(reason, cx);
             return;
         }
@@ -1451,6 +1474,10 @@ mod tests {
         assert_eq!(cedar.folder(), Some(PathBuf::from("/d")));
     }
 
+    fn merged_entry_list(ours: &Collection, before: &Value, theirs: &Value) -> Vec<Collection> {
+        serde_json::from_value(merged(&serde_json::to_value(vec![ours.clone()]).unwrap(), Some(before), theirs)).unwrap()
+    }
+
     #[test]
     fn rows_kept_at_the_top_leave_with_their_repository_and_merge_like_members() {
         let mut collection = Collection { id: 4, name: "Ridge".into(), ..Collection::default() };
@@ -1473,6 +1500,15 @@ mod tests {
         let merged = merged(&serde_json::to_value(vec![ours]).unwrap(), Some(&before), &serde_json::to_value(vec![theirs]).unwrap());
         let merged: Vec<Collection> = serde_json::from_value(merged).unwrap();
         assert_eq!(merged[0].kept(), [b.to_path_buf()]);
+        let saved = serde_json::to_value(vec![merged[0].clone()]).unwrap();
+        let mut dropped = merged[0].clone();
+        dropped.keep(b, false);
+        let file = merged_entry_list(&dropped, &saved, &saved);
+        assert!(file[0].kept().is_empty() && file[0].paths == merged[0].paths);
+        let mut other = merged[0].clone();
+        other.keep(a, true);
+        let theirs = serde_json::to_value(vec![other]).unwrap();
+        assert_eq!(merged_entry_list(&dropped, &saved, &theirs)[0].kept(), [a.to_path_buf()]);
         let plain = serde_json::to_value(Collection { id: 5, name: "Plain".into(), ..Collection::default() }).unwrap();
         assert!(plain.get("top").is_none());
         let loaded = sanitized(vec![Collection { id: 6, name: "Odd".into(), paths: vec![b"/r/a".to_vec()], top: vec![b"/r/a".to_vec(), b"/r/x".to_vec()], ..Collection::default() }]);

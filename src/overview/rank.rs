@@ -34,6 +34,7 @@ pub(crate) enum Section {
     Needs,
     Worth,
     Quiet,
+    Unread,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ impl Section {
             Self::Needs => "Needs you",
             Self::Worth => "Worth a look",
             Self::Quiet => "All quiet",
+            Self::Unread => "Checking",
         }
     }
 
@@ -62,6 +64,7 @@ impl Section {
             Self::Needs => "Stopped, broken or out of reach",
             Self::Worth => "Your move, but safe to leave",
             Self::Quiet => "Clean and in sync",
+            Self::Unread => "Not read yet",
         }
     }
 }
@@ -98,19 +101,36 @@ impl Condition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Verdict {
     pub(crate) condition: Condition,
     pub(crate) reason: String,
+    stamp: u64,
+}
+
+fn stamp(facts: impl Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    facts.hash(&mut hasher);
+    hasher.finish() | 1
 }
 
 impl Verdict {
-    fn new(condition: Condition, reason: impl Into<String>) -> Self {
-        Self { condition, reason: reason.into() }
+    pub(crate) fn new(condition: Condition, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        let stamp = stamp((condition, &reason));
+        Self { condition, reason, stamp }
+    }
+
+    fn lasting(condition: Condition, reason: String, facts: impl Hash) -> Self {
+        Self { condition, reason, stamp: stamp((condition, facts)) }
     }
 
     pub(crate) fn section(&self) -> Section {
         self.condition.section()
+    }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
     }
 }
 
@@ -220,7 +240,7 @@ fn judged(summary: &Summary, now: i64) -> Verdict {
             1 => format!("1 stash, {} old", age(now - oldest)),
             count => format!("{count} stashes, oldest {} old", age(now - oldest)),
         };
-        return Verdict::new(Condition::Stashed, reason);
+        return Verdict::lasting(Condition::Stashed, reason, (summary.stashes, oldest));
     }
     if let Place::Detached(tag) = &summary.place {
         let reason = match (tag, summary.head.as_deref().and_then(|oid| oid.get(..8))) {
@@ -279,19 +299,13 @@ pub(crate) fn order(one: &Placed, other: &Placed) -> Ordering {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Attention {
-    key: Option<Verdict>,
     condition: Option<Condition>,
+    held: u32,
+    stamp: u64,
+    looked: u64,
+    muted: u64,
     since: Option<Instant>,
-    latest: Option<Instant>,
-    looked: Option<u64>,
-    muted: Option<u64>,
     viewed: Option<Instant>,
-}
-
-fn stamp(verdict: &Verdict) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    verdict.hash(&mut hasher);
-    hasher.finish()
 }
 
 impl Attention {
@@ -301,22 +315,23 @@ impl Attention {
             self.condition = Some(verdict.condition);
             self.since = Some(now);
         }
-        self.latest = Some(now);
-        let stamped = stamp(verdict);
-        if self.looked.is_none() {
-            self.looked = Some(stamped);
+        let held = self.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        self.held = u32::try_from(held.as_millis()).unwrap_or(u32::MAX);
+        let stamped = verdict.stamp();
+        if self.looked == 0 && verdict.section() != Section::Needs {
+            self.looked = stamped;
         }
-        if self.muted.is_some_and(|muted| muted != stamped) {
-            self.muted = None;
+        if self.muted != 0 && self.muted != stamped {
+            self.muted = 0;
         }
-        if self.key.as_ref() != Some(verdict) {
+        if self.stamp != stamped {
             self.viewed = None;
         }
-        self.key = Some(verdict.clone());
+        self.stamp = stamped;
     }
 
-    pub(crate) fn verdict(&self) -> Option<&Verdict> {
-        self.key.as_ref()
+    pub(crate) fn condition(&self) -> Option<Condition> {
+        self.condition
     }
 
     pub(crate) fn needs(&self) -> bool {
@@ -324,7 +339,7 @@ impl Attention {
     }
 
     pub(crate) fn confirmed(&self, confirm: Duration) -> bool {
-        self.since.zip(self.latest).is_some_and(|(since, latest)| latest.saturating_duration_since(since) >= confirm)
+        self.since.is_some() && u128::from(self.held) >= confirm.as_millis()
     }
 
     pub(crate) fn pending(&self, confirm: Duration) -> Option<Instant> {
@@ -335,24 +350,20 @@ impl Attention {
         self.needs() && self.confirmed(confirm) && !self.muted()
     }
 
-    fn stamped(&self) -> Option<u64> {
-        self.key.as_ref().map(stamp)
-    }
-
     pub(crate) fn unseen(&self) -> bool {
-        self.key.is_some() && self.looked != self.stamped()
+        self.stamp != 0 && self.looked != self.stamp
     }
 
     pub(crate) fn muted(&self) -> bool {
-        self.muted.is_some() && self.muted == self.stamped()
+        self.muted != 0 && self.muted == self.stamp
     }
 
     pub(crate) fn mute(&mut self, on: bool) {
-        self.muted = if on { self.stamped() } else { None };
+        self.muted = if on { self.stamp } else { 0 };
     }
 
     pub(crate) fn look(&mut self) {
-        self.looked = self.stamped();
+        self.looked = self.stamp;
         self.viewed = None;
     }
 
@@ -610,6 +621,39 @@ mod tests {
         attention.view(start + Duration::from_secs(3));
         attention.look();
         assert!(!attention.unseen() && attention.seen_at(glimpse).is_none());
+    }
+
+    #[test]
+    fn a_need_present_at_the_first_reading_is_unseen_and_an_aging_stash_keeps_its_mute() {
+        let start = Instant::now();
+        let mut first = Attention::default();
+        first.observe(Some(&Verdict::new(Condition::Missing, "No longer at ~/r/a")), start);
+        assert!(first.unseen() && first.needs());
+        first.view(start);
+        assert_eq!(first.seen_at(Duration::from_secs(1)), Some(start + Duration::from_secs(1)));
+        first.look();
+        assert!(!first.unseen());
+        let stashed = |days: i64| {
+            let verdict = judge(
+                Path::new("/r/a"),
+                Some(&State::Ready(Summary { stashes: 1, stashed: Some(NOW - 15 * 86_400), ..summary() })),
+                false,
+                NOW + (days - 15) * 86_400,
+            );
+            verdict.unwrap()
+        };
+        let (two, three) = (stashed(15), stashed(22));
+        assert_eq!((two.reason.as_str(), three.reason.as_str()), ("1 stash, 2 weeks old", "1 stash, 3 weeks old"));
+        let mut attention = Attention::default();
+        attention.observe(Some(&Verdict::new(Condition::Quiet, "Clean and up to date")), start);
+        attention.observe(Some(&two), start);
+        attention.view(start);
+        attention.look();
+        attention.mute(true);
+        attention.observe(Some(&three), start + Duration::from_secs(60));
+        assert!(attention.muted() && !attention.unseen());
+        attention.observe(Some(&Verdict::new(Condition::Stashed, "2 stashes, oldest 3 weeks old")), start + Duration::from_secs(90));
+        assert!(!attention.muted() && attention.unseen());
     }
 
     #[test]

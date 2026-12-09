@@ -401,6 +401,11 @@ impl Replay<'_> {
         if !notes.iter().any(|note| note.starts_with("Not watched live: the Library is checked each time it is shown")) {
             return Err(format!("Spruce's row notes {notes:?}").into());
         }
+        let shown = spruce.to_path_buf();
+        let tip = self.tab.read_with(self.cx, move |tab, cx| crate::repos::table::row_tip(&tab.ui, &shown, cx))?.unwrap_or_default();
+        if !tip.contains("Not watched live: the Library is checked each time it is shown") || !tip.contains("Last commit: Plant Spruce") {
+            return Err(format!("Spruce's row tooltip reads {tip:?}").into());
+        }
         self.key("ctrl-cmd-o")?;
         self.arranged("Rowan in front with the Overview behind", (3, 1), |tab| tab.ui.repo == "Rowan").await?;
         let close = self.menu_of(Target::Tab(0))?.into_iter().find(|row| row.id == "overview.close").and_then(|row| row.action);

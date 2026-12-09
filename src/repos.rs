@@ -23,6 +23,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicU64},
     time::Instant,
 };
 
@@ -240,6 +241,7 @@ pub(crate) enum Action {
     OpenFocused,
     Favourite(PathBuf, bool),
     Pick(PathBuf),
+    TickRange(PathBuf),
     PickAll,
     PickNone,
     ChooseProjects,
@@ -406,7 +408,8 @@ pub(crate) struct State {
     anchor: Option<PathBuf>,
     overlay: bool,
     detail: Option<panel::Detail>,
-    reading: Option<(u64, PathBuf, Option<overview::State>)>,
+    reading: Option<(u64, panel::Mark)>,
+    latest: Arc<AtomicU64>,
     drawn: Cell<table::Layout>,
 }
 
@@ -440,6 +443,7 @@ impl State {
             overlay: false,
             detail: None,
             reading: None,
+            latest: Arc::default(),
             drawn: Cell::new(table::Layout::default()),
         }
     }
@@ -686,11 +690,17 @@ pub(crate) fn ticked(ui: &Ui, cx: &App) -> Vec<PathBuf> {
     if picked.is_empty() {
         return Vec::new();
     }
-    rows_by(ui, cx, |path| !picked.contains(path) || path.exists())
+    let present: Vec<PathBuf> = rows_by(ui, cx, |path| !picked.contains(path) || path.exists())
         .into_iter()
         .filter(|row| !row.missing && picked.contains(&row.path))
         .map(|row| row.path)
-        .collect()
+        .collect();
+    if !filtered(ui, cx) {
+        return present;
+    }
+    let filter = table::filter_text(ui, cx);
+    let shown: BTreeSet<PathBuf> = table::ranked(ui, cx).into_iter().filter(|row| row.shows(&ui.repos.show) && row.matches(&filter)).map(|row| row.row.path).collect();
+    present.into_iter().filter(|path| shown.contains(path)).collect()
 }
 
 pub(crate) fn display_name(root: &Path, cx: &App) -> Option<String> {
@@ -704,7 +714,7 @@ pub(crate) fn shown(ui: &Ui, cx: &App) -> String {
     display_name(&ui.root, cx).unwrap_or_else(|| ui.repo.clone())
 }
 
-fn is_repository(dir: &Path) -> bool {
+pub(crate) fn is_repository(dir: &Path) -> bool {
     let git = dir.join(".git");
     git.is_file() || (git.is_dir() && git.join("HEAD").is_file())
 }
@@ -774,17 +784,21 @@ pub(crate) fn fetch_repository(repo: &Repository, prune: bool) -> Result<String,
     crate::sync::fetch_every(repo, prune)
 }
 
-pub(crate) fn checked_out(repo: &Repository) -> Result<(String, String), String> {
+pub(crate) fn checked_out(repo: &Repository, kind: Kind) -> Result<(String, String), String> {
+    let (branchless, nothing) = match kind {
+        Kind::Push => ("there is no branch to push", "there is nothing to push"),
+        Kind::Pull | Kind::Fetch => ("there is no branch to pull into", "there is nothing to pull into"),
+    };
     let attached = checked(repo.read_command().args(["symbolic-ref", "--quiet", "HEAD"]))
-        .map_err(|_| "HEAD is detached, so there is no branch to pull into.".to_owned())?;
+        .map_err(|_| format!("HEAD is detached, so {branchless}."))?;
     let attached = String::from_utf8_lossy(&attached).trim_end().to_owned();
     let branch = attached
         .strip_prefix("refs/heads/")
         .filter(|name| !name.is_empty())
-        .ok_or("HEAD is not on a local branch, so there is nothing to pull into.")?
+        .ok_or_else(|| format!("HEAD is not on a local branch, so {nothing}."))?
         .to_owned();
     let head = checked(repo.read_command().args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]))
-        .map_err(|_| format!("{branch} has no commits yet, so there is nothing to pull into."))?;
+        .map_err(|_| format!("{branch} has no commits yet, so {nothing}."))?;
     Ok((branch, String::from_utf8_lossy(&head).trim_end().to_owned()))
 }
 
@@ -793,7 +807,7 @@ pub(crate) fn pull_from(repo: &Repository, branch: &str, head: &str) -> Result<S
 }
 
 pub(crate) fn pull_repository(repo: &Repository) -> Result<String, String> {
-    let (branch, head) = checked_out(repo)?;
+    let (branch, head) = checked_out(repo, Kind::Pull)?;
     pull_from(repo, &branch, &head)
 }
 
@@ -803,7 +817,7 @@ fn work(kind: Kind, path: &Path, prune: bool) -> Result<String, String> {
         Kind::Fetch => fetch_repository(&repo, prune),
         Kind::Pull => pull_repository(&repo),
         Kind::Push => {
-            let (branch, head) = checked_out(&repo)?;
+            let (branch, head) = checked_out(&repo, Kind::Push)?;
             crate::sync::push_checked_out(&repo, &branch, &head)
         }
     }
@@ -988,7 +1002,7 @@ pub(crate) fn end(tab: &mut Tab) {
     state.held = None;
     state.hovering = false;
     state.detail = None;
-    state.reading = None;
+    panel::cancel(state);
 }
 
 fn opening_page(cx: &App) -> Page {
@@ -1041,8 +1055,23 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Pick(path) => {
             if !tab.ui.repos.picked.remove(&path) {
-                tab.ui.repos.picked.insert(path);
+                tab.ui.repos.picked.insert(path.clone());
+                tab.ui.repos.anchor = Some(path);
             }
+        }
+        Action::TickRange(path) => {
+            let shown = table::shown(&tab.ui, cx);
+            let order: Vec<(PathBuf, bool)> = shown.lines.iter().filter_map(table::Line::row).map(|row| (row.row.path.clone(), row.row.missing)).collect();
+            let state = &mut tab.ui.repos;
+            let from = state.anchor.clone().or_else(|| state.focus.clone()).unwrap_or_else(|| path.clone());
+            let ends = (order.iter().position(|(row, _)| *row == from), order.iter().position(|(row, _)| *row == path));
+            let (low, high) = match ends {
+                (Some(one), Some(other)) => (one.min(other), one.max(other)),
+                (None, Some(at)) => (at, at),
+                _ => return,
+            };
+            state.picked.extend(order[low..=high].iter().filter(|(_, missing)| !missing).map(|(row, _)| row.clone()));
+            state.anchor = Some(from);
         }
         Action::PickAll => {
             let all: BTreeSet<PathBuf> = rows(&tab.ui, cx).into_iter().filter(|row| !row.missing).map(|row| row.path).collect();
@@ -1237,9 +1266,10 @@ fn set_page(tab: &mut Tab, page: Page, cx: &mut Context<Tab>) {
         state.focus = None;
         state.anchor = None;
         state.held = None;
+        state.hovering = false;
         state.show = Show::All;
         state.detail = None;
-        state.reading = None;
+        panel::cancel(state);
         state.scroll.scroll_to_item(0, ScrollStrategy::Top);
         settle_later(tab, cx);
     }
@@ -1349,6 +1379,11 @@ fn run_paths(tab: &mut Tab, kind: Kind, paths: Vec<PathBuf>, cx: &mut Context<Ta
     for _ in 0..LIMIT {
         next(tab, cx);
     }
+}
+
+pub(crate) fn behind(tab: &mut Tab, cx: &mut Context<Tab>) {
+    tab.ui.repos.hovering = false;
+    hold(tab, cx);
 }
 
 fn hold(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -1538,7 +1573,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         format!("{} {} of {}…", batch.kind.doing(), done + batch.running.min(1), batch.rows.len())
     });
     let toggle = (!state.drawn().sidebar).then(|| {
-        let tip = if state.overlay { "Hide the sidebar" } else { "Show the sidebar: filter, show and collections" };
+        let tip = if state.overlay { "Hide the sidebar" } else { "Show the sidebar with the filter, the Show filters and the collections" };
         view::held(kit::icon_btn("overview-sidebar-toggle", "list", tip, view::Action::Repos(Action::Overlay(!state.overlay)), cx))
     });
     let bar = bar
@@ -1878,9 +1913,16 @@ pub(crate) fn row_menu(ui: &Ui, path: &Path, cx: &App) -> Vec<crate::commands::E
         entries.push(entry("overview.row-open-ticked", format!("Open {} in tabs", ticked.len()), Some("external"), Group::Repository, act(Action::OpenTicked), None));
     }
     let what = |verb: &str| if many { format!("{verb} {}", repositories(chosen.len())) } else { verb.to_owned() };
-    let blocked = busy.clone().or_else(|| if many { None } else { gone.clone() });
-    entries.push(entry("overview.row-fetch", what("Fetch"), Some("fetch"), Group::Sync, act(Action::RunOn(Kind::Fetch, chosen.clone())), blocked.clone()));
-    entries.push(entry("overview.row-pull", what("Pull"), Some("arrow-down"), Group::Sync, act(Action::RunOn(Kind::Pull, chosen)), blocked));
+    let (fetch, pull) = if many {
+        (busy.clone(), busy.clone())
+    } else {
+        let model = overview::shared(cx);
+        let record = model.as_ref().and_then(|model| model.read(cx).cache().record(path));
+        let [fetch, pull, _] = panel::offered(&ui.repos, record, row.missing);
+        (fetch.blocked, pull.blocked)
+    };
+    entries.push(entry("overview.row-fetch", what("Fetch"), Some("fetch"), Group::Sync, act(Action::RunOn(Kind::Fetch, chosen.clone())), fetch));
+    entries.push(entry("overview.row-pull", what("Pull"), Some("arrow-down"), Group::Sync, act(Action::RunOn(Kind::Pull, chosen)), pull));
     entries.push(entry(
         "overview.row-copy-path",
         "Copy path".to_owned(),
@@ -1900,7 +1942,7 @@ pub(crate) fn row_menu(ui: &Ui, path: &Path, cx: &App) -> Vec<crate::commands::E
         entries.push(entry("overview.row-keep", title.to_owned(), Some("pin"), Group::Manage, act(Action::Keep(path.to_owned(), !kept)), None));
     }
     let attention = overview::shared(cx).and_then(|model| model.read(cx).cache().record(path).map(|record| record.attention.clone()));
-    let quiet = attention.as_ref().and_then(|attention| attention.verdict()).is_none_or(|verdict| verdict.section() == overview::Section::Quiet);
+    let quiet = attention.as_ref().and_then(overview::Attention::condition).is_none_or(|condition| condition.section() == overview::Section::Quiet);
     match attention.as_ref().is_some_and(|attention| attention.muted()) {
         true => entries.push(entry("overview.row-mute", "Unmute".to_owned(), Some("eye"), Group::Manage, act(Action::Mute(path.to_owned(), false)), None)),
         false if !quiet => entries.push(entry("overview.row-mute", "Mute until it changes".to_owned(), Some("eye-off"), Group::Manage, act(Action::Mute(path.to_owned(), true)), None)),
@@ -2136,7 +2178,7 @@ mod tests {
     fn a_pull_refuses_a_branch_that_moved_after_it_was_read() {
         let remote = Remote::new();
         let incoming = remote.peer_commit("Peer work");
-        let (branch, head) = checked_out(&remote.local.repo).unwrap();
+        let (branch, head) = checked_out(&remote.local.repo, Kind::Pull).unwrap();
         assert_eq!(branch, "main");
         remote.local.git(&["commit", "--allow-empty", "-qm", "Moved meanwhile"]);
         let moved = remote.at(&["rev-parse", "HEAD"]);
@@ -2146,6 +2188,7 @@ mod tests {
         assert_ne!(moved, incoming);
         remote.local.git(&["switch", "-q", "--detach"]);
         assert!(pull_repository(&remote.local.repo).unwrap_err().contains("detached"));
+        assert_eq!(checked_out(&remote.local.repo, Kind::Push).unwrap_err(), "HEAD is detached, so there is no branch to push.");
         assert_eq!(remote.at(&["rev-parse", "HEAD"]), moved);
     }
 

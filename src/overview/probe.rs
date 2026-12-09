@@ -139,23 +139,70 @@ pub(crate) fn oldest_stash(common_dir: &Path) -> Option<i64> {
     fields.next()?.parse().ok()
 }
 
+fn oid(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(value)
+}
+
+fn packed(common_dir: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read(common_dir.join("packed-refs")) else { return Vec::new() };
+    String::from_utf8_lossy(&text)
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.starts_with('^'))
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(id, name)| oid(id).map(|id| (name.trim().to_owned(), id.to_owned())))
+        .collect()
+}
+
+fn resolved(common_dir: &Path, packed: &[(String, String)], name: &str) -> Option<String> {
+    let mut name = name.to_owned();
+    for _ in 0..3 {
+        let path = Path::new(&name);
+        if !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+            return None;
+        }
+        match std::fs::read(common_dir.join(path)) {
+            Ok(text) => match super::fingerprint::target(&text) {
+                Some(target) => name = target,
+                None => return oid(&String::from_utf8_lossy(&text)).map(str::to_owned),
+            },
+            Err(_) => return packed.iter().find(|(packed, _)| *packed == name).map(|(_, id)| id.clone()),
+        }
+    }
+    None
+}
+
 fn unpublished(repo: &Repository, summary: &Summary) -> bool {
     let Place::Branch(name) = &summary.place else { return false };
-    if summary.upstream.is_some() || summary.head.is_none() {
+    let Some(head) = summary.head.as_deref().filter(|_| summary.upstream.is_none()) else { return false };
+    let common = repo.common_dir();
+    if common.join("reftable").is_dir() {
         return false;
     }
-    let Ok(config) = std::fs::read(repo.common_dir().join("config")) else { return false };
+    let Ok(config) = std::fs::read(common.join("config")) else { return false };
     let remotes = super::fingerprint::remotes(&String::from_utf8_lossy(&config));
     let Some(remote) = remotes.iter().find(|remote| *remote == "origin").or(remotes.first()) else { return false };
+    let packed = packed(common);
+    if remotes.iter().any(|remote| resolved(common, &packed, &format!("refs/remotes/{remote}/{name}")).is_some()) {
+        return false;
+    }
     let prefix = format!("refs/remotes/{remote}/");
-    let default = std::fs::read(repo.common_dir().join("refs/remotes").join(remote).join("HEAD"))
+    let default = std::fs::read(common.join("refs/remotes").join(remote).join("HEAD"))
         .ok()
         .and_then(|head| super::fingerprint::target(&head))
         .and_then(|target| target.strip_prefix(&prefix).map(str::to_owned));
-    match default {
-        Some(default) => *name != default,
-        None => !["main", "master"].contains(&name.as_str()),
+    let defaults: Vec<String> = match default {
+        Some(default) => vec![default],
+        None => vec!["main".to_owned(), "master".to_owned()],
+    };
+    if defaults.contains(name) {
+        return false;
     }
+    !defaults.iter().any(|default| {
+        [format!("refs/remotes/{remote}/{default}"), format!("refs/heads/{default}")]
+            .iter()
+            .any(|tip| resolved(common, &packed, tip).is_some_and(|tip| tip.eq_ignore_ascii_case(head)))
+    })
 }
 
 fn operation(git_dir: &Path, conflicted: bool) -> Result<Option<Operation>> {
@@ -346,7 +393,18 @@ mod tests {
         fields[at] = "1700000000";
         fs::write(&log, format!("{}\t{message}", fields.join(" "))).unwrap();
         let ridge = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
-        assert_eq!((ridge.stashes, ridge.stashed, ridge.unpublished), (1, Some(1_700_000_000), true));
+        assert_eq!((ridge.stashes, ridge.stashed, ridge.unpublished), (1, Some(1_700_000_000), false));
+        f.git(&["commit", "--allow-empty", "-qm", "Pitch the tent"]);
+        assert!(run(&f.repo, None, Ask::default(), soon()).unwrap().summary.unpublished);
+        f.git(&["update-ref", "refs/remotes/origin/ridge", "HEAD"]);
+        assert!(!run(&f.repo, None, Ask::default(), soon()).unwrap().summary.unpublished);
+        f.git(&["pack-refs", "--all"]);
+        assert!(!f.dir.join(".git/refs/remotes/origin/ridge").exists());
+        assert!(!run(&f.repo, None, Ask::default(), soon()).unwrap().summary.unpublished);
+        f.git(&["update-ref", "-d", "refs/remotes/origin/ridge"]);
+        assert!(run(&f.repo, None, Ask::default(), soon()).unwrap().summary.unpublished);
+        f.git(&["switch", "-qc", "fresh", "main"]);
+        assert!(!run(&f.repo, None, Ask::default(), soon()).unwrap().summary.unpublished);
         f.git(&["switch", "-q", "main"]);
         let back = run(&f.repo, None, Ask::default(), soon()).unwrap().summary;
         assert!(!back.unpublished);

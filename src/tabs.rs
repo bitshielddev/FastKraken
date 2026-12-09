@@ -475,16 +475,19 @@ impl Shown {
             busy: !open.settled() || open.ui.repos.running(),
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
-            needs: pinned.then(|| needs(cx)).flatten(),
+            needs: pinned.then(|| needs(open.ui.repos.shown(), cx)).flatten(),
             pinned,
         }
     }
 }
 
-fn needs(cx: &App) -> Option<(usize, bool)> {
+fn needs(shown: Option<u64>, cx: &App) -> Option<(usize, bool)> {
     let memory = crate::settings::memory(cx)?;
     let model = crate::overview::shared(cx)?;
-    let paths = crate::repos::watched(memory, None);
+    let paths = match shown.and_then(|id| crate::collections::find(&memory.collections, id)) {
+        Some(collection) => collection.paths(),
+        None => crate::repos::watched(memory, None),
+    };
     Some(model.read(cx).needs(&paths)).filter(|(count, _)| *count > 0)
 }
 
@@ -1121,6 +1124,7 @@ impl Workspace {
                 tab.update(cx, |tab, cx| {
                     if std::mem::replace(&mut tab.front, false) && is_overview(tab) {
                         crate::overview::hide(cx);
+                        crate::repos::behind(tab, cx);
                         crate::repos::relist(tab, cx);
                     }
                 });

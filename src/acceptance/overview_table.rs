@@ -299,7 +299,7 @@ impl Replay<'_> {
         fs::write(grove.quiet.join("trail.txt"), WAYPOINT)?;
         let quiet = grove.quiet.clone();
         self.until_overview("Quiet changed", move |_, model, _| {
-            model.cache().record(&quiet).is_some_and(|record| record.attention.verdict().is_some_and(|verdict| verdict.condition == Condition::Changed))
+            model.cache().record(&quiet).is_some_and(|record| record.attention.condition() == Some(Condition::Changed))
         })
         .await?;
         let quiet = grove.quiet.clone();
@@ -353,7 +353,7 @@ impl Replay<'_> {
         git(tangle, &["merge", "--abort"])?;
         let still = tangle.to_owned();
         self.until_overview("Tangle left with a commit to push under the pointer", move |_, model, _| {
-            model.cache().record(&still).is_some_and(|record| record.attention.verdict().is_some_and(|verdict| verdict.condition == Condition::Ahead))
+            model.cache().record(&still).is_some_and(|record| record.attention.condition() == Some(Condition::Ahead))
         })
         .await?;
         let held = self.table()?;
@@ -372,6 +372,14 @@ impl Replay<'_> {
         self.action(Action::Repos(repos::Action::Hover(false)))?;
         if self.tab.read_with(self.cx, |tab, _| tab.ui.repos.held())? {
             return Err("The order stayed held after the pointer left".into());
+        }
+        self.action(Action::Repos(repos::Action::Hover(true)))?;
+        self.key("cmd-2")?;
+        self.until("another tab in front of the held Overview", |tab| !tabs::is_overview(tab)).await?;
+        self.key("ctrl-cmd-o")?;
+        self.until("the Overview back in front", tabs::is_overview).await?;
+        if self.tab.read_with(self.cx, |tab, _| tab.ui.repos.held())? {
+            return Err("The order stayed held after the Overview went behind with the pointer over the list".into());
         }
         self.pass();
         self.overview_filters(grove).await
@@ -432,6 +440,19 @@ impl Replay<'_> {
         if self.tab.read_with(self.cx, |tab, _| tab.ui.repos.picked().contains(&grove.gone))? {
             return Err("Space did not untick the focused row".into());
         }
+        self.action(Action::Repos(repos::Action::PickNone))?;
+        let order: Vec<(PathBuf, bool)> = self.table()?.lines.iter().filter_map(table::Line::row).map(|row| (row.row.path.clone(), row.row.missing)).collect();
+        if order.len() < 4 || !order[..4].iter().any(|(_, missing)| *missing) {
+            return Err(format!("The first four rows are {order:?}").into());
+        }
+        self.action(Action::Repos(repos::Action::Pick(order[0].0.clone())))?;
+        self.action(Action::Repos(repos::Action::TickRange(order[3].0.clone())))?;
+        let picked = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.picked().clone())?;
+        let wanted: std::collections::BTreeSet<PathBuf> = order[..4].iter().filter(|(_, missing)| !missing).map(|(path, _)| path.clone()).collect();
+        if picked != wanted {
+            return Err(format!("Shift-click ticked {picked:?}").into());
+        }
+        self.action(Action::Repos(repos::Action::PickNone))?;
         self.key("cmd-a")?;
         let ticked = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.picked().len())?;
         if ticked != 11 {
@@ -456,6 +477,14 @@ impl Replay<'_> {
         if titles != wanted {
             return Err(format!("The row menu offers {titles:?}").into());
         }
+        self.action(Action::Repos(repos::Action::Showing(Show::Behind)))?;
+        self.table_shows("Behind and Diverged shown with every row ticked", |lines| names(lines) == ["Diverged", "Behind"]).await?;
+        let visible = self.tab.read_with(self.cx, |tab, cx| repos::ticked(&tab.ui, cx).len())?;
+        let titles: Vec<String> = self.menu_of(Target::Row(grove.behind.clone()))?.iter().map(|row| row.title.clone()).collect();
+        if visible != 2 || !titles.iter().any(|title| title == "Open 2 in tabs") || !titles.iter().any(|title| title == "Fetch 2 repositories") {
+            return Err(format!("With 9 ticked rows hidden, {visible} count as ticked and the menu offers {titles:?}").into());
+        }
+        self.action(Action::Repos(repos::Action::Showing(Show::All)))?;
         self.key("escape")?;
         self.key("tab")?;
         let into = self.tab.update(self.cx, |tab, window, _| tab.ui.repos.panel.is_focused(window))?;
@@ -494,6 +523,29 @@ impl Replay<'_> {
         if incoming != ["Mark the camp", "Extend the trail"] || mine.first() != Some(&("Take a shortcut", true)) || mine.get(1).is_none_or(|(_, unpushed)| *unpushed) {
             return Err(format!("Diverged's panel reads incoming {incoming:?} and its branch {mine:?}").into());
         }
+        let offers = self.tab.read_with(self.cx, |tab, cx| repos::panel::focused_offers(&tab.ui, cx))?.ok_or("No buttons for Diverged")?;
+        let said: Vec<(repos::Kind, Option<String>)> = offers.iter().map(|offer| (offer.kind, offer.blocked.clone())).collect();
+        let wanted = vec![
+            (repos::Kind::Fetch, None),
+            (repos::Kind::Pull, Some("main and origin/main have both moved on, so a fast-forward can't work; merge or rebase in its tab".to_owned())),
+            (repos::Kind::Push, Some("Pull first: origin/main has commits main lacks, and FastKraken never forces a push".to_owned())),
+        ];
+        if said != wanted || offers.iter().any(|offer| offer.blocked.as_ref().is_some_and(|blocked| *blocked != offer.tip)) {
+            return Err(format!("Diverged's panel buttons read {offers:?}").into());
+        }
+        self.action(Action::Repos(repos::Action::Focus(grove.conflict.clone())))?;
+        let conflict = grove.conflict.clone();
+        self.until("Conflict's details read", move |tab| tab.ui.repos.detail().is_some_and(|detail| detail.path == conflict && detail.read.is_ok())).await?;
+        let read = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.detail().and_then(|detail| detail.read.clone().ok()))?.ok_or("No details")?;
+        let listed = read.staged.iter().chain(&read.unstaged).any(|file| file.path == "trail.txt");
+        if read.conflicted != ["trail.txt"] || listed {
+            return Err(format!("Conflict's panel reads conflicts {:?}, staged {:?}, unstaged {:?}", read.conflicted, read.staged, read.unstaged).into());
+        }
+        let offers = self.tab.read_with(self.cx, |tab, cx| repos::panel::focused_offers(&tab.ui, cx))?.ok_or("No buttons for Conflict")?;
+        let stopped = |offer: &repos::panel::Offered| offer.blocked.as_deref().is_some_and(|blocked| blocked.starts_with("Finish or stop the merge"));
+        if offers[0].blocked.is_some() || !stopped(&offers[1]) || !stopped(&offers[2]) {
+            return Err(format!("Conflict's panel buttons read {offers:?}").into());
+        }
         let reasons = self.overview_read(|tab, model, _| {
             let summary = |path: &Path| model.cache().record(path).and_then(|record| record.summary().cloned());
             let diverged = summary(&grove.diverged).ok_or("Diverged has no status")?;
@@ -508,6 +560,7 @@ impl Replay<'_> {
                 repos::panel::pull_blocked(&detached),
                 repos::panel::push_blocked(&unpublished),
                 repos::panel::push_blocked(&ahead),
+                repos::panel::pull_blocked(&ahead),
                 repos::panel::pull_blocked(&behind),
                 repos::panel::push_blocked(&behind),
                 busy,
@@ -519,6 +572,7 @@ impl Replay<'_> {
             Some("HEAD is detached, so there is no branch to pull into".to_owned()),
             Some("feature is not published yet; push it from its tab to choose where it goes".to_owned()),
             None,
+            Some("Nothing to pull. 1 commit here is not pushed yet".to_owned()),
             None,
             Some("main has no commits that origin/main lacks".to_owned()),
             Some(repos::GONE.to_owned()),
@@ -611,7 +665,13 @@ impl Replay<'_> {
                 binding.keystrokes().iter().all(|stroke| stroke.modifiers().control && stroke.modifiers().platform && stroke.key() == "o")
             })
         })?;
-        if !bound {
+        let row = self.cx.update(|cx| {
+            tabs::bar_rows(cx).into_iter().find_map(|item| match item {
+                gpui::MenuItem::Action { name, action, .. } if action.as_any().downcast_ref::<tabs::ShowPinned>().is_some() => Some(name.to_string()),
+                _ => None,
+            })
+        })?;
+        if !bound || row.is_none_or(|name| !name.starts_with("Overview")) {
             return Err("The Window menu's Overview row has no Ctrl-Cmd-O".into());
         }
         let last = self.cx.update(|cx| crate::settings::memory(cx).and_then(|memory| memory.last_repository.clone()))?;
@@ -625,6 +685,89 @@ impl Replay<'_> {
             return Err("Keep at top left an entry behind".into());
         }
         self.set_pace(Pace::default())?;
+        self.pass();
+        self.overview_more_conditions(grove).await
+    }
+
+    async fn overview_more_conditions(&mut self, grove: &Grove) -> Result<()> {
+        self.start("OVW47");
+        let base = &grove.base;
+        let seed = base.join("origins/Seed");
+        let thicket = base.join("origins/Thicket.git");
+        git(base, &["clone", "-q", "--bare", utf8(&seed)?, utf8(&thicket)?])?;
+        let paused = cloned(base, &thicket, "Paused")?;
+        if git(&paused, &["rebase", "-q", "--exec", "false", "HEAD~2"]).is_ok() || !paused.join(".git/rebase-merge").is_dir() {
+            return Err("The Paused rebase did not stop".into());
+        }
+        let muddy = cloned(base, &thicket, "Muddy")?;
+        git(&muddy, &["reset", "-q", "--hard", "HEAD~1"])?;
+        fs::write(muddy.join("trail.txt"), WAYPOINT)?;
+        let tagged = cloned(base, &thicket, "Tagged")?;
+        git(&tagged, &["tag", "v1.0", "HEAD~1"])?;
+        git(&tagged, &["switch", "-q", "--detach", "v1.0"])?;
+        let shared = cloned(base, &thicket, "Shared")?;
+        git(&shared, &["switch", "-qc", "shared"])?;
+        record(&shared, "shared.txt", "shared\n", "Share the path")?;
+        git(&shared, &["push", "-q", "origin", "shared"])?;
+        let fresh = cloned(base, &thicket, "Fresh")?;
+        git(&fresh, &["switch", "-qc", "fresh"])?;
+        let corrupt = cloned(base, &thicket, "Corrupt")?;
+        fs::write(corrupt.join(".git/index"), "not an index")?;
+        let broken = base.join("trees/Broken");
+        fs::create_dir_all(&broken)?;
+        fs::write(broken.join(".git"), format!("gitdir: {}\n", base.join("nowhere").display()))?;
+        let broken = fs::canonicalize(broken)?;
+        let seedling = init(&base.join("trees"), "Seedling")?;
+        fs::write(seedling.join("sprout.txt"), "one\ntwo\n")?;
+        git(&seedling, &["add", "sprout.txt"])?;
+        let all = vec![paused.clone(), muddy.clone(), tagged.clone(), shared.clone(), fresh.clone(), corrupt.clone(), broken.clone()];
+        let id = self.watch_as("Thicket", &all)?;
+        let origins = base.join("origins");
+        self.action(Action::Collections(collections::Action::AddDropped(id, vec![origins.clone()])))?;
+        self.until("a folder that is not a repository refused as a drop", |tab| {
+            tab.ui.notices.newest().is_some_and(|notice| notice.title == "Only a repository's folder can join a collection")
+        })
+        .await?;
+        self.action(Action::Collections(collections::Action::AddDropped(id, vec![origins, seedling.clone()])))?;
+        let members = self.cx.update(|cx| {
+            crate::settings::memory(cx).and_then(|memory| collections::find(&memory.collections, id).map(collections::Collection::paths)).unwrap_or_default()
+        })?;
+        if members.len() != 8 || !members.contains(&seedling) {
+            return Err(format!("After the drop Thicket holds {members:?}").into());
+        }
+        let wanted: Vec<(PathBuf, Condition, &str)> = vec![
+            (paused.clone(), Condition::Paused, "Rebase paused at step 2 of 4"),
+            (muddy.clone(), Condition::BehindChanged, "1 behind, with local changes"),
+            (tagged.clone(), Condition::Detached, "Detached at tag v1.0"),
+            (shared.clone(), Condition::Quiet, "Clean, no upstream"),
+            (fresh.clone(), Condition::Quiet, "Clean, no upstream"),
+            (corrupt.clone(), Condition::Failed, "Couldn't read status: "),
+            (broken.clone(), Condition::Unopenable, ""),
+            (seedling.clone(), Condition::Changed, "1 file changed, 1 staged"),
+        ];
+        let expected = wanted.clone();
+        let checked = self
+            .table_shows("each further condition ranked with its reason", move |lines| {
+                expected.iter().all(|(path, condition, reason)| {
+                    lines.iter().filter_map(table::Line::row).any(|row| {
+                        row.row.path == *path && row.verdict.as_ref().is_some_and(|verdict| verdict.condition == *condition && verdict.reason.starts_with(reason) && !verdict.reason.is_empty())
+                    })
+                })
+            })
+            .await;
+        if let Err(error) = checked {
+            let shown = self.table()?;
+            let rows: Vec<String> = shown.all.iter().map(|row| format!("{}: {:?}", row.row.name, row.verdict)).collect();
+            return Err(format!("{error}; rows {rows:?}").into());
+        }
+        self.action(Action::Repos(repos::Action::Focus(seedling.clone())))?;
+        let sprout = seedling.clone();
+        self.until("Seedling's details read", move |tab| tab.ui.repos.detail().is_some_and(|detail| detail.path == sprout && detail.read.is_ok())).await?;
+        let read = self.tab.read_with(self.cx, |tab, _| tab.ui.repos.detail().and_then(|detail| detail.read.clone().ok()))?.ok_or("No details")?;
+        let staged: Vec<(String, Option<usize>)> = read.staged.iter().map(|file| (file.path.clone(), file.added)).collect();
+        if staged != [("sprout.txt".to_owned(), Some(2))] {
+            return Err(format!("Seedling's panel lists staged {staged:?}").into());
+        }
         self.pass();
         Ok(())
     }

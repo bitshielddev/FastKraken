@@ -93,6 +93,14 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(crate) fn probed(&self) -> Option<Instant> {
+        self.probed
+    }
+
+    pub(crate) fn repository(&self) -> Option<&Repository> {
+        self.repo.as_ref()
+    }
+
     pub(crate) fn summary(&self) -> Option<&Summary> {
         match &self.state {
             Some(State::Ready(summary)) => Some(summary),
@@ -101,7 +109,7 @@ impl Record {
     }
 
     fn confirming(&self, pace: &Pace) -> Option<Instant> {
-        if self.work & CHECK != 0 || !matches!(self.state, Some(State::Ready(_) | State::Missing)) {
+        if self.work & CHECK != 0 || !matches!(self.state, Some(State::Ready(_) | State::Missing | State::Unopenable(_))) {
             return None;
         }
         self.attention.pending(pace.confirm)
@@ -110,7 +118,9 @@ impl Record {
     pub(crate) fn slow(&self) -> Option<&'static str> {
         match self.health.index {
             Index::Untracked => Some("Status is slow here: untracked files are counted every 10 minutes"),
-            Index::Trial | Index::Stale | Index::Refreshed => Some("Status is slow here: the index is being refreshed"),
+            Index::Trial => Some("Status is slow here: checking whether counting untracked files is the cost"),
+            Index::Stale => Some("Status is slow here: the index looks stale and is refreshed once the repository is quiet and no tab has it open"),
+            Index::Refreshed => Some("Status was slow here: the index was just refreshed, and the next check shows whether that helped"),
             Index::Normal => None,
         }
     }
@@ -309,7 +319,7 @@ fn check(path: &Path, known: Known, deadline: Instant, open: impl FnOnce(&Path) 
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    records: HashMap<PathBuf, Record>,
+    records: HashMap<PathBuf, Box<Record>>,
     members: Vec<PathBuf>,
     live: usize,
     boundary: usize,
@@ -328,7 +338,7 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub(crate) fn record(&self, path: &Path) -> Option<&Record> {
-        self.records.get(path)
+        self.records.get(path).map(Box::as_ref)
     }
 
     pub(crate) fn limiter(&self) -> &Limiter {
@@ -1124,7 +1134,7 @@ impl Overview {
 
     pub(crate) fn needs(&self, paths: &[PathBuf]) -> (usize, bool) {
         let confirm = self.pace.confirm;
-        let counted: Vec<&Record> = paths.iter().filter_map(|path| self.cache.records.get(path)).filter(|record| record.attention.counted(confirm)).collect();
+        let counted: Vec<&Record> = paths.iter().filter_map(|path| self.cache.record(path)).filter(|record| record.attention.counted(confirm)).collect();
         (counted.len(), counted.iter().any(|record| record.attention.unseen()))
     }
 
@@ -1614,6 +1624,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unopenable_folder_is_checked_again_after_the_confirming_wait_and_then_counts() {
+        let pace = Pace::default();
+        let begun = Instant::now();
+        let mut cache = shown(begun);
+        cache.list(paths(&["/odd"]), 1, begun, &pace);
+        let odd = || Checked { state: Some(State::Unopenable("not a git repository".into())), ..Checked::default() };
+        while let Some(job) = cache.next(begun, &pace) {
+            cache.land(&job.path, odd(), begun);
+        }
+        let record = cache.record(Path::new("/odd")).unwrap();
+        assert!(record.attention.needs() && !record.attention.counted(pace.confirm));
+        assert_eq!(cache.due(record, begun, &pace, true), Some(begun + pace.confirm));
+        let later = begun + pace.confirm;
+        cache.tick(later, &pace, true, &[]);
+        let job = cache.next(later, &pace).expect("a confirming check");
+        cache.land(&job.path, odd(), later);
+        assert!(cache.record(Path::new("/odd")).unwrap().attention.counted(pace.confirm));
+    }
+
+    #[test]
     fn collections_are_live_and_the_library_after_them_is_only_listed_and_glanced_at() {
         let mut cache = shown(Instant::now());
         let all = paths(&["/a", "/b", "/c", "/d"]);
@@ -1779,10 +1809,10 @@ mod tests {
         let checked = check(&f.dir, known(Some(record), probe), soon(), |_| Ok(f.repo.clone()));
         let processes = checked.processes;
         let mut cache = Cache::default();
-        cache.records.insert(f.dir.clone(), std::mem::take(record));
+        cache.records.insert(f.dir.clone(), Box::new(std::mem::take(record)));
         cache.limiter.running = 1;
         cache.land(&f.dir, checked, Instant::now());
-        *record = cache.records.remove(&f.dir).unwrap();
+        *record = *cache.records.remove(&f.dir).unwrap();
         processes
     }
 
@@ -1827,7 +1857,7 @@ mod tests {
         assert_eq!(checked_now(&f, &mut record, false), 0);
         assert_eq!(record.summary().map(Summary::changed).as_deref(), Some("Clean"));
         let mut cache = shown(Instant::now());
-        cache.records.insert(f.dir.clone(), record);
+        cache.records.insert(f.dir.clone(), Box::new(record));
         cache.force(vec![f.dir.clone()]);
         let job = started_at(&mut cache, Instant::now()).remove(0);
         let path = job.path.clone();
@@ -2185,8 +2215,16 @@ mod tests {
         let checked = check(&job.path.clone(), known_of(job), soon(), |_| Err("Not a repository".into()));
         assert!(matches!(checked.state, Some(State::Unopenable(_))), "{:?}", checked.state);
         cache.land(&gone.dir, checked, clock);
-        assert_eq!(cache.wake(clock, &pace, true), Some(clock + pace.unwatched));
+        assert_eq!(cache.wake(clock, &pace, true), Some(clock + pace.confirm));
         cache.tick(clock + Duration::from_millis(5), &pace, true, &[]);
+        assert_eq!(cache.pending(), 0);
+        let confirming = clock + pace.confirm;
+        cache.tick(confirming, &pace, true, &[]);
+        let job = cache.next(confirming, &pace).expect("the confirming check");
+        let checked = check(&job.path.clone(), known_of(job), soon(), |_| Err("Not a repository".into()));
+        cache.land(&gone.dir, checked, confirming);
+        assert_eq!(cache.wake(confirming, &pace, true), Some(confirming + pace.unwatched));
+        cache.tick(confirming + Duration::from_millis(5), &pace, true, &[]);
         assert_eq!(cache.pending(), 0);
 
         let trial = Fixture::new();

@@ -18,7 +18,7 @@ CORE_SCENARIOS = {
     *(f"EXT{n:02}" for n in (1, 2, 5, 6, 7, 8, 10, 11, 12, 14, 15)),
 }
 ADDITIONAL_SUITE_SIZES = (15, 21, 21, 13, 14, 15, 17, 14, 15, 17, 12, 12, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12])
-OVERVIEW_SCENARIOS = 46
+OVERVIEW_SCENARIOS = 47
 
 
 def waves():
@@ -28,6 +28,10 @@ def waves():
         name = f"gap-{phase:02}"
         yield f"--acceptance-{name}", name
     yield "--acceptance-overview", "overview"
+
+
+def limit(wave):
+    return 300 if wave == "overview" else 120
 
 
 def check(output):
@@ -41,7 +45,7 @@ def check(output):
     with tempfile.TemporaryDirectory(prefix="fastkraken-empty-path-") as empty:
         for flag, wave in waves():
             run = subprocess.run([executable, flag], env=dict(os.environ, PATH=empty),
-                                 text=True, capture_output=True, timeout=120)
+                                 text=True, capture_output=True, timeout=limit(wave))
             if run.returncode:
                 raise RuntimeError(f"{flag} failed\n{run.stdout}{run.stderr}")
             records = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]

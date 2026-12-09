@@ -14,6 +14,7 @@ use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, rgb};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -22,6 +23,8 @@ const INCOMING: usize = 10;
 const MINE: usize = 5;
 const SHOWN_FILES: usize = 12;
 const DEADLINE: Duration = Duration::from_secs(15);
+const PAUSE: Duration = Duration::from_millis(150);
+const SUPERSEDED: &str = "Another repository was chosen";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
@@ -41,15 +44,23 @@ pub(crate) struct Commit {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Read {
+    pub(crate) conflicted: Vec<String>,
     pub(crate) staged: Vec<Counted>,
     pub(crate) unstaged: Vec<Counted>,
     pub(crate) incoming: Vec<Commit>,
     pub(crate) mine: Vec<(Commit, bool)>,
 }
 
-pub(crate) struct Detail {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
     pub(crate) path: PathBuf,
     pub(crate) state: Option<State>,
+    pub(crate) probed: Option<Instant>,
+}
+
+pub(crate) struct Detail {
+    pub(crate) path: PathBuf,
+    pub(crate) mark: Mark,
     pub(crate) read: Result<Read, String>,
 }
 
@@ -92,37 +103,52 @@ pub(crate) fn commits(output: &[u8]) -> Vec<Commit> {
         .collect()
 }
 
-fn log(repo: &Repository, count: usize, range: &[&str], deadline: Instant) -> Result<Vec<Commit>, String> {
+fn run(command: &mut std::process::Command, deadline: Instant, current: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    if !current() {
+        return Err(SUPERSEDED.to_owned());
+    }
+    unrecorded(command, deadline)
+}
+
+fn log(repo: &Repository, count: usize, range: &[&str], deadline: Instant, current: &dyn Fn() -> bool) -> Result<Vec<Commit>, String> {
     let mut command = repo.read_command();
     command.args(["log", &format!("--max-count={count}"), "--no-show-signature", "--no-color", "-z", "--format=%H%x00%h%x00%an%x00%at%x00%s"]);
     command.args(range).arg("--");
-    Ok(commits(&unrecorded(&mut command, deadline)?))
+    Ok(commits(&run(&mut command, deadline, current)?))
 }
 
-pub(crate) fn read(path: &Path, summary: &Summary) -> Result<Read, String> {
+pub(crate) fn read(repo: &Repository, summary: &Summary, current: &dyn Fn() -> bool) -> Result<Read, String> {
     let deadline = Instant::now() + DEADLINE;
-    let repo = super::opened_quietly(path, deadline)?;
+    let conflicted: Vec<String> = if summary.changes.conflicted > 0 {
+        let mut command = repo.read_command();
+        command.args(["diff", "--name-only", "-z", "--no-color", "--diff-filter=U"]);
+        let output = run(&mut command, deadline, current)?;
+        output.split(|&byte| byte == 0).filter(|name| !name.is_empty()).map(|name| String::from_utf8_lossy(name).into_owned()).collect()
+    } else {
+        Vec::new()
+    };
     let diff = |cached: bool| -> Result<Vec<Counted>, String> {
         let mut command = repo.read_command();
         command.args(["diff", "--numstat", "-z", "--no-color", "--no-ext-diff", "--no-renames"]);
         if cached {
             command.arg("--cached");
         }
-        Ok(numstat(&unrecorded(&mut command, deadline)?))
+        let counted = numstat(&run(&mut command, deadline, current)?);
+        Ok(counted.into_iter().filter(|file| !conflicted.contains(&file.path)).collect())
     };
     let born = summary.head.is_some();
-    let staged = if born { diff(true)? } else { Vec::new() };
+    let staged = diff(true)?;
     let unstaged = diff(false)?;
     let tracking = summary.upstream.is_some() && summary.sync.is_some();
     let incoming = match summary.sync {
-        Some((_, behind)) if tracking && behind > 0 => log(&repo, INCOMING, &["HEAD..@{upstream}"], deadline)?,
+        Some((_, behind)) if tracking && behind > 0 => log(repo, INCOMING, &["HEAD..@{upstream}"], deadline, current)?,
         _ => Vec::new(),
     };
-    let mine = if born { log(&repo, MINE, &["HEAD"], deadline)? } else { Vec::new() };
+    let mine = if born { log(repo, MINE, &["HEAD"], deadline, current)? } else { Vec::new() };
     let unpushed: HashSet<String> = if born && (tracking || summary.unpublished) {
         let mut command = repo.read_command();
         command.args(["rev-list", &format!("--max-count={MINE}"), "HEAD", "--not", "--remotes"]);
-        String::from_utf8_lossy(&unrecorded(&mut command, deadline)?).lines().map(str::to_owned).collect()
+        String::from_utf8_lossy(&run(&mut command, deadline, current)?).lines().map(str::to_owned).collect()
     } else {
         HashSet::new()
     };
@@ -130,40 +156,71 @@ pub(crate) fn read(path: &Path, summary: &Summary) -> Result<Read, String> {
         let pending = unpushed.contains(&commit.oid);
         (commit, pending)
     });
-    Ok(Read { staged, unstaged, incoming, mine: mine.collect() })
+    Ok(Read { conflicted, staged, unstaged, incoming, mine: mine.collect() })
+}
+
+fn mark(path: &Path, cx: &mut Context<Tab>) -> Mark {
+    let model = overview::shared(cx);
+    let record = model.as_ref().and_then(|model| model.read(cx).cache().record(path));
+    Mark { path: path.to_owned(), state: record.and_then(|record| record.state.clone()), probed: record.and_then(Record::probed) }
+}
+
+pub(crate) fn cancel(state: &mut super::State) {
+    state.reading = None;
+    let next = state.ticket();
+    state.latest.store(next, Ordering::SeqCst);
 }
 
 pub(crate) fn follow(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(path) = tab.ui.repos.focus.clone().filter(|_| tab.ui.repos.open) else {
         tab.ui.repos.detail = None;
-        tab.ui.repos.reading = None;
+        cancel(&mut tab.ui.repos);
         return;
     };
-    let model = overview::shared(cx);
-    let state = model.as_ref().and_then(|model| model.read(cx).cache().record(&path)).and_then(|record| record.state.as_ref());
-    let current = tab.ui.repos.detail.as_ref().is_some_and(|detail| detail.path == path && detail.state.as_ref() == state);
-    let reading = tab.ui.repos.reading.as_ref().is_some_and(|(_, read, was)| *read == path && was.as_ref() == state);
+    let mark = mark(&path, cx);
+    let current = tab.ui.repos.detail.as_ref().is_some_and(|detail| detail.mark == mark);
+    let reading = tab.ui.repos.reading.as_ref().is_some_and(|(_, was)| *was == mark);
     if current || reading {
         return;
     }
-    let state_now = state.cloned();
-    let Some(State::Ready(summary)) = state_now.clone() else {
-        tab.ui.repos.reading = None;
-        tab.ui.repos.detail = Some(Detail { path, state: state_now, read: Ok(Read::default()) });
+    if !matches!(mark.state, Some(State::Ready(_))) {
+        cancel(&mut tab.ui.repos);
+        tab.ui.repos.detail = Some(Detail { path, mark, read: Ok(Read::default()) });
         return;
-    };
+    }
     let ticket = tab.ui.repos.ticket();
-    tab.ui.repos.reading = Some((ticket, path.clone(), state_now.clone()));
-    let reading = path.clone();
+    tab.ui.repos.latest.store(ticket, Ordering::SeqCst);
+    tab.ui.repos.reading = Some((ticket, mark));
+    cx.spawn(async move |tab, cx| {
+        cx.background_executor().timer(PAUSE).await;
+        let _ = tab.update(cx, |tab, cx| start(tab, ticket, cx));
+    })
+    .detach();
+}
+
+fn start(tab: &mut Tab, ticket: u64, cx: &mut Context<Tab>) {
+    let Some((_, mark)) = tab.ui.repos.reading.clone().filter(|(reading, _)| *reading == ticket) else { return };
+    let Some(State::Ready(summary)) = mark.state.clone() else { return };
+    let model = overview::shared(cx);
+    let known = model.as_ref().and_then(|model| model.read(cx).cache().record(&mark.path).and_then(Record::repository).cloned());
+    let latest = tab.ui.repos.latest.clone();
+    let path = mark.path.clone();
     Tab::work(
         cx,
-        move || read(&reading, &summary),
+        move || {
+            let current = || latest.load(Ordering::SeqCst) == ticket;
+            let repo = match known {
+                Some(repo) => repo,
+                None => super::opened_quietly(&path, Instant::now() + DEADLINE)?,
+            };
+            read(&repo, &summary, &current)
+        },
         move |tab, read, cx| {
-            if tab.ui.repos.reading.as_ref().map(|(ticket, ..)| *ticket) != Some(ticket) {
+            if tab.ui.repos.reading.as_ref().map(|(ticket, _)| *ticket) != Some(ticket) {
                 return;
             }
             tab.ui.repos.reading = None;
-            tab.ui.repos.detail = Some(Detail { path, state: state_now, read });
+            tab.ui.repos.detail = Some(Detail { path: mark.path.clone(), mark, read });
             cx.notify();
         },
     );
@@ -208,8 +265,38 @@ pub(crate) fn pull_blocked(summary: &Summary) -> Option<String> {
         Some((ahead, behind)) if ahead > 0 && behind > 0 => {
             Some(format!("{branch} and {upstream} have both moved on, so a fast-forward can't work; merge or rebase in its tab"))
         }
+        Some((1, 0)) => Some("Nothing to pull. 1 commit here is not pushed yet".to_owned()),
+        Some((ahead, 0)) if ahead > 1 => Some(format!("Nothing to pull. {ahead} commits here are not pushed yet")),
         _ => None,
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Offered {
+    pub(crate) kind: Kind,
+    pub(crate) blocked: Option<String>,
+    pub(crate) tip: String,
+}
+
+pub(crate) fn offered(state: &super::State, record: Option<&Record>, missing: bool) -> [Offered; 3] {
+    let summary = record.and_then(Record::summary).filter(|_| !missing);
+    let blocked = fetch_blocked(state, record, missing);
+    let pull = blocked.clone().or_else(|| summary.and_then(pull_blocked));
+    let push = blocked.clone().or_else(|| summary.and_then(push_blocked));
+    let made = |kind, blocked: Option<String>, ready: &str| Offered { kind, tip: blocked.clone().unwrap_or_else(|| ready.to_owned()), blocked };
+    [
+        made(Kind::Fetch, blocked.clone(), "Fetch this repository from every remote"),
+        made(Kind::Pull, pull, "Fast-forward the branch from its upstream; nothing is merged or rebased"),
+        made(Kind::Push, push, "Push the branch to its upstream; FastKraken never forces a push"),
+    ]
+}
+
+pub(crate) fn focused_offers(ui: &view::Ui, cx: &gpui::App) -> Option<[Offered; 3]> {
+    let path = ui.repos.focus.as_ref()?;
+    let row = super::rows(ui, cx).into_iter().find(|row| row.path == *path)?;
+    let model = overview::shared(cx)?;
+    let overview = model.read(cx);
+    Some(offered(&ui.repos, overview.cache().record(path), row.missing))
 }
 
 pub(crate) fn push_blocked(summary: &Summary) -> Option<String> {
@@ -302,16 +389,13 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .px_3()
-        .pt_3()
-        .pb_3()
         .bg(rgb(palette().panel))
         .border_l_1()
-        .border_color(rgb(palette().line))
-        .overflow_y_scroll();
+        .border_color(rgb(palette().line));
+    let scroll = div().id("overview-panel-body").flex_1().min_h_0().flex().flex_col().px_3().pt_3().pb_3().overflow_y_scroll();
     let focused = state.focus.as_ref().and_then(|path| shown.all.iter().find(|row| row.row.path == *path));
     let Some(ranked) = focused else {
-        return frame.child(div().pt_4().child(kit::muted("Choose a repository to see its changes, the commits waiting to come in and the latest on its branch.")));
+        return frame.child(scroll.child(div().pt_1().child(kit::muted("Choose a repository to see its changes, the commits waiting to come in and the latest on its branch."))));
     };
     let path = ranked.row.path.clone();
     let model = overview::model(cx);
@@ -396,9 +480,31 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
                 1 => "1 untracked file or folder".to_owned(),
                 count => format!("{count} untracked files or folders"),
             });
+            if !read.conflicted.is_empty() {
+                let mut block = div().flex().flex_col().child(section("Conflicts", Some(read.conflicted.len())));
+                for path in read.conflicted.iter().take(SHOWN_FILES) {
+                    block = block.child(
+                        div()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(kit::fit(path.clone()).size(TEXT_SMALL).color(palette().text_2).cut(kit::Cut::Start).grow())
+                            .child(div().flex_shrink_0().text_size(px(TEXT_TINY)).text_color(rgb(palette().deleted)).child("conflicted")),
+                    );
+                }
+                if read.conflicted.len() > SHOWN_FILES {
+                    block = block.child(kit::muted(format!("{} more", read.conflicted.len() - SHOWN_FILES)));
+                }
+                body = body.child(block);
+            }
             body = body.child(files("Staged", &read.staged, None)).child(files("Unstaged", &read.unstaged, untracked));
             let behind = summary.sync.map_or(0, |(_, behind)| behind);
-            let mut incoming = div().flex().flex_col().child(section("Incoming", Some(behind)));
+            let heading = match &summary.upstream {
+                Some(upstream) => format!("Incoming from {upstream}"),
+                None => "Incoming".to_owned(),
+            };
+            let mut incoming = div().flex().flex_col().child(section(heading, Some(behind)));
             if read.incoming.is_empty() {
                 let said = match (&summary.upstream, summary.sync) {
                     (None, _) => "No upstream to bring commits from".to_owned(),
@@ -434,40 +540,17 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         }
     }
     let request = div().flex().flex_col().child(section("Pull request", None)).child(kit::muted("Nothing known yet"));
-    let blocked = fetch_blocked(state, record, ranked.row.missing);
-    let pull = blocked.clone().or_else(|| summary.and_then(pull_blocked));
-    let push = blocked.clone().or_else(|| summary.and_then(push_blocked));
     let one = |kind| view::Action::Repos(Action::RunOn(kind, vec![path.clone()]));
-    let buttons = div()
-        .pt_3()
-        .flex()
-        .flex_wrap()
-        .gap_2()
-        .child(
-            kit::btn("overview-panel-fetch", "Fetch")
-                .small()
-                .icon("fetch")
-                .enabled(blocked.is_none())
-                .tip(blocked.clone().unwrap_or_else(|| "Fetch this repository from every remote".to_owned()))
-                .on(one(Kind::Fetch), cx),
-        )
-        .child(
-            kit::btn("overview-panel-pull", "Pull")
-                .small()
-                .icon("arrow-down")
-                .enabled(pull.is_none())
-                .tip(pull.clone().unwrap_or_else(|| "Fast-forward the branch from its upstream; nothing is merged or rebased".to_owned()))
-                .on(one(Kind::Pull), cx),
-        )
-        .child(
-            kit::btn("overview-panel-push", "Push")
-                .small()
-                .icon("arrow-up")
-                .enabled(push.is_none())
-                .tip(push.clone().unwrap_or_else(|| "Push the branch to its upstream; FastKraken never forces a push".to_owned()))
-                .on(one(Kind::Push), cx),
-        );
-    frame.child(header).child(callout).child(buttons).child(body).child(request)
+    let mut footer = div().flex_shrink_0().px_3().py_2().flex().flex_wrap().gap_2().border_t_1().border_color(rgb(palette().line));
+    for offer in offered(state, record, ranked.row.missing) {
+        let (id, label, icon) = match offer.kind {
+            Kind::Fetch => ("overview-panel-fetch", "Fetch", "fetch"),
+            Kind::Pull => ("overview-panel-pull", "Pull", "arrow-down"),
+            Kind::Push => ("overview-panel-push", "Push", "arrow-up"),
+        };
+        footer = footer.child(kit::btn(id, label).small().icon(icon).enabled(offer.blocked.is_none()).tip(offer.tip).on(one(offer.kind), cx));
+    }
+    frame.child(scroll.child(header).child(callout).child(body).child(request)).child(footer)
 }
 
 #[cfg(test)]

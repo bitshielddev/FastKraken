@@ -15,7 +15,10 @@ use crate::{
     view::{self, Desk, Ui},
 };
 use crate::theme::px;
-use gpui::{App, Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollStrategy, Stateful, div, prelude::*, rgb, uniform_list};
+use gpui::{
+    App, Context, Div, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, Stateful, Window, div, prelude::*, rgb,
+    uniform_list,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
@@ -30,7 +33,7 @@ pub(crate) const PANEL: f32 = 340.;
 pub(crate) const PANEL_NARROW: f32 = 300.;
 pub(crate) const WIDE: f32 = 1300.;
 pub(crate) const ROOMY: f32 = 1100.;
-pub(crate) const SETTLE: Duration = Duration::from_secs(1);
+pub(crate) const SETTLE: Duration = Duration::from_secs(10);
 const CONFIRM: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,6 +60,18 @@ impl Show {
             Self::Behind => "Behind".to_owned(),
             Self::Ahead => "Ahead".to_owned(),
             Self::Branch(name) => name.clone(),
+        }
+    }
+
+    fn empty(&self) -> String {
+        match self {
+            Self::All => "No repositories here.".to_owned(),
+            Self::Needs => "Nothing needs you now.".to_owned(),
+            Self::Worth => "Nothing is worth a look now.".to_owned(),
+            Self::Changes => "No repository has changes now.".to_owned(),
+            Self::Behind => "No repository is behind now.".to_owned(),
+            Self::Ahead => "No repository is ahead now.".to_owned(),
+            Self::Branch(name) => format!("No repository has {name} checked out now."),
         }
     }
 
@@ -93,27 +108,59 @@ pub(crate) struct Layout {
     pub(crate) request: bool,
     pub(crate) last: bool,
     pub(crate) fetched: bool,
-    pub(crate) tight: bool,
 }
 
 pub(crate) fn layout(window: f32) -> Layout {
     let sidebar = window >= ROOMY;
     let panel = if window >= WIDE { PANEL } else { PANEL_NARROW };
     let table = (window - panel - if sidebar { SIDEBAR } else { 0. }).max(0.);
-    Layout { sidebar, panel, table, request: table >= 720., last: table >= 800., fetched: table >= 880., tight: table < 620. }
+    Layout { sidebar, panel, table, request: table >= 960., last: table >= 800., fetched: table >= 880. }
 }
 
-struct Widths {
-    repo: f32,
-    branch: f32,
-    sync: f32,
-    changes: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Widths {
+    pub(crate) repo: f32,
+    pub(crate) branch: f32,
+    pub(crate) sync: f32,
+    pub(crate) changes: f32,
 }
 
-fn widths(layout: &Layout) -> Widths {
-    match layout.tight {
-        true => Widths { repo: 120., branch: 88., sync: 54., changes: 64. },
-        false => Widths { repo: 150., branch: 110., sync: 62., changes: 78. },
+const INSET: f32 = 50.;
+const STATE_ROOM: f32 = 230.;
+const MOST: [f32; 4] = [150., 110., 62., 78.];
+const LEAST: [f32; 4] = [96., 64., 40., 56.];
+const SHRINK: [usize; 4] = [1, 0, 3, 2];
+
+pub(crate) fn widths(layout: &Layout) -> (Widths, f32) {
+    let optional: f32 = [(layout.request, REQUEST), (layout.last, LAST), (layout.fetched, FETCHED)]
+        .iter()
+        .filter(|(shown, _)| *shown)
+        .map(|(_, width)| width + GAP)
+        .sum();
+    let inner = (layout.table - INSET - TICK - GAP * 5. - optional).max(0.);
+    let mut sizes = MOST;
+    let mut short = (sizes.iter().sum::<f32>() + STATE_ROOM - inner).max(0.);
+    for pair in SHRINK.chunks(2) {
+        let give: f32 = pair.iter().map(|&at| MOST[at] - LEAST[at]).sum();
+        let taken = short.min(give);
+        for &at in pair {
+            sizes[at] -= taken * (MOST[at] - LEAST[at]) / give;
+        }
+        short -= taken;
+    }
+    let state = (inner - sizes.iter().sum::<f32>()).max(STATE);
+    (Widths { repo: sizes[0], branch: sizes[1], sync: sizes[2], changes: sizes[3] }, state)
+}
+
+fn sync_text(text: String, width: f32) -> String {
+    if width >= MOST[2] {
+        return text;
+    }
+    match text.as_str() {
+        "Up to date" => "✓".to_owned(),
+        "Upstream gone" => "Gone".to_owned(),
+        "No upstream" => "Local".to_owned(),
+        _ => text,
     }
 }
 
@@ -123,6 +170,33 @@ const LAST: f32 = 40.;
 const FETCHED: f32 = 50.;
 const GAP: f32 = 6.;
 const STATE: f32 = 120.;
+
+#[derive(Clone)]
+pub(crate) struct Carried {
+    pub(crate) paths: Vec<PathBuf>,
+}
+
+struct Preview {
+    label: String,
+    grabbed: Point<Pixels>,
+}
+
+impl Render for Preview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().pl((self.grabbed.x - px(8.)).max(px(0.))).pt((self.grabbed.y - px(9.)).max(px(0.))).child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(rgb(palette().accent))
+                .bg(rgb(palette().raised))
+                .text_size(px(TEXT_SMALL))
+                .text_color(rgb(palette().text))
+                .child(self.label.clone()),
+        )
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Ranked {
@@ -140,7 +214,7 @@ pub(crate) struct Ranked {
 
 impl Ranked {
     pub(crate) fn section(&self) -> Section {
-        self.verdict.as_ref().map_or(Section::Quiet, Verdict::section)
+        self.verdict.as_ref().map_or(Section::Unread, Verdict::section)
     }
 
     pub(crate) fn condition(&self) -> Option<Condition> {
@@ -375,6 +449,7 @@ pub(crate) struct Cells {
     pub(crate) changes: Option<String>,
     pub(crate) last: Option<String>,
     pub(crate) fetched: Option<String>,
+    pub(crate) detail: Vec<String>,
 }
 
 pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind, &Step)>, now: i64) -> Cells {
@@ -393,7 +468,34 @@ pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind
         changes: ready.and(shown.changes.map(|(text, _)| text)),
         last: ready.and_then(|summary| summary.commits.first()).map(|commit| rank::short_age(now - commit.time)),
         fetched: record.filter(|_| !ranked.row.missing).and_then(|record| record.fetched).map(|fetched| rank::short_age(now - fetched)),
+        detail: shown.detail,
     }
+}
+
+pub(crate) fn tip(ranked: &Ranked, detail: &[String], slow: Option<&str>, notes: &[String]) -> String {
+    let mut lines = vec![ranked.row.path.display().to_string()];
+    lines.extend(ranked.verdict.as_ref().map(|verdict| verdict.reason.clone()));
+    lines.extend(slow.map(str::to_owned));
+    lines.extend(detail.iter().filter(|line| ranked.verdict.as_ref().is_none_or(|verdict| verdict.reason != **line)).cloned());
+    lines.extend(notes.iter().cloned());
+    if ranked.muted {
+        lines.push("Muted until it changes".to_owned());
+    }
+    if ranked.kept {
+        lines.push("Kept at the top".to_owned());
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn row_tip(ui: &Ui, path: &Path, cx: &App) -> Option<String> {
+    let ranked = ranked(ui, cx).into_iter().find(|row| row.row.path == path)?;
+    let model = overview::shared(cx)?;
+    let overview = model.read(cx);
+    let record = overview.cache().record(path);
+    let step = ui.repos.batch.as_ref().and_then(|batch| batch.step(path).map(|step| (batch.kind, step)));
+    let shown = cells(&ranked, record, step, view::now());
+    let notes = record.map(|record| record.notes(Instant::now(), overview.pace())).unwrap_or_default();
+    Some(tip(&ranked, &shown.detail, record.and_then(Record::slow), &notes))
 }
 
 pub(crate) fn page<T: Desk>(app: &T, window: f32, cx: &mut Context<T>) -> Div {
@@ -519,6 +621,10 @@ fn sidebar<T: Desk>(app: &T, ranked: Option<&[Ranked]>, cx: &mut Context<T>) -> 
         side = side.child(
             side_row(("overview-collection", index), icon, chip.name.clone(), Some(count), page == Page::Collection(id), false, show_page(Page::Collection(id)), cx)
                 .tooltip(kit::tip(tip))
+                .drag_over::<Carried>(|style, _, _, _| style.bg(rgb(palette().selected)))
+                .on_drop(cx.listener(move |app, carried: &Carried, w, cx| {
+                    app.dispatch(view::Action::Collections(collections::Action::AddDropped(id, carried.paths.clone())), w, cx)
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |app, event: &MouseDownEvent, w, cx| {
@@ -613,13 +719,23 @@ fn centre<T: Desk>(app: &T, shown: &Shown, total: usize, layout: &Layout, cx: &m
         (None, Page::Library(Some(Source::Favourites))) => div().child(kit::muted("Star a repository in any list, or in its tab's menu, to keep it here.")),
         _ => div().child(kit::muted("The repositories you opened most recently.")),
     };
-    let ticked = shown.all.iter().filter(|row| !row.row.missing && state.picked.contains(&row.row.path)).count();
-    let actions = (ticked > 0).then(|| {
+    let all_ticked = shown.all.iter().filter(|row| !row.row.missing && state.picked.contains(&row.row.path)).count();
+    let ticked = shown.lines.iter().filter_map(Line::row).filter(|row| !row.row.missing && state.picked.contains(&row.row.path)).count();
+    let hidden = all_ticked - ticked;
+    let actions = (all_ticked > 0).then(|| {
+        let said = match hidden {
+            0 => kit::muted(format!("{ticked} ticked")).into_any_element(),
+            hidden => div()
+                .id("repos-ticked-hidden")
+                .child(kit::muted(format!("{ticked} ticked · {hidden} hidden")))
+                .tooltip(kit::tip("Ticked rows hidden by the filter are left out of Fetch, Pull, Open and Add to collection."))
+                .into_any_element(),
+        };
         div()
             .flex()
             .items_center()
             .gap_2()
-            .child(kit::muted(format!("{ticked} ticked")))
+            .child(said)
             .child(kit::btn("repos-pick-none", "Clear").ghost().small().tip("Untick every repository (Escape)").on(view::Action::Repos(Action::PickNone), cx))
             .child(kit::grow())
             .child(
@@ -634,6 +750,7 @@ fn centre<T: Desk>(app: &T, shown: &Shown, total: usize, layout: &Layout, cx: &m
     });
     let footer = footer(app, shown, collection.as_ref(), total, cx);
     let table = table(app, shown, collection.as_ref(), layout, cx);
+    let collection = collection.as_ref();
     div()
         .flex_1()
         .min_w_0()
@@ -647,8 +764,28 @@ fn centre<T: Desk>(app: &T, shown: &Shown, total: usize, layout: &Layout, cx: &m
         .child(header)
         .child(info)
         .children(actions)
-        .child(table)
-        .children(footer)
+        .child(
+            div()
+                .id("repos-table-area")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .on_hover(cx.listener(|app, hovered: &bool, w, cx| app.dispatch(view::Action::Repos(Action::Hover(*hovered)), w, cx)))
+                .when_some(collection.map(|collection| collection.id), |area, id| {
+                    area.drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(palette().accent)).border_dashed())
+                        .border_1()
+                        .border_color(kit::clear())
+                        .rounded(px(RADIUS))
+                        .on_drop(cx.listener(move |app, dropped: &ExternalPaths, w, cx| {
+                            let paths = dropped.paths().to_vec();
+                            app.dispatch(view::Action::Collections(collections::Action::AddDropped(id, paths)), w, cx)
+                        }))
+                })
+                .child(table)
+                .children(footer),
+        )
 }
 
 fn footer<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, total: usize, cx: &mut Context<T>) -> Option<Div> {
@@ -684,10 +821,26 @@ fn header_cell(width: Option<f32>, text: &'static str) -> Div {
 fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layout: &Layout, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let state = &ui.repos;
-    let sizes = widths(layout);
+    let (sizes, _) = widths(layout);
     let paths: Vec<PathBuf> = shown.lines.iter().filter_map(Line::row).filter(|row| !row.row.missing).map(|row| row.row.path.clone()).collect();
     let all_ticked = !paths.is_empty() && paths.iter().all(|path| state.picked.contains(path));
+    let some_ticked = !all_ticked && paths.iter().any(|path| state.picked.contains(path));
     let tick_all = if all_ticked { Action::PickNone } else { Action::TickAll };
+    let head_box = if some_ticked {
+        div()
+            .size(px(14.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.5))
+            .border_1()
+            .border_color(rgb(palette().accent))
+            .bg(rgb(palette().accent_fill))
+            .child(div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(rgb(palette().accent_ink)))
+    } else {
+        kit::checkbox(all_ticked)
+    };
     let head = div()
         .h(px(ROW))
         .flex_shrink_0()
@@ -708,7 +861,7 @@ fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layou
                 .justify_center()
                 .cursor_pointer()
                 .tooltip(kit::tip(if all_ticked { "Untick every row" } else { "Tick every row shown (⌘A)" }))
-                .child(kit::checkbox(all_ticked))
+                .child(head_box)
                 .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Repos(tick_all.clone()), w, cx))),
         )
         .child(header_cell(Some(sizes.repo), "Repository"))
@@ -735,12 +888,43 @@ fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layou
             },
             None => "Repositories you open, star or keep in your projects folder are listed here.".to_owned(),
         };
-        div().h(px(ROW * 3.)).px_3().flex().items_center().child(kit::muted(empty)).into_any_element()
+        let offers = collection.filter(|collection| collection.folder().is_none()).map(|collection| {
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    kit::btn("repos-empty-library", "Add repositories…")
+                        .small()
+                        .icon("plus")
+                        .tip("Show the Library, tick repositories there and choose Add to collection")
+                        .on(view::Action::Repos(Action::Show(Page::Library(None))), cx),
+                )
+                .child(
+                    kit::btn("repos-empty-projects", "Choose projects folder…")
+                        .small()
+                        .ghost()
+                        .icon("folder")
+                        .tip("Choose the folder that holds your repositories; they are listed in the Library")
+                        .on(view::Action::Repos(Action::ChooseProjects), cx),
+                )
+                .child(kit::muted(format!("Or drop repository folders here to add them to {}.", collection.name)))
+        });
+        div()
+            .min_h(px(ROW * 3.))
+            .px_3()
+            .py_3()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_2()
+            .child(kit::muted(empty))
+            .children(offers)
+            .into_any_element()
     } else if shown.lines.is_empty() {
         let said = match (filter.is_empty(), &state.show) {
             (false, Show::All) => format!("No repository matches “{filter}”."),
-            (false, show) => format!("No repository in {} matches “{filter}”.", show.title()),
-            (true, show) => format!("No repository is in {} now.", show.title()),
+            (false, show) => format!("{} No repository there matches “{filter}”.", show.empty()),
+            (true, show) => show.empty(),
         };
         div()
             .h(px(ROW * 3.))
@@ -753,6 +937,8 @@ fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layou
             .into_any_element()
     } else {
         let lines = Rc::new(shown.lines.clone());
+        let carried: Rc<Vec<PathBuf>> =
+            Rc::new(shown.lines.iter().filter_map(Line::row).filter(|row| !row.row.missing && state.picked.contains(&row.row.path)).map(|row| row.row.path.clone()).collect());
         let count = lines.len();
         let layout = *layout;
         let scroll = state.scroll.clone();
@@ -762,21 +948,16 @@ fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layou
             .min_h_0()
             .flex()
             .flex_col()
-            .on_hover(cx.listener(|app, hovered: &bool, w, cx| app.dispatch(view::Action::Repos(Action::Hover(*hovered)), w, cx)))
             .child(
                 uniform_list(
                     "repos-list",
                     count,
                     cx.processor(move |app, range: Range<usize>, _, cx| {
-                        let visible: Vec<PathBuf> = range
-                            .clone()
-                            .filter_map(|index| lines.get(index).and_then(Line::row))
-                            .filter(|row| !row.row.missing)
-                            .map(|row| row.row.path.clone())
-                            .collect();
+                        let visible: Vec<PathBuf> = range.clone().filter_map(|index| lines.get(index).and_then(Line::row)).map(|row| row.row.path.clone()).collect();
                         overview::visible(visible, cx);
                         let model = overview::model(cx);
                         let now = view::now();
+                        let instant = Instant::now();
                         let state = &app.ui().repos;
                         range
                             .filter_map(|index| lines.get(index).map(|line| (index, line)))
@@ -788,8 +969,22 @@ fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layou
                                     let record = overview.cache().record(&ranked.row.path);
                                     let shown = cells(ranked, record, step, now);
                                     let slow = record.and_then(Record::slow);
+                                    let notes = record.map(|record| record.notes(instant, overview.pace())).unwrap_or_default();
+                                    let said = tip(ranked, &shown.detail, slow, &notes);
                                     let marks = (state.picked.contains(&ranked.row.path), state.focus.as_ref() == Some(&ranked.row.path));
-                                    table_row(ranked, index, shown, slow, marks, &layout, cx)
+                                    let next = next_action(ranked, &super::panel::offered(state, record, ranked.row.missing));
+                                    let row = table_row(ranked, index, shown, (slow.is_some(), said, next), marks, &layout, cx);
+                                    match ranked.row.missing {
+                                        true => row,
+                                        false => {
+                                            let paths = if marks.0 { carried.to_vec() } else { vec![ranked.row.path.clone()] };
+                                            let label = match paths.len() {
+                                                1 => ranked.row.name.clone(),
+                                                count => repositories(count),
+                                            };
+                                            row.on_drag(Carried { paths }, move |_, grabbed, _, cx| cx.new(|_| Preview { label: label.clone(), grabbed }))
+                                        }
+                                    }
                                 }
                             })
                             .collect::<Vec<_>>()
@@ -824,7 +1019,7 @@ fn heading_line(index: usize, section: Section, count: usize) -> Stateful<Div> {
     let ink = match section {
         Section::Needs => palette().deleted,
         Section::Worth => palette().text,
-        Section::Quiet => palette().text_2,
+        Section::Quiet | Section::Unread => palette().text_2,
     };
     div()
         .id(("repos-heading", index))
@@ -852,39 +1047,28 @@ fn table_row<T: Desk>(
     ranked: &Ranked,
     index: usize,
     cells: Cells,
-    slow: Option<&'static str>,
+    (slow, tip, next): (bool, String, Option<(&'static str, Action)>),
     (picked, focused): (bool, bool),
     layout: &Layout,
     cx: &Context<T>,
 ) -> Stateful<Div> {
     let row = &ranked.row;
-    let sizes = widths(layout);
-    let mut tip = row.path.display().to_string();
-    if let Some(verdict) = &ranked.verdict {
-        tip.push('\n');
-        tip.push_str(&verdict.reason);
-    }
-    if let Some(slow) = slow {
-        tip.push('\n');
-        tip.push_str(slow);
-    }
-    if ranked.muted {
-        tip.push_str("\nMuted until it changes");
-    }
-    if ranked.kept {
-        tip.push_str("\nKept at the top");
-    }
-    if row.open {
-        tip.push_str("\nOpen in a tab");
-    }
+    let (sizes, _) = widths(layout);
     let (state_text, state_tint) = cells.state;
     let state_ink = state_tint.map_or(palette().text_3, tint);
     let path = row.path.clone();
     let pick = row.path.clone();
     let menu_path = row.path.clone();
     let name_ink = if ranked.muted { palette().text_3 } else { palette().text };
+    let severity = ranked.condition().and_then(Condition::dot).map(|ink| div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(tint(ink))));
     let dot = ranked.unseen.then(|| {
-        div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(ranked.condition().and_then(Condition::dot).map_or(palette().accent, tint)))
+        div()
+            .id(("repos-unseen", index))
+            .size(px(6.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgb(palette().accent))
+            .tooltip(kit::tip("Changed since you looked"))
     });
     let repository = div()
         .w(px(sizes.repo))
@@ -893,8 +1077,10 @@ fn table_row<T: Desk>(
         .flex()
         .items_center()
         .gap_1()
+        .children(severity)
+        .child(kit::fit(row.name.clone()).size(TEXT_SMALL).weight(FontWeight::MEDIUM).color(name_ink))
         .children(dot)
-        .child(kit::fit(row.name.clone()).size(TEXT_SMALL).weight(FontWeight::MEDIUM).color(name_ink).grow())
+        .child(kit::grow())
         .when(ranked.kept, |d| d.child(kit::icon("pin").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
         .when(ranked.muted, |d| d.child(kit::icon("eye-off").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
         .when(row.favourite, |d| d.child(kit::icon("star-filled").size(px(11.)).flex_shrink_0().text_color(rgb(palette().accent))));
@@ -905,8 +1091,18 @@ fn table_row<T: Desk>(
         .items_center()
         .gap_1()
         .child(kit::fit(state_text).size(TEXT_SMALL).color(state_ink).grow())
-        .when(slow.is_some(), |d| d.child(kit::icon("history").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))));
+        .when(slow, |d| d.child(kit::icon("history").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
+        .when_some(next, |d, (label, action)| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .when(!focused, |d| d.invisible().group_hover("repos-row", |s| s.visible()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(kit::btn(("repos-next", index), label).small().ghost().tip(format!("{label} {}", row.name)).on(view::Action::Repos(action), cx)),
+            )
+        });
     kit::row(("repos-row", index), focused)
+        .group("repos-row")
         .h(px(ROW))
         .px_2()
         .gap(px(GAP))
@@ -930,7 +1126,7 @@ fn table_row<T: Desk>(
         .child(repository)
         .child(state)
         .child(cell(sizes.branch, cells.branch, palette().text_2))
-        .child(cell(sizes.sync, cells.sync, palette().text_2))
+        .child(cell(sizes.sync, cells.sync.map(|text| sync_text(text, sizes.sync)), palette().text_2))
         .child(cell(sizes.changes, cells.changes, if ranked.changed { palette().modified } else { palette().text_3 }))
         .when(layout.request, |d| d.child(cell(REQUEST, None, palette().text_3)))
         .when(layout.last, |d| d.child(cell(LAST, cells.last, palette().text_3)))
@@ -945,9 +1141,26 @@ fn table_row<T: Desk>(
             }),
         )
         .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
-            let action = if event.click_count() > 1 { Action::OpenRepository(path.clone()) } else { Action::Focus(path.clone()) };
+            let held = event.modifiers();
+            let action = match event.click_count() {
+                count if count > 1 => Action::OpenRepository(path.clone()),
+                _ if held.platform => Action::Pick(path.clone()),
+                _ if held.shift => Action::TickRange(path.clone()),
+                _ => Action::Focus(path.clone()),
+            };
             app.dispatch(view::Action::Repos(action), w, cx)
         }))
+}
+
+pub(crate) fn next_action(ranked: &Ranked, offers: &[super::panel::Offered; 3]) -> Option<(&'static str, Action)> {
+    let path = ranked.row.path.clone();
+    let run = |kind: Kind| offers.iter().find(|offer| offer.kind == kind && offer.blocked.is_none()).map(|_| Action::RunOn(kind, vec![path.clone()]));
+    match ranked.condition()? {
+        Condition::Behind => run(Kind::Pull).map(|action| ("Pull", action)),
+        Condition::Ahead => run(Kind::Push).map(|action| ("Push", action)),
+        Condition::Quiet | Condition::Missing | Condition::Unopenable | Condition::Unanswered => None,
+        _ => Some(("Open", Action::OpenRepository(path))),
+    }
 }
 
 pub(crate) fn scroll_to(ui: &Ui, lines: &[Line], path: &Path) {
@@ -976,7 +1189,7 @@ mod tests {
     fn row(name: &str, condition: Option<Condition>) -> Ranked {
         Ranked {
             row: listed(name),
-            verdict: condition.map(|condition| Verdict { condition, reason: format!("{condition:?}") }),
+            verdict: condition.map(|condition| Verdict::new(condition, format!("{condition:?}"))),
             kept: false,
             muted: false,
             unseen: false,
@@ -1011,8 +1224,8 @@ mod tests {
         assert_eq!(names(&lines(rows.clone(), false, None)), ["ash", "birch", "cedar", "dogwood"]);
         let held = snapshot(&rows);
         let mut later = rows.clone();
-        later[0].verdict = Some(Verdict { condition: Condition::Missing, reason: "gone".to_owned() });
-        later[2].verdict = Some(Verdict { condition: Condition::Quiet, reason: "fine".to_owned() });
+        later[0].verdict = Some(Verdict::new(Condition::Missing, "gone"));
+        later[2].verdict = Some(Verdict::new(Condition::Quiet, "fine"));
         assert_eq!(names(&lines(later.clone(), true, Some(&held))), ["Needs you:1", "cedar", "Worth a look:2", "birch", "dogwood", "All quiet:1", "ash"]);
         assert_eq!(names(&lines(later, true, None)), ["Needs you:1", "ash", "Worth a look:2", "birch", "dogwood", "All quiet:1", "cedar"]);
     }
@@ -1033,18 +1246,31 @@ mod tests {
     }
 
     #[test]
-    fn narrow_windows_hide_the_sidebar_then_drop_columns_from_the_right() {
+    fn narrow_windows_hide_the_sidebar_then_drop_columns_and_the_reason_keeps_its_room() {
+        let widest = layout(1600.);
+        assert!(widest.request && widest.fetched && widest.last);
         let wide = layout(1440.);
         assert_eq!((wide.sidebar, wide.panel, wide.table), (true, PANEL, 880.));
-        assert!(wide.fetched && wide.last && wide.request && !wide.tight);
+        assert!(wide.fetched && wide.last && !wide.request);
         let usual = layout(1180.);
         assert_eq!((usual.sidebar, usual.panel, usual.table), (true, PANEL_NARROW, 660.));
         assert!(!usual.fetched && !usual.last && !usual.request);
         let small = layout(1099.);
         assert_eq!((small.sidebar, small.table), (false, 799.));
-        assert!(small.request && !small.last && !small.fetched);
+        assert!(!small.request && !small.last && !small.fetched);
         let least = layout(860.);
-        assert!(!least.sidebar && !least.request && least.tight);
+        assert!(!least.sidebar && !least.request && !least.last);
+        for window in [1600., 1440., 1180., 1099.] {
+            let (sizes, state) = widths(&layout(window));
+            assert!(state >= STATE_ROOM - 0.5, "{window}: {sizes:?} {state}");
+        }
+        assert_eq!(widths(&wide), (Widths { repo: 150., branch: 110., sync: 62., changes: 78. }, 274.));
+        let (usual, _) = widths(&usual);
+        assert!(usual.sync == 62. && usual.changes == 78. && usual.branch < 110. && usual.repo < 150. && usual.branch > 64., "{usual:?}");
+        let (least, state) = widths(&least);
+        assert!(state > STATE && least.sync < 62., "{least:?} {state}");
+        assert_eq!((sync_text("Up to date".into(), least.sync), sync_text("↑2".into(), least.sync)), ("✓".to_owned(), "↑2".to_owned()));
+        assert_eq!(sync_text("Up to date".into(), 62.), "Up to date");
     }
 
     #[test]
@@ -1052,7 +1278,9 @@ mod tests {
         let rows = vec![row("ash", Some(Condition::Quiet)), row("birch", None)];
         let now = Instant::now();
         assert!(!settled(Some(now), &rows, now));
+        assert!(!settled(Some(now), &rows, now + Duration::from_secs(5)));
         assert!(settled(Some(now), &rows, now + SETTLE));
+        assert_eq!(names(&lines(rows.clone(), true, None)), ["All quiet:1", "ash", "Checking:1", "birch"]);
         assert!(settled(Some(now), &rows[..1], now));
         assert!(settled(None, &rows, now));
     }
