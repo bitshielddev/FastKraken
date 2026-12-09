@@ -464,7 +464,9 @@ impl Replay<'_> {
             "Open",
             "Open 11 in tabs",
             "Fetch 11 repositories",
-            "Pull 11 repositories",
+            "Pull 11 repositories…",
+            "Push 11 repositories…",
+            "Switch branch…",
             "Copy path",
             "Show in Finder",
             "Add to favourites",
@@ -769,6 +771,7 @@ impl Replay<'_> {
             return Err(format!("Seedling's panel lists staged {staged:?}").into());
         }
         self.pass();
-        self.overview_fetching(base).await
+        self.overview_fetching(base).await?;
+        self.overview_bulk(base).await
     }
 }

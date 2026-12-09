@@ -328,6 +328,12 @@ pub(crate) fn held(cx: &App) -> Vec<PathBuf> {
     strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().flat_map(|shown| shown.held.iter().cloned()).collect())
 }
 
+pub(crate) fn repository_held(path: &Path, common: Option<&Path>, cx: &App) -> bool {
+    strip(cx).is_some_and(|strip| strip.tabs.iter().filter(|shown| !shown.pinned).any(|shown| {
+        shown.held.iter().any(|held| held == path || common == Some(held.as_path()))
+    }))
+}
+
 pub(crate) fn open_roots(cx: &App) -> Vec<PathBuf> {
     strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().filter_map(|shown| shown.root.clone()).collect())
 }

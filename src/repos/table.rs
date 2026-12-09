@@ -832,7 +832,13 @@ fn centre<T: Desk>(app: &T, shown: &Shown, total: usize, layout: &Layout, cx: &m
 fn footer<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, total: usize, cx: &mut Context<T>) -> Option<Div> {
     let state = &app.ui().repos;
     if state.held.is_some() && shown.moved {
-        let why = if state.running() { "while repositories are fetched, pulled or pushed" } else { "while the pointer is over the list" };
+        let why = if state.report {
+            "while the report is open"
+        } else if state.running() {
+            "while repositories are busy"
+        } else {
+            "while the pointer is over the list"
+        };
         return Some(
             div()
                 .flex()

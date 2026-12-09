@@ -542,6 +542,9 @@ fn answers(command: &mut Command) {
     crate::credentials::configure(command);
     let link = crate::jobs::Link::current();
     crate::askpass::configure(command, link.as_ref().and_then(|link| link.session()).map(|session| &**session));
+    if link.as_ref().is_some_and(crate::jobs::Link::notes_askpass) {
+        command.env(crate::askpass::MARK, "1");
+    }
 }
 
 fn own_ssh_command(mut read: Command) -> Option<String> {

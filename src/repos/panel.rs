@@ -392,6 +392,12 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         .bg(rgb(palette().panel))
         .border_l_1()
         .border_color(rgb(palette().line));
+    if state.report
+        && let Some(batch) = state.batch()
+    {
+        return super::bulk_view::panel(frame, ui, batch, cx);
+    }
+    let frame = frame.children(super::bulk_view::bar::<T>(ui, cx));
     let scroll = div().id("overview-panel-body").flex_1().min_h_0().flex().flex_col().px_3().pt_3().pb_3().overflow_y_scroll();
     let focused = state.focus.as_ref().and_then(|path| shown.all.iter().find(|row| row.row.path == *path));
     let Some(ranked) = focused else {
@@ -578,6 +584,7 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
             Kind::Fetch => ("overview-panel-fetch", "Fetch", "fetch"),
             Kind::Pull => ("overview-panel-pull", "Pull", "arrow-down"),
             Kind::Push => ("overview-panel-push", "Push", "arrow-up"),
+            Kind::Switch | Kind::Restore => continue,
         };
         footer = footer.child(kit::btn(id, label).small().icon(icon).enabled(offer.blocked.is_none()).tip(offer.tip).on(one(offer.kind), cx));
     }

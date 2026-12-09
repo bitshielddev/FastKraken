@@ -108,6 +108,7 @@ struct Shared {
     cancellable: AtomicBool,
     heard: Mutex<Heard>,
     asking: Option<Arc<askpass::Session>>,
+    note_refusal: bool,
 }
 
 struct Heard {
@@ -141,23 +142,32 @@ impl Drop for Entered {
 
 impl Link {
     pub(crate) fn new(cancellable: bool) -> Self {
-        Self::with(cancellable, None)
+        Self::with(cancellable, None, false)
     }
 
     pub(crate) fn interactive() -> Self {
-        Self::with(true, askpass::Broker::global().map(|broker| broker.session()))
+        Self::with(true, askpass::Broker::global().map(|broker| broker.session()), false)
     }
 
     pub(crate) fn answering() -> Self {
-        Self::with(false, askpass::Broker::global().map(|broker| broker.session()))
+        Self::with(false, askpass::Broker::global().map(|broker| broker.session()), false)
     }
 
-    fn with(cancellable: bool, asking: Option<Arc<askpass::Session>>) -> Self {
+    pub(crate) fn noting_askpass() -> Self {
+        Self::with(false, None, true)
+    }
+
+    pub(crate) fn notes_askpass(&self) -> bool {
+        self.0.note_refusal
+    }
+
+    fn with(cancellable: bool, asking: Option<Arc<askpass::Session>>, note_refusal: bool) -> Self {
         Self(Arc::new(Shared {
             cancel: AtomicBool::new(false),
             cancellable: AtomicBool::new(cancellable),
             heard: Mutex::new(Heard { progress: None, at: Instant::now(), latest: None, hooks: Hooks::default() }),
             asking,
+            note_refusal,
         }))
     }
 

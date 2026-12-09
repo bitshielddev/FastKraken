@@ -20,13 +20,15 @@ use gpui::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicU64},
     time::Instant,
 };
 
+pub(crate) mod bulk;
+mod bulk_view;
 pub(crate) mod panel;
 pub(crate) mod table;
 
@@ -40,7 +42,7 @@ const ROW: f32 = 34.;
 const SUGGESTED: usize = 8;
 pub(crate) const HEADING: &str = "Overview";
 pub(crate) const LIBRARY: &str = "Library";
-pub(crate) const BUSY: &str = "Wait for the repositories being fetched, pulled or pushed to finish, or stop them";
+pub(crate) const BUSY: &str = "Wait for the repository operations to finish, or stop them";
 pub(crate) const KEYED: &str = "Overview && !CommitField";
 const PICKER: usize = 16;
 
@@ -119,6 +121,26 @@ pub(crate) const COMMANDS: &[Command] = &[
     .icon("arrow-down")
     .keys("cmd-shift-l")
     .scope(KEYED),
+    Command::new(
+        "overview.push",
+        Group::Sync,
+        |_, _| "Push ticked repositories".into(),
+        |ui, target, cx| if matches!(ui.repos.page, Page::Collection(_)) { ticked_when(ui, target, cx) } else { Availability::Hidden },
+        |_, _| Some(view::Action::Repos(Action::Run(Kind::Push))),
+    )
+    .words(&["push several", "upload", "push"])
+    .icon("arrow-up")
+    .keys("cmd-shift-k")
+    .scope(KEYED),
+    Command::new(
+        "overview.switch",
+        Group::Sync,
+        |_, _| "Switch branch in ticked repositories…".into(),
+        |ui, target, cx| if matches!(ui.repos.page, Page::Collection(_)) { ticked_when(ui, target, cx) } else { Availability::Hidden },
+        |_, _| Some(view::Action::Repos(Action::Switch(Vec::new()))),
+    )
+    .words(&["checkout several", "switch branch"])
+    .icon("branch"),
     Command::new(
         "overview.filter",
         Group::View,
@@ -202,14 +224,28 @@ pub(crate) enum Kind {
     Fetch,
     Pull,
     Push,
+    Switch,
+    Restore,
 }
 
 impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
+            Self::Push => "Push",
+            Self::Switch => "Switch",
+            Self::Restore => "Switch back",
+        }
+    }
+
     fn doing(self) -> &'static str {
         match self {
             Self::Fetch => "Fetching",
             Self::Pull => "Pulling",
             Self::Push => "Pushing",
+            Self::Switch => "Switching",
+            Self::Restore => "Switching back",
         }
     }
 
@@ -218,6 +254,8 @@ impl Kind {
             Self::Fetch => "Fetched",
             Self::Pull => "Pulled",
             Self::Push => "Pushed",
+            Self::Switch => "Switched",
+            Self::Restore => "Switched back",
         }
     }
 
@@ -226,6 +264,8 @@ impl Kind {
             Self::Fetch => "fetch",
             Self::Pull => "pull",
             Self::Push => "push",
+            Self::Switch => "switch",
+            Self::Restore => "switch back",
         }
     }
 }
@@ -251,6 +291,14 @@ pub(crate) enum Action {
     Refresh,
     Run(Kind),
     RunOn(Kind, Vec<PathBuf>),
+    Review(Kind, Vec<PathBuf>),
+    Switch(Vec<PathBuf>),
+    Restore,
+    Report(bool),
+    ClearReport,
+    CopyReport,
+    RetryReport(PathBuf),
+    ReportOutput(PathBuf),
     Stop,
     Rename(PathBuf),
     OpenRepository(PathBuf),
@@ -274,6 +322,7 @@ pub(crate) enum Step {
     Running,
     Done(Result<String, String>),
     Skipped,
+    SkippedWith(String),
 }
 
 pub(crate) struct Batch {
@@ -283,18 +332,34 @@ pub(crate) struct Batch {
     pub(crate) peak: usize,
     ticket: u64,
     stopped: bool,
+    bulk: Option<bulk_view::Run>,
+    finished_at: Option<i64>,
 }
 
 impl Batch {
     fn new(kind: Kind, paths: Vec<PathBuf>, ticket: u64) -> Self {
-        Self { kind, rows: paths.into_iter().map(|path| (path, Step::Waiting)).collect(), running: 0, peak: 0, ticket, stopped: false }
+        Self {
+            kind,
+            rows: paths.into_iter().map(|path| (path, Step::Waiting)).collect(),
+            running: 0,
+            peak: 0,
+            ticket,
+            stopped: false,
+            bulk: None,
+            finished_at: None,
+        }
     }
 
     fn take_next(&mut self) -> Option<PathBuf> {
         if self.stopped || self.running >= LIMIT {
             return None;
         }
-        let (path, step) = self.rows.iter_mut().find(|(_, step)| *step == Step::Waiting)?;
+        let index = if self.bulk.is_some() {
+            bulk_view::take(self)?
+        } else {
+            self.rows.iter().position(|(_, step)| *step == Step::Waiting)?
+        };
+        let (path, step) = &mut self.rows[index];
         *step = Step::Running;
         self.running += 1;
         self.peak = self.peak.max(self.running);
@@ -328,7 +393,7 @@ impl Batch {
     fn counts(&self) -> (usize, usize, usize) {
         let ok = self.rows.iter().filter(|(_, step)| matches!(step, Step::Done(Ok(_)))).count();
         let failed = self.rows.iter().filter(|(_, step)| matches!(step, Step::Done(Err(_)))).count();
-        let skipped = self.rows.iter().filter(|(_, step)| *step == Step::Skipped).count();
+        let skipped = self.rows.iter().filter(|(_, step)| matches!(step, Step::Skipped | Step::SkippedWith(_))).count();
         (ok, failed, skipped)
     }
 }
@@ -392,6 +457,9 @@ pub(crate) struct State {
     scanning: Option<u64>,
     tickets: u64,
     batch: Option<Batch>,
+    preview: Option<u64>,
+    report: bool,
+    report_output: Option<PathBuf>,
     signing: Option<PathBuf>,
     scroll: UniformListScrollHandle,
     viewer: Option<overview::Viewer>,
@@ -427,6 +495,9 @@ impl State {
             scanning: None,
             tickets: 0,
             batch: None,
+            preview: None,
+            report: false,
+            report_output: None,
             signing: None,
             scroll: UniformListScrollHandle::default(),
             viewer: None,
@@ -795,7 +866,7 @@ pub(crate) fn fetch_repository(repo: &Repository, prune: bool) -> Result<String,
 pub(crate) fn checked_out(repo: &Repository, kind: Kind) -> Result<(String, String), String> {
     let (branchless, nothing) = match kind {
         Kind::Push => ("there is no branch to push", "there is nothing to push"),
-        Kind::Pull | Kind::Fetch => ("there is no branch to pull into", "there is nothing to pull into"),
+        Kind::Pull | Kind::Fetch | Kind::Switch | Kind::Restore => ("there is no branch to pull into", "there is nothing to pull into"),
     };
     let attached = checked(repo.read_command().args(["symbolic-ref", "--quiet", "HEAD"]))
         .map_err(|_| format!("HEAD is detached, so {branchless}."))?;
@@ -828,6 +899,7 @@ fn work(kind: Kind, path: &Path, prune: bool) -> Result<String, String> {
             let (branch, head) = checked_out(&repo, Kind::Push)?;
             crate::sync::push_checked_out(&repo, &branch, &head)
         }
+        Kind::Switch | Kind::Restore => Err("Review the switches before starting them.".to_owned()),
     }
 }
 
@@ -870,6 +942,7 @@ pub(crate) fn summary(batch: &Batch, named: impl Fn(&Path) -> String) -> Notice 
                 Step::Done(Ok(detail)) => detail.trim().to_owned(),
                 Step::Done(Err(error)) => format!("Failed — {}", error.trim()),
                 Step::Skipped => "Not started".to_owned(),
+                Step::SkippedWith(reason) => reason.clone(),
                 Step::Waiting | Step::Running => "Still running".to_owned(),
             };
             format!("{}: {said}", named(path))
@@ -884,12 +957,13 @@ pub(crate) fn summary(batch: &Batch, named: impl Fn(&Path) -> String) -> Notice 
     let mut notice = if failed == 0 && skipped == 0 {
         Notice::new(Tone::Success, format!("{} {}", kind.done(), repositories(ok)), format!("{} {}.", kind.done(), joined(&succeeded)))
     } else if failed == 0 {
-        let were = if skipped == 1 { "was" } else { "were" };
-        Notice::new(
-            Tone::Info,
-            format!("{} {ok} of {total} repositories", kind.done()),
-            format!("Stopped before the other {} {were} started.", repositories(skipped)),
-        )
+        let detail = if batch.bulk.is_some() {
+            format!("{} skipped.", repositories(skipped))
+        } else {
+            let were = if skipped == 1 { "was" } else { "were" };
+            format!("Stopped before the other {} {were} started.", repositories(skipped))
+        };
+        Notice::new(Tone::Info, format!("{} {ok} of {total} repositories", kind.done()), detail)
     } else {
         let first = batch.rows.iter().find_map(|(path, step)| match step {
             Step::Done(Err(error)) => Some(format!("{}: {}", named(path), error.trim())),
@@ -914,6 +988,8 @@ pub(crate) enum Ask {
     Tab { id: EntityId, current: String },
     Display { path: PathBuf, current: String },
     Close { kind: Kind, left: usize },
+    Switch { paths: Vec<PathBuf>, branches: BTreeMap<String, usize> },
+    Review(bulk_view::Review),
 }
 
 pub(crate) fn length(text: &str, _: &Ui) -> Option<String> {
@@ -946,6 +1022,8 @@ pub(crate) fn describe(ask: &Ask, _: &Ui) -> Spec {
             });
             spec
         }
+        Ask::Switch { paths, branches } => bulk_view::describe_switch(paths, branches),
+        Ask::Review(review) => bulk_view::describe(review),
         Ask::Close { kind, left } => Spec::new("Close the Overview?", "Stop and close")
             .line(format!(
                 "{} {} is still under way. Closing the Overview stops the ones not started yet; any already running finish.",
@@ -977,6 +1055,8 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
             };
             tab.ui.notices.show(notice);
         }
+        Ask::Switch { paths, .. } => bulk_view::switch(tab, paths, answer.text, cx),
+        Ask::Review(review) => bulk_view::start(tab, review, answer, cx),
         Ask::Close { .. } => {
             if let Some(batch) = tab.ui.repos.batch.as_mut() {
                 batch.stop();
@@ -1119,7 +1199,40 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Refresh => {}
         Action::Run(kind) => run(tab, kind, cx),
-        Action::RunOn(kind, paths) => run_paths(tab, kind, paths, cx),
+        Action::RunOn(kind, paths) => run_paths(tab, kind, paths, false, cx),
+        Action::Review(kind, paths) => bulk_view::pull_or_push(tab, kind, paths, cx),
+        Action::Switch(paths) => {
+            let paths = if paths.is_empty() { bulk_view::selected(&tab.ui, cx) } else { paths };
+            bulk_view::ask_switch(tab, paths, cx);
+        }
+        Action::Restore => bulk_view::restore(tab, cx),
+        Action::Report(on) => {
+            if on && !managing(&tab.ui) {
+                tabs::ask(cx, tabs::Request::Overview { page: None, toggle: false });
+            } else {
+                tab.ui.repos.report = on;
+                hold(tab, cx);
+            }
+        }
+        Action::ClearReport if !tab.ui.repos.running() => {
+            tab.ui.repos.batch = None;
+            tab.ui.repos.report = false;
+            tab.ui.repos.report_output = None;
+            hold(tab, cx);
+        }
+        Action::ClearReport => {}
+        Action::CopyReport => {
+            if let Some(batch) = tab.ui.repos.batch() {
+                let said = bulk_view::text(batch, None, cx);
+                view::copy(said, cx);
+                tab.ui.say(Tone::Info, "Report copied.");
+            }
+        }
+        Action::RetryReport(path) => bulk_view::retry(tab, path, cx),
+        Action::ReportOutput(path) => {
+            let shown = &mut tab.ui.repos.report_output;
+            *shown = (*shown != Some(path.clone())).then_some(path);
+        }
         Action::SignIn(path) => sign_in(tab, path, cx),
         Action::OpenTicked => {
             for path in ticked(&tab.ui, cx) {
@@ -1176,7 +1289,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if let Some(batch) = tab.ui.repos.batch.as_mut().filter(|batch| !batch.finished()) {
                 batch.stop();
                 if batch.finished() {
+                    batch.finished_at = Some(view::now());
+                    bulk_view::finish_session(tab, cx);
                     announce(tab, cx);
+                    hold(tab, cx);
                 }
             }
         }
@@ -1366,24 +1482,35 @@ fn start_scan(tab: &mut Tab, folder: PathBuf, cx: &mut Context<Tab>) {
 }
 
 fn run(tab: &mut Tab, kind: Kind, cx: &mut Context<Tab>) {
+    if matches!(kind, Kind::Pull | Kind::Push) && matches!(tab.ui.repos.page, Page::Collection(_)) {
+        let paths = bulk_view::selected(&tab.ui, cx);
+        bulk_view::pull_or_push(tab, kind, paths, cx);
+        return;
+    }
     let paths = ticked(&tab.ui, cx);
     if paths.is_empty() && !tab.ui.repos.running() {
         tab.refuse("Tick the repositories to fetch or pull first".to_owned(), cx);
         return;
     }
-    run_paths(tab, kind, paths, cx);
+    run_paths(tab, kind, paths, true, cx);
 }
 
-fn run_paths(tab: &mut Tab, kind: Kind, paths: Vec<PathBuf>, cx: &mut Context<Tab>) {
+fn run_paths(tab: &mut Tab, kind: Kind, paths: Vec<PathBuf>, selected: bool, cx: &mut Context<Tab>) {
     if tab.ui.repos.running() {
         tab.refuse(BUSY.to_owned(), cx);
         return;
     }
-    if paths.is_empty() {
+    if paths.is_empty() || tab.ui.repos.preview.is_some() || tab.ui.repos.signing.is_some() {
         return;
     }
     let ticket = tab.ui.repos.ticket();
-    tab.ui.repos.batch = Some(Batch::new(kind, paths, ticket));
+    let show_report = selected && matches!(tab.ui.repos.page, Page::Collection(_));
+    let commands = (kind == Kind::Fetch && show_report).then(|| bulk_view::fetch(&paths, cx));
+    let mut batch = Batch::new(kind, paths, ticket);
+    batch.bulk = commands;
+    tab.ui.repos.batch = Some(batch);
+    tab.ui.repos.report = show_report;
+    tab.ui.repos.report_output = None;
     hold(tab, cx);
     for _ in 0..LIMIT {
         next(tab, cx);
@@ -1397,7 +1524,7 @@ pub(crate) fn behind(tab: &mut Tab, cx: &mut Context<Tab>) {
 
 fn hold(tab: &mut Tab, cx: &mut Context<Tab>) {
     let state = &tab.ui.repos;
-    let holding = state.hovering || state.running();
+    let holding = state.hovering || state.running() || state.report && state.batch.is_some();
     match (holding, state.held.is_some()) {
         (true, false) => tab.ui.repos.held = Some(table::snapshot(&table::ranked(&tab.ui, cx))),
         (false, true) => tab.ui.repos.held = None,
@@ -1419,6 +1546,10 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(batch) = tab.ui.repos.batch.as_mut() else { return };
     let (kind, ticket) = (batch.kind, batch.ticket);
     let Some(path) = batch.take_next() else { return };
+    if let Some(candidate) = batch.bulk.as_ref().and_then(|run| run.candidates.get(&path)).cloned() {
+        bulk_view::execute(tab, path, ticket, candidate, cx);
+        return;
+    }
     let working = path.clone();
     Tab::work(
         cx,
@@ -1427,18 +1558,25 @@ fn next(tab: &mut Tab, cx: &mut Context<Tab>) {
             if kind == Kind::Fetch {
                 overview::report_fetch(&path, result.as_ref().map(|_| ()).map_err(Clone::clone), cx);
             }
-            overview::refresh(&path, cx);
             let Some(batch) = tab.ui.repos.batch.as_mut().filter(|batch| batch.ticket == ticket) else { return };
             batch.finish(&path, result);
-            if batch.finished() {
-                announce(tab, cx);
-                hold(tab, cx);
-            } else {
-                next(tab, cx);
-            }
-            cx.notify();
+            finish_turn(tab, &path, cx);
         },
     );
+}
+
+fn finish_turn(tab: &mut Tab, path: &Path, cx: &mut Context<Tab>) {
+    overview::refresh(path, cx);
+    let Some(batch) = tab.ui.repos.batch.as_mut() else { return };
+    if batch.finished() {
+        batch.finished_at = Some(view::now());
+        bulk_view::finish_session(tab, cx);
+        announce(tab, cx);
+        hold(tab, cx);
+    } else {
+        next(tab, cx);
+    }
+    cx.notify();
 }
 
 pub(crate) fn close_refusal(ui: &Ui) -> Option<String> {
@@ -1551,6 +1689,7 @@ fn announce(tab: &mut Tab, cx: &mut Context<Tab>) {
     let notice = summary(batch, |path| {
         paths.iter().position(|row| row == path).and_then(|at| shown.get(at).cloned()).unwrap_or_else(|| folder_name(path))
     });
+    let notice = notice.offer("Show report", view::Action::Repos(Action::Report(true)));
     tab.ui.notices.show(notice);
 }
 
@@ -1572,6 +1711,7 @@ fn step_text(kind: Kind, step: &Step) -> (String, Ink, Option<String>) {
         Step::Done(Ok(detail)) => (kind.done().to_owned(), Ink::Good, Some(detail.clone())),
         Step::Done(Err(error)) => ("Failed".to_owned(), Ink::Bad, Some(error.clone())),
         Step::Skipped => ("Not started".to_owned(), Ink::Quiet, None),
+        Step::SkippedWith(reason) => ("Skipped".to_owned(), Ink::Warn, Some(reason.clone())),
     }
 }
 
@@ -1701,6 +1841,10 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         return bar.child(view::held(picker));
     }
     let picked = ticked(ui, cx).len();
+    let collection = matches!(state.page, Page::Collection(_));
+    let selected = if collection { bulk_view::selected(ui, cx) } else { Vec::new() };
+    let pull = if collection { bulk_view::count(Kind::Pull, &selected, cx) } else { picked };
+    let push = if collection { bulk_view::count(Kind::Push, &selected, cx) } else { 0 };
     let views = kit::segmented()
         .child(kit::segment("overview-repositories", "Repositories", Some("list"), true, view::Action::Repos(Action::Show(state.page)), cx))
         .child(later("overview-features", "Features", "Features come in a later version."))
@@ -1722,6 +1866,9 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         Some(progress) => bar
             .child(div().flex_1().min_w_0().flex().justify_end().child(kit::fit(progress).size(TEXT_SMALL).color(palette().text_3)))
             .child(view::held(kit::btn("repos-stop", "Stop").small().on(view::Action::Repos(Action::Stop), cx))),
+        None if state.preview.is_some() => bar
+            .child(div().flex_1().min_w_0().flex().justify_end()
+                .child(kit::fit("Checking repositories…").size(TEXT_SMALL).color(palette().text_3))),
         None => bar.child(kit::grow()),
     };
     let bar = bar.child(view::held(
@@ -1732,7 +1879,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
             .tip("Check the shown repositories again, including files edited since the last check.")
             .on(view::Action::Repos(Action::Refresh), cx),
     ));
-    if state.running() {
+    if state.running() || state.preview.is_some() {
         return bar;
     }
     bar.child(view::held(
@@ -1744,13 +1891,31 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
             .on(view::Action::Repos(Action::Run(Kind::Fetch)), cx),
     ))
     .child(view::held(
-        kit::btn("repos-pull", counted("Pull", picked))
+        kit::btn("repos-pull", counted("Pull", pull))
             .icon("arrow-down")
             .small()
-            .enabled(picked > 0)
-            .tip("Fast-forward each ticked repository's branch from its upstream. A branch with commits of its own is left for you to merge or rebase.")
+            .enabled(pull > 0)
+            .tip("Review and fast-forward the selected branches from their upstreams.")
             .on(view::Action::Repos(Action::Run(Kind::Pull)), cx),
     ))
+    .when(collection, |bar| bar
+        .child(view::held(
+            kit::btn("repos-push", counted("Push", push))
+                .icon("arrow-up")
+                .small()
+                .enabled(push > 0)
+                .tip("Review and push the selected branches that are ahead of their upstreams.")
+                .on(view::Action::Repos(Action::Run(Kind::Push)), cx),
+        ))
+        .child(view::held(
+            kit::btn("repos-switch", "Switch branch…")
+                .icon("branch")
+                .small()
+                .enabled(!selected.is_empty())
+                .tip("Choose a branch and check which repositories can switch to it.")
+                .on(view::Action::Repos(Action::Switch(Vec::new())), cx),
+        ))
+    )
 }
 
 fn later(id: &'static str, label: &'static str, tip: &'static str) -> gpui::Stateful<Div> {
@@ -2050,20 +2215,27 @@ pub(crate) fn row_menu(ui: &Ui, path: &Path, cx: &App) -> Vec<crate::commands::E
         entries.push(entry("overview.row-open-ticked", format!("Open {} in tabs", ticked.len()), Some("external"), Group::Repository, act(Action::OpenTicked), None));
     }
     let what = |verb: &str| if many { format!("{verb} {}", repositories(chosen.len())) } else { verb.to_owned() };
-    let (fetch, pull) = if many {
-        (busy.clone(), busy.clone())
+    let (fetch, pull, push) = if many {
+        (busy.clone(), busy.clone(), busy.clone())
     } else {
         let model = overview::shared(cx);
         let record = model.as_ref().and_then(|model| model.read(cx).cache().record(path));
-        let [fetch, pull, _] = panel::offered(&ui.repos, record, row.missing);
-        (fetch.blocked, pull.blocked)
+        let [fetch, pull, push] = panel::offered(&ui.repos, record, row.missing);
+        (fetch.blocked, pull.blocked, push.blocked)
     };
     let signing = overview::shared(cx).and_then(|model| model.read(cx).cache().fetched(path).is_some_and(overview::fetch::Fetched::needs_sign_in).then_some(()));
     if signing.is_some() && !many {
         entries.push(entry("overview.row-sign-in", "Sign in…".to_owned(), Some("lock"), Group::Sync, act(Action::SignIn(path.to_owned())), sign_in_blocked(ui, cx)));
     }
     entries.push(entry("overview.row-fetch", what("Fetch"), Some("fetch"), Group::Sync, act(Action::RunOn(Kind::Fetch, chosen.clone())), fetch));
-    entries.push(entry("overview.row-pull", what("Pull"), Some("arrow-down"), Group::Sync, act(Action::RunOn(Kind::Pull, chosen)), pull));
+    let collection = matches!(ui.repos.page, Page::Collection(_));
+    let pull_action = if many && collection { Action::Review(Kind::Pull, chosen.clone()) } else { Action::RunOn(Kind::Pull, chosen.clone()) };
+    entries.push(entry("overview.row-pull", if many && collection { format!("{}…", what("Pull")) } else { what("Pull") }, Some("arrow-down"), Group::Sync, act(pull_action), pull));
+    if collection {
+        let push_action = if many { Action::Review(Kind::Push, chosen.clone()) } else { Action::RunOn(Kind::Push, chosen.clone()) };
+        entries.push(entry("overview.row-push", if many { format!("{}…", what("Push")) } else { what("Push") }, Some("arrow-up"), Group::Sync, act(push_action), push));
+        entries.push(entry("overview.row-switch", "Switch branch…".to_owned(), Some("branch"), Group::Sync, act(Action::Switch(chosen)), busy.clone().or(gone.clone())));
+    }
     entries.push(entry(
         "overview.row-copy-path",
         "Copy path".to_owned(),

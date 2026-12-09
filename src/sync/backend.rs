@@ -517,6 +517,7 @@ pub(super) fn pull_integrate(
             "--commit",
             "--no-squash",
             ff,
+            if strategy == Strategy::FastForwardOnly { "--no-overwrite-ignore" } else { "--overwrite-ignore" },
             if autostash { "--autostash" } else { "--no-autostash" },
             "-m",
             &message,

@@ -363,6 +363,7 @@ struct Talk {
     keep: bool,
     key_root: Option<PathBuf>,
     unlocked: HashMap<PathBuf, String>,
+    used_passphrases: std::collections::HashSet<PathBuf>,
     reuse: bool,
 }
 
@@ -444,6 +445,13 @@ impl Session {
         self.talk().key_root = Some(root);
     }
 
+    pub(crate) fn continue_from(&self, root: PathBuf) {
+        let mut talk = self.talk();
+        talk.key_root = Some(root);
+        talk.used_passphrases.clear();
+        talk.declined = false;
+    }
+
     pub(crate) fn unlocked(&self) -> Vec<PathBuf> {
         let mut keys: Vec<PathBuf> = self.talk().unlocked.keys().cloned().collect();
         keys.sort();
@@ -451,7 +459,9 @@ impl Session {
     }
 
     pub(crate) fn reuse_unlocked(&self) {
-        self.talk().reuse = true;
+        let mut talk = self.talk();
+        talk.reuse = true;
+        talk.used_passphrases.clear();
     }
 
     fn known(&self, question: &Question) -> Option<String> {
@@ -464,7 +474,10 @@ impl Session {
                 return None;
             }
             let path = passphrase_key(talk.key_root.as_deref()?, key);
-            return talk.unlocked.remove(&path);
+            if talk.used_passphrases.insert(path.clone()) {
+                return talk.unlocked.get(&path).cloned();
+            }
+            return None;
         }
         let entered = talk.entered.as_ref()?;
         match question {
@@ -1010,6 +1023,10 @@ pub(crate) mod tests {
         let (id, ..) = shown(&session);
         assert!(session.decline(id));
         assert_eq!(again.join().unwrap(), None, "a second question goes to the person");
+        for root in ["/r/other", "/r/last"] {
+            session.continue_from(PathBuf::from(root));
+            assert_eq!(asked("Enter passphrase for /r/trail/keys/alice's key: ").join().unwrap().as_deref(), Some("open sesame"));
+        }
     }
 
     #[test]

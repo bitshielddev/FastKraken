@@ -41,8 +41,16 @@ pub(crate) struct Spec {
     pub fixed_tick: bool,
     pub tick_opens_second: bool,
     pub items: Vec<Item>,
+    pub review: Vec<ReviewGroup>,
+    pub require_ticks: bool,
+    pub can_review: bool,
     pub choices: Vec<Choice>,
     pub unblocked: bool,
+}
+
+pub(crate) struct ReviewGroup {
+    pub heading: String,
+    pub rows: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +85,9 @@ impl Spec {
             fixed_tick: false,
             tick_opens_second: false,
             items: Vec::new(),
+            review: Vec::new(),
+            require_ticks: true,
+            can_review: true,
             choices: Vec::new(),
             unblocked: false,
         }
@@ -356,6 +367,10 @@ pub(crate) fn ticks(spec_items: &[Item], state: &[bool]) -> Vec<bool> {
     }
 }
 
+fn ticks_ok(spec: &Spec, state: &[bool]) -> bool {
+    !spec.require_ticks || spec.items.is_empty() || ticks(&spec.items, state).contains(&true)
+}
+
 pub(crate) fn ask(ui: &mut Ui, kind: Kind, cx: &mut Context<Tab>) {
     let spec = describe(&kind, ui);
     let state = &mut ui.prompt;
@@ -391,7 +406,7 @@ pub(crate) fn shown(ui: &Ui) -> Option<Spec> {
 }
 
 fn problem(spec: &Spec, text: &str, second: &str, ui: &Ui) -> Option<String> {
-    if !spec.items.is_empty() && !ticks(&spec.items, ui.prompt.items()).contains(&true) {
+    if !ticks_ok(spec, ui.prompt.items()) {
         return Some(String::new());
     }
     spec.field
@@ -525,7 +540,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     let text = tab.ui.prompt.text(cx);
     let second = tab.ui.prompt.second_text(cx);
     let free = spec.unblocked || !tab.ui.busy();
-    let can_confirm = free && problem(&spec, &text, &second, &tab.ui).is_none();
+    let can_confirm = free && spec.can_review && problem(&spec, &text, &second, &tab.ui).is_none();
     let action = match action {
         Action::Return => on_return(&spec, tab.ui.prompt.focused(window, cx)),
         action => action,
@@ -582,9 +597,10 @@ pub(crate) fn render<T: Desk>(app: &T, capslock: bool, cx: &mut Context<T>) -> O
     let second_problem = spec.second.as_ref().and_then(|field| (field.validate)(&second, ui));
     let ticked = ticks(&spec.items, state.items());
     let can_confirm = (spec.unblocked || !ui.busy())
+        && spec.can_review
         && first_problem.is_none()
         && second_problem.is_none()
-        && (spec.items.is_empty() || ticked.contains(&true));
+        && ticks_ok(&spec, state.items());
     let help = |field: &Field, problem: Option<String>| -> Option<SharedString> {
         match problem.filter(|problem| !problem.is_empty()) {
             Some(problem) => Some(problem.into()),
@@ -593,13 +609,35 @@ pub(crate) fn render<T: Desk>(app: &T, capslock: bool, cx: &mut Context<T>) -> O
         }
     };
     let act = |action| view::Action::Prompt(action);
-    let mut body = kit::dialog(spec.title.clone(), 440.);
+    let mut body = kit::dialog(spec.title.clone(), if spec.review.is_empty() { 440. } else { 590. });
     for line in &spec.lines {
         body = body.child(
             div()
                 .text_size(px(12.5))
                 .text_color(rgb(palette().text_2))
                 .child(line.clone()),
+        );
+    }
+    if !spec.review.is_empty() {
+        body = body.child(
+            div()
+                .id("prompt-review")
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(spec.review.iter().map(|group| {
+                    div().flex().flex_col().gap_1()
+                        .child(kit::label(group.heading.clone()))
+                        .children(group.rows.iter().map(|(label, detail)| {
+                            div().px_2().py_1().flex().flex_col().gap_1()
+                                .rounded(px(RADIUS))
+                                .bg(rgb(palette().canvas))
+                                .child(div().text_size(px(13.)).child(label.clone()))
+                                .child(kit::muted(detail.clone()))
+                        }))
+                })),
         );
     }
     if let (Some(field), Some(input)) = (&spec.field, &state.field) {
