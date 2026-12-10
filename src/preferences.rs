@@ -86,6 +86,7 @@ pub(crate) enum Action {
     ToggleLoginPath,
     FetchEvery(u32),
     ToggleCheckNotices,
+    ToggleSystemCheckAlerts,
     ChooseCloneFolder,
     CloneFolder(Option<PathBuf>),
 }
@@ -186,6 +187,15 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             crate::environment::use_login_shell(on, cx);
         }
         Action::ToggleCheckNotices => Settings::update(cx, |s| s.overview_checks_notices = !s.overview_checks_notices),
+        Action::ToggleSystemCheckAlerts => {
+            let on = !settings::settings(cx).overview_system_alerts;
+            Settings::update(cx, |settings| settings.overview_system_alerts = on);
+            if on {
+                crate::overview::notifications::request();
+            } else {
+                crate::overview::notifications::clear();
+            }
+        }
         Action::FetchEvery(minutes) => Settings::update(cx, |s| s.fetch_every = Some(minutes.min(MAX_FETCH_MINUTES))),
         Action::ChooseCloneFolder => {
             let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -503,7 +513,7 @@ fn general<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> Div {
             "preferences-reopen",
             chosen.reopen_last,
             "Reopen the last repositories when FastKraken starts",
-            "Each opens in its own tab again. A repository or tab you closed is not reopened.",
+            "Restored tabs load their repositories when selected.",
             view::Action::Preferences(Action::ToggleReopen),
             cx,
         ))
@@ -515,6 +525,14 @@ fn general<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> Div {
             view::Action::Preferences(Action::ToggleCheckNotices),
             cx,
         ))
+        .when(crate::overview::notifications::available(), |d| d.child(tick(
+            "preferences-system-failed-checks",
+            chosen.overview_system_alerts,
+            "Show macOS alerts when GitHub checks fail",
+            "While FastKraken is in the background. Manage permission in System Settings → Notifications.",
+            view::Action::Preferences(Action::ToggleSystemCheckAlerts),
+            cx,
+        )))
         .child(setting(
             "Default branch for new repositories",
             Some(branch_help.into()),

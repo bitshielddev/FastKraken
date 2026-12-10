@@ -448,6 +448,7 @@ pub(crate) fn tint(tint: Tint) -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cells {
     pub(crate) state: (String, Option<Tint>),
+    short_state: Option<String>,
     pub(crate) branch: Option<String>,
     pub(crate) sync: Option<String>,
     pub(crate) changes: Option<String>,
@@ -504,8 +505,22 @@ pub(crate) fn cells(ranked: &Ranked, record: Option<&Record>, step: Option<(Kind
         (None, Some(verdict)) => (verdict.reason.clone(), Some(verdict.condition.tint())),
         (None, None) => ("…".to_owned(), None),
     };
+    let short_state = if pending.is_none() && ranked.condition() == Some(Condition::Conflicted) {
+        ready.and_then(|summary| summary.operation.as_ref()).and_then(|operation| {
+            let (at, total) = operation.step?;
+            let operation = match operation.kind {
+                crate::operation::Kind::Rebase => "Rebase",
+                crate::operation::Kind::Patches => "Patch",
+                _ => return None,
+            };
+            Some(format!("{operation} conflict · {at}/{total}"))
+        })
+    } else {
+        None
+    };
     Cells {
         state,
+        short_state,
         branch: ready.map(|_| shown.branch.0.clone()),
         sync: ready.and(shown.sync.map(|(text, _)| text)),
         changes: ready.and(shown.changes.map(|(text, _)| text)),
@@ -1103,9 +1118,11 @@ fn table_row<T: Desk>(
     cx: &Context<T>,
 ) -> Stateful<Div> {
     let row = &ranked.row;
-    let (sizes, _) = widths(layout);
-    let hosting = overview::shared(cx).and_then(|model| {
-        let row = model.read(cx).cache().record(&row.path)?.hosted()?;
+    let (sizes, state_width) = widths(layout);
+    let model = overview::shared(cx);
+    let record = model.as_ref().and_then(|model| model.read(cx).cache().record(&row.path));
+    let hosting = record.and_then(|record| {
+        let row = record.hosted()?;
         let ink = if row.stale(view::now()) { palette().text_3 } else {
             match row.checks().map(|checks| checks.state) {
                 Some(crate::github::RunState::Failed) => palette().deleted,
@@ -1118,6 +1135,7 @@ fn table_row<T: Desk>(
         Some((label, ink, row.checks_text()))
     });
     let (state_text, state_tint) = cells.state;
+    let state_text = if state_width < 280. { cells.short_state.unwrap_or(state_text) } else { state_text };
     let state_ink = state_tint.map_or(palette().text_3, tint);
     let path = row.path.clone();
     let pick = row.path.clone();
@@ -1144,6 +1162,7 @@ fn table_row<T: Desk>(
         .child(kit::fit(row.name.clone()).size(TEXT_SMALL).weight(FontWeight::MEDIUM).color(name_ink))
         .children(dot)
         .child(kit::grow())
+        .when(record.is_some_and(Record::network_volume), |d| d.child(kit::icon("globe").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
         .when(ranked.kept, |d| d.child(kit::icon("pin").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
         .when(ranked.muted, |d| d.child(kit::icon("eye-off").size(px(11.)).flex_shrink_0().text_color(rgb(palette().text_3))))
         .when(row.favourite, |d| d.child(kit::icon("star-filled").size(px(11.)).flex_shrink_0().text_color(rgb(palette().accent))));
@@ -1409,6 +1428,30 @@ mod tests {
         assert!(state > STATE && least.sync < 62., "{least:?} {state}");
         assert_eq!((sync_text("Up to date".into(), least.sync), sync_text("↑2".into(), least.sync)), ("✓".to_owned(), "↑2".to_owned()));
         assert_eq!(sync_text("Up to date".into(), 62.), "Up to date");
+    }
+
+    #[test]
+    fn rebase_conflicts_keep_the_step_in_the_compact_reason_and_the_full_tooltip() {
+        use crate::overview::{Operation, State, Summary, probe::Changes};
+        let mut record = Record::default();
+        record.state = Some(State::Ready(Summary {
+            head: Some("abc".into()),
+            place: Place::Detached(None),
+            upstream: None,
+            sync: None,
+            stashes: 0,
+            stashed: None,
+            unpublished: false,
+            changes: Changes { conflicted: 1, ..Changes::default() },
+            operation: Some(Operation { kind: crate::operation::Kind::Rebase, branch: Some("topic".into()), step: Some((2, 4)) }),
+            commits: Vec::new(),
+        }));
+        let now = 1_800_000_000;
+        let ranked = judged(listed("cedar"), Some(&record), false, CONFIRM, now);
+        let cell = cells(&ranked, Some(&record), None, now);
+        assert_eq!(cell.short_state.as_deref(), Some("Rebase conflict · 2/4"));
+        assert!(tip(&ranked, &cell.detail, None, &[]).contains("Rebase stopped on a conflict · step 2 of 4"));
+        assert!(cells(&ranked, Some(&record), Some((Kind::Fetch, &Step::Running)), now).short_state.is_none());
     }
 
     #[test]

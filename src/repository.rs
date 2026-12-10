@@ -58,6 +58,7 @@ pub struct Repository {
     git_dir: PathBuf,
     common_dir: PathBuf,
     opened_identity: [(u64, u64); 3],
+    network_volume: bool,
     pub(crate) agent_pins: Option<crate::agent_git::pinned::Pins>,
 }
 
@@ -561,6 +562,21 @@ fn own_ssh_command(mut read: Command) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn network_volume(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // The path is NUL-terminated and info is writable for the whole call.
+    unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) == 0 && info.assume_init().f_flags & libc::MNT_LOCAL as u32 == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn network_volume(_: &Path) -> bool {
+    false
+}
+
 impl Repository {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_engine(path, Engine::bundled()?)
@@ -621,18 +637,29 @@ impl Repository {
             Ok((info.dev(), info.ino()))
         };
         let opened_identity = [identity(&root)?, identity(&git_dir)?, identity(&common_dir)?];
-        Ok(Self { root, engine, git_dir, common_dir, opened_identity, agent_pins: None })
+        let [worktree, git, common] = opened_identity.map(|(device, _)| device);
+        let network_volume = network_volume(&root)
+            || (git != worktree && network_volume(&git_dir))
+            || (common != worktree && common != git && network_volume(&common_dir));
+        Ok(Self { root, engine, git_dir, common_dir, opened_identity, network_volume, agent_pins: None })
     }
 
     pub(crate) fn opened_identity(&self) -> [(u64, u64); 3] { self.opened_identity }
     pub(crate) fn agent_matches_identity(&self, expected: [(u64,u64);3]) -> bool { self.opened_identity == expected }
+    pub(crate) fn network_volume(&self) -> bool { self.network_volume }
+
+    #[cfg(test)]
+    pub(crate) fn test_network_volume(mut self) -> Self {
+        self.network_volume = true;
+        self
+    }
 
     /// Agent operations use only the bundled engine. Retain the directory file
     /// descriptions so every real mutation can be relative to an authorized inode.
     pub(crate) fn agent_repository(root: PathBuf, git_dir: PathBuf, common_dir: PathBuf) -> Result<Self> {
         let pins = crate::agent_git::pinned::Pins::open([&root, &git_dir, &common_dir]).map_err(|e|e.to_string())?;
         let opened_identity = pins.identity().map_err(|e|e.to_string())?;
-        Ok(Self { root, git_dir, common_dir, engine: Engine::at(&Self::agent_program()?)?, opened_identity, agent_pins: Some(pins) })
+        Ok(Self { root, git_dir, common_dir, engine: Engine::at(&Self::agent_program()?)?, opened_identity, network_volume: false, agent_pins: Some(pins) })
     }
 
     pub(crate) fn agent_program() -> Result<PathBuf> {

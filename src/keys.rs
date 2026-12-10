@@ -239,12 +239,16 @@ impl Places {
         }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/empty"));
         let agent = std::env::var_os("SSH_AUTH_SOCK").filter(|socket| !socket.is_empty()).map(PathBuf::from);
-        Self { folder: home.join(".ssh"), agent, keychain: true }
+        Self { folder: home.join(".ssh"), agent, keychain: apple_keychain() }
     }
 }
 
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn apple_keychain() -> bool {
+    cfg!(target_os = "macos") && executable(Path::new(APPLE_SSH_ADD))
 }
 
 pub(crate) fn tool(name: &str) -> PathBuf {
@@ -415,7 +419,7 @@ pub(crate) fn kept_locked(key: SshKey) -> Result<SshKey, String> {
 
 pub(crate) fn adding(key: &Path, agent: &Path, keychain: bool) -> Command {
     let apple = Path::new(APPLE_SSH_ADD);
-    let keychain = keychain && executable(apple);
+    let keychain = keychain && apple_keychain();
     let mut command = command(&if keychain { apple.to_owned() } else { tool("ssh-add") }, Some(agent));
     command.env("SSH_ASKPASS", "/usr/bin/false").env("SSH_ASKPASS_REQUIRE", "force");
     if keychain {
@@ -1537,10 +1541,13 @@ mod tests {
         assert_eq!(args, [std::ffi::OsStr::new("--"), key.as_os_str()]);
         assert!(plain.get_envs().any(|(name, value)| name == "SSH_AUTH_SOCK" && value == Some(agent.as_os_str())));
         assert!(plain.get_envs().any(|(name, value)| name == "SSH_ASKPASS_REQUIRE" && value.is_some_and(|value| value == "force")));
-        if executable(Path::new(APPLE_SSH_ADD)) {
-            let keychain = adding(key, agent, true);
+        let keychain = adding(key, agent, true);
+        if cfg!(target_os = "macos") && executable(Path::new(APPLE_SSH_ADD)) {
             assert_eq!(keychain.get_program(), APPLE_SSH_ADD);
             assert_eq!(keychain.get_args().next().unwrap(), "--apple-use-keychain");
+        } else {
+            assert_eq!(keychain.get_program(), plain.get_program());
+            assert_eq!(keychain.get_args().collect::<Vec<_>>(), args);
         }
         assert!(add_to_agent(key, None, false).unwrap_err().contains("No SSH agent"));
     }

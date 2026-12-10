@@ -12,7 +12,7 @@ use crate::{
 use crate::theme::px;
 use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, rgb};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -31,6 +31,7 @@ pub(crate) struct Counted {
     pub(crate) path: String,
     pub(crate) added: Option<usize>,
     pub(crate) removed: Option<usize>,
+    status: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,22 +66,31 @@ pub(crate) struct Detail {
 }
 
 pub(crate) fn numstat(output: &[u8]) -> Vec<Counted> {
-    let fields: Vec<&[u8]> = output.split(|&byte| byte == 0).collect();
+    let mut fields = output.split(|&byte| byte == 0).peekable();
+    let mut statuses = HashMap::new();
+    // With --raw and --numstat together, Git writes the raw entries first.
+    while fields.peek().is_some_and(|header| header.starts_with(b":")) {
+        let Some(code) = fields.next().and_then(|header| header.rsplit(|&byte| byte == b' ').next()) else { break };
+        let old = fields.next();
+        let path = if crate::repository::paired_status(code) { fields.next() } else { old };
+        let Some(path) = path else { break };
+        if statuses.len() < FILES && let Some(status) = crate::repository::changed_status(code) {
+            statuses.insert(path, status);
+        }
+    }
     let mut counted = Vec::new();
-    let mut at = 0;
-    while at < fields.len() && counted.len() < FILES {
-        let field = String::from_utf8_lossy(fields[at]).into_owned();
-        at += 1;
-        let mut parts = field.splitn(3, '\t');
+    let count = |value| std::str::from_utf8(value).ok().and_then(|text| text.parse().ok());
+    while counted.len() < FILES {
+        let Some(field) = fields.next() else { break };
+        let mut parts = field.splitn(3, |&byte| byte == b'\t');
         let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let path = if path.is_empty() {
-            let renamed = fields.get(at + 1).map(|name| String::from_utf8_lossy(name).into_owned()).unwrap_or_default();
-            at += 2;
-            renamed
-        } else {
-            path.to_owned()
-        };
-        counted.push(Counted { path, added: added.parse().ok(), removed: removed.parse().ok() });
+        let Some(path) = (if path.is_empty() { fields.nth(1) } else { Some(path) }) else { break };
+        counted.push(Counted {
+            path: String::from_utf8_lossy(path).into_owned(),
+            added: count(added),
+            removed: count(removed),
+            status: statuses.get(path).copied(),
+        });
     }
     counted
 }
@@ -129,7 +139,7 @@ pub(crate) fn read(repo: &Repository, summary: &Summary, current: &dyn Fn() -> b
     };
     let diff = |cached: bool| -> Result<Vec<Counted>, String> {
         let mut command = repo.read_command();
-        command.args(["diff", "--numstat", "-z", "--no-color", "--no-ext-diff", "--no-renames"]);
+        command.args(["diff", "--raw", "--numstat", "-z", "--no-color", "--no-ext-diff", "--no-renames"]);
         if cached {
             command.arg("--cached");
         }
@@ -347,6 +357,7 @@ fn file_line(file: &Counted) -> Div {
         .flex()
         .items_center()
         .gap_2()
+        .children(file.status.map(kit::badge))
         .child(kit::fit(file.path.clone()).size(TEXT_SMALL).color(palette().text_2).cut(kit::Cut::Start).grow())
         .child(counted)
 }
@@ -443,6 +454,9 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
         None => ("Checking…".to_owned(), palette().text_3),
     };
     let mut notes = Vec::new();
+    if record.is_some_and(Record::network_volume) {
+        notes.push("Network volume · checked periodically".to_owned());
+    }
     if let Some(slow) = record.and_then(Record::slow) {
         notes.push(slow.to_owned());
     }
@@ -626,14 +640,27 @@ mod tests {
         assert_eq!(
             counted,
             [
-                Counted { path: "src/main.rs".into(), added: Some(3), removed: Some(1) },
-                Counted { path: "logo.png".into(), added: None, removed: None },
-                Counted { path: "notes\twith tab.txt".into(), added: Some(0), removed: Some(2) },
+                Counted { path: "src/main.rs".into(), added: Some(3), removed: Some(1), status: None },
+                Counted { path: "logo.png".into(), added: None, removed: None, status: None },
+                Counted { path: "notes\twith tab.txt".into(), added: Some(0), removed: Some(2), status: None },
             ]
         );
         let renamed = numstat(b"1\t0\t\0old.txt\0new.txt\0");
-        assert_eq!(renamed, [Counted { path: "new.txt".into(), added: Some(1), removed: Some(0) }]);
+        assert_eq!(renamed, [Counted { path: "new.txt".into(), added: Some(1), removed: Some(0), status: None }]);
         assert!(numstat(b"").is_empty());
+    }
+
+    #[test]
+    fn combined_diff_keeps_binary_and_mode_only_statuses_without_guessing_from_counts() {
+        let output = b":000000 100644 0000000 0123456 A\0:logo.png\0\
+            :100644 100755 0123456 0123456 M\0script.sh\0\
+            :100644 000000 0123456 0000000 D\0empty.txt\0\
+            -\t-\t:logo.png\x000\t0\tscript.sh\x000\t0\tempty.txt\0";
+        let read = numstat(output);
+        let statuses: Vec<_> = read.iter().map(|file| (file.path.as_str(), file.status)).collect();
+        assert_eq!(statuses, [(":logo.png", Some("Added")), ("script.sh", Some("Modified")), ("empty.txt", Some("Deleted"))]);
+        assert_eq!((read[0].added, read[0].removed), (None, None));
+        assert_eq!((read[1].added, read[1].removed), (Some(0), Some(0)));
     }
 
     #[test]

@@ -317,7 +317,7 @@ pub(crate) fn activation_changed(active: bool, cx: &mut App) {
 
 pub(crate) fn foreground_root(cx: &App) -> Option<&Path> {
     let strip = strip(cx)?;
-    strip.tabs.get(strip.front)?.root.as_deref()
+    strip.tabs.get(strip.front)?.live_root()
 }
 
 pub(crate) fn root_at(index: usize, cx: &App) -> Option<PathBuf> {
@@ -364,7 +364,7 @@ pub(crate) fn is_overview(tab: &Tab) -> bool {
 }
 
 fn free(tab: &Tab) -> bool {
-    tab.repo.is_none() && !is_overview(tab) && tab.ui.opening.is_none() && tab.can_open() && !engaged(tab) && !tab.ui.repos.running()
+    tab.tab_root().is_none() && !is_overview(tab) && tab.ui.opening.is_none() && tab.can_open() && !engaged(tab) && !tab.ui.repos.running()
 }
 
 pub(crate) fn pinned_at(index: usize, cx: &App) -> bool {
@@ -393,6 +393,7 @@ pub(crate) struct Shown {
     pub(crate) title: String,
     pub(crate) name: Option<String>,
     pub(crate) root: Option<PathBuf>,
+    restoring: bool,
     pub(crate) busy: bool,
     pub(crate) asking: bool,
     pub(crate) stale: bool,
@@ -476,25 +477,31 @@ pub(crate) fn title(ui: &Ui) -> String {
 }
 
 impl Shown {
+    fn live_root(&self) -> Option<&Path> {
+        self.root.as_deref().filter(|_| !self.restoring)
+    }
+
     fn of(tab: &Entity<Tab>, cx: &App) -> Self {
         let open = tab.read(cx);
         let pinned = is_overview(open);
-        let title = match (&open.name, &open.repo) {
+        let root = open.tab_root();
+        let title = match (&open.name, root) {
             _ if pinned => crate::repos::label(&open.ui, cx),
             (Some(name), _) => name.clone(),
-            (None, Some(repo)) => crate::repos::display_name(&repo.root, cx).unwrap_or_else(|| title(&open.ui)),
+            (None, Some(root)) => crate::repos::display_name(root, cx).unwrap_or_else(|| crate::repos::folder_name(root)),
             (None, None) => title(&open.ui),
         };
         Self {
             id: tab.entity_id(),
             title,
             name: open.name.clone(),
-            root: open.repo.as_ref().map(|repo| repo.root.clone()),
+            root: root.map(Path::to_owned),
+            restoring: open.restored_root.is_some(),
             busy: !open.settled() || open.ui.repos.running(),
             asking: open.ui.prompt.open(),
             stale: open.stale.is_some(),
             needs: pinned.then(|| needs(open.ui.repos.shown(), cx)).flatten(),
-            attention: open.repo.as_ref().and_then(|repo| repository_attention(&repo.root, cx)),
+            attention: root.and_then(|root| repository_attention(root, cx)),
             held: match &open.repo {
                 Some(repo) if crate::autofetch::held(&open.ui.jobs, open.ui.operation.active()) => vec![repo.common_dir().to_owned(), repo.root.clone()],
                 Some(_) => Vec::new(),
@@ -675,6 +682,7 @@ fn forward(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
         return;
     }
     tab.history_park = None;
+    tab.wake(cx);
     tab.ui.title_shown = None;
     tab.ui.bar_shown.clear();
     view::focus(&tab.ui, window);
@@ -773,15 +781,16 @@ impl Workspace {
             }
             None => 0,
         };
-        let (here, gone): (Vec<(PathBuf, Option<String>)>, Vec<(PathBuf, Option<String>)>) =
-            session.into_iter().zip(names.into_iter().chain(std::iter::repeat(None))).partition(|(root, _)| root.exists());
+        let mut unique = std::collections::HashSet::new();
+        let (here, gone): (Vec<(PathBuf, Option<String>)>, Vec<(PathBuf, Option<String>)>) = session.into_iter().zip(names)
+            .filter(|(root, _)| unique.insert(root.clone())).partition(|(root, _)| root.exists());
         let gone: Vec<PathBuf> = gone.into_iter().map(|(root, _)| root).collect();
         let mut front = base + front.and_then(|front| here.iter().position(|(root, _)| *root == front)).unwrap_or(0);
         for (index, (root, name)) in here.iter().enumerate() {
             let tab = if index == 0 { self.tabs[base].clone() } else { self.add(None, cx) };
-            tab.update(cx, |tab, cx| {
+            tab.update(cx, |tab, _| {
                 tab.name = name.clone();
-                tab.open(root.clone(), cx)
+                tab.restored_root = Some(root.clone());
             });
         }
         let here: Vec<PathBuf> = here.into_iter().map(|(root, _)| root).collect();
@@ -805,6 +814,7 @@ impl Workspace {
             });
         }
         if pinned.as_ref().is_some_and(|pinned| pinned.front) && !asked {
+            self.before = self.tabs.get(front).filter(|tab| tab.read(cx).restored_root.is_some()).map(|tab| tab.entity_id());
             front = 0;
         }
         self.front = front;
@@ -821,6 +831,7 @@ impl Workspace {
         let opened = !here.is_empty() || self.tabs.len() > 1 + base || self.tabs[base].read(cx).ui.opening.is_some();
         let shown = self.tabs[front].clone();
         shown.update(cx, |tab, cx| {
+            tab.wake(cx);
             if !gone.is_empty() {
                 let names = gone.iter().map(|root| root.display().to_string()).collect::<Vec<_>>();
                 let missing = match names.as_slice() {
@@ -857,8 +868,14 @@ impl Workspace {
             }
             Request::Open { path, then } => {
                 if let Some(index) = self.holding(&path, cx) {
-                    self.bring(index, window, cx);
-                    self.tabs[index].update(cx, |tab, cx| then(tab, cx));
+                    let tab = self.tabs[index].clone();
+                    if tab.read(cx).restored_root.is_some() {
+                        tab.update(cx, |tab, cx| tab.open_then(path, then, cx));
+                        self.bring(index, window, cx);
+                    } else {
+                        self.bring(index, window, cx);
+                        tab.update(cx, |tab, cx| then(tab, cx));
+                    }
                     return;
                 }
                 let front = self.front().clone();
@@ -1130,7 +1147,7 @@ impl Workspace {
         let tab = self.tabs[index].clone();
         let closed = tab.update(cx, |tab, _| {
             autofetch::stop(tab);
-            tab.repo.as_ref().map(|repo| (repo.root.clone(), tab.name.clone()))
+            tab.tab_root().map(|root| (root.to_owned(), tab.name.clone()))
         });
         if let Some((root, name)) = closed {
             remember_closed(root, name, index, cx);
@@ -1162,7 +1179,7 @@ impl Workspace {
     }
 
     fn holding(&self, path: &Path, cx: &App) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.read(cx).repo.as_ref().is_some_and(|repo| repo.root == path))
+        self.tabs.iter().position(|tab| tab.read(cx).tab_root() == Some(path))
     }
 
     fn bring(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1228,8 +1245,8 @@ impl Workspace {
         let tabs: Vec<Shown> = self.tabs.iter().map(|tab| Shown::of(tab, cx)).collect();
         if strip.tabs != tabs || strip.front != self.front {
             let desk = strip.desk.clone();
-            let front_changed = strip.tabs.get(strip.front).and_then(|tab| tab.root.as_ref())
-                != tabs.get(self.front).and_then(|tab| tab.root.as_ref());
+            let front_changed = strip.tabs.get(strip.front).and_then(Shown::live_root)
+                != tabs.get(self.front).and_then(Shown::live_root);
             cx.set_global(Strip { tabs, front: self.front, desk });
             if front_changed {
                 crate::overview::front_changed(cx);
@@ -1237,13 +1254,13 @@ impl Workspace {
             cx.notify();
         }
         let roots: Vec<PathBuf> =
-            self.tabs.iter().filter_map(|tab| tab.read(cx).repo.as_ref().map(|repo| repo.root.clone())).collect();
+            self.tabs.iter().filter_map(|tab| tab.read(cx).tab_root().map(Path::to_owned)).collect();
         let named: Vec<(PathBuf, String)> = self
             .tabs
             .iter()
             .filter_map(|tab| {
                 let tab = tab.read(cx);
-                Some((tab.repo.as_ref()?.root.clone(), tab.name.clone()?))
+                Some((tab.tab_root()?.to_owned(), tab.name.clone()?))
             })
             .collect();
         let front = match self.front().read(cx) {
@@ -1251,9 +1268,9 @@ impl Workspace {
                 .before
                 .and_then(|id| self.position(id))
                 .and_then(|index| self.tabs.get(index))
-                .and_then(|tab| tab.read(cx).repo.as_ref().map(|repo| repo.root.clone()))
+                .and_then(|tab| tab.read(cx).tab_root().map(Path::to_owned))
                 .or_else(|| self.saved.as_ref().and_then(|saved| saved.1.clone()).filter(|root| roots.contains(root))),
-            shown => shown.repo.as_ref().map(|repo| repo.root.clone()),
+            shown => shown.tab_root().map(Path::to_owned),
         };
         let pinned = self.tabs.first().map(|tab| tab.read(cx)).filter(|tab| is_overview(tab)).map(|tab| tab.ui.repos.pinned(self.front == 0));
         let session = (roots, front, named, pinned);

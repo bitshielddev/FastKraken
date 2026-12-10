@@ -517,7 +517,7 @@ fn read_focus(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 fn open(tab: &mut Tab, key: Key, cx: &mut Context<Tab>) {
-    if !tabs::open_elsewhere(key.path, move |opened, cx| opened.select(Selection::Commit(key.oid), cx), cx) {
+    if !tabs::open_elsewhere(key.path, move |opened, cx| opened.choose(Selection::Commit(key.oid), cx), cx) {
         tab.refuse("The repository needs the FastKraken window".to_owned(), cx);
     }
 }

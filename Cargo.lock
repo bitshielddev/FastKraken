@@ -1631,6 +1631,7 @@ name = "fastkraken"
 version = "0.13.0"
 dependencies = [
  "async-channel 2.5.0",
+ "cc",
  "gpui",
  "hex",
  "libc",

@@ -248,7 +248,7 @@ fn listen(
 }
 
 fn no_view() -> Error {
-    Error::new("no_active_view", "Open the granted worktree in FastKraken.")
+    Error::new("no_active_view", "Select the granted worktree’s repository tab in FastKraken and try again.")
 }
 
 fn name(raw: &OsStr) -> Value {

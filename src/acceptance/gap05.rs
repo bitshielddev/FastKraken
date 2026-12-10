@@ -1519,12 +1519,12 @@ impl Replay<'_> {
         self.relaunch().await?;
         self.until_tabs("both tabs back", 2, 0, &["Alder-tabs", "Rowan-tabs"]).await?;
         self.until("Alder-tabs reopened", |tab| tab.ui.repo == "Alder-tabs" && tab.ui.history.len() == 2).await?;
-        let started = Instant::now();
-        while self.tab.read_tab(self.cx, 1, |tab, _| tab.ui.repo.clone())?.as_deref() != Some("Rowan-tabs") {
-            if started.elapsed() > Duration::from_secs(10) {
-                return Err("Rowan-tabs did not reopen behind".into());
-            }
-            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        let waiting = self.tab.read_tab(self.cx, 1, |tab, _| {
+            tab.restored_root.as_ref() == Some(&rowan_root) && tab.repo.is_none()
+                && tab.ui.opening.is_none() && tab.watcher.is_none()
+        })?;
+        if waiting != Some(true) {
+            return Err("Rowan-tabs did not wait for its first selection after relaunch".into());
         }
 
         self.key("ctrl-tab")?;

@@ -328,17 +328,48 @@ impl Replay<'_> {
             tabs::is_overview(tab) && tab.ui.repos.page() == Page::Collection(first)
         })
         .await?;
-        self.strip_shows("Rowan and Larch reopened after the Overview", &["Rowan", "Larch"]).await?;
+        self.strip_shows("Rowan and Larch restored after the Overview", &["Rowan", "Larch"]).await?;
         self.calm("the restored Overview watching its collection", |model| {
             model.cache().running() && members.iter().filter(|path| path.join(".git").exists()).all(|path| model.watched().contains(path))
         })
         .await?;
+        for (index, root) in [(1, rowan), (2, larch)] {
+            let asleep = self.tab.read_tab(self.cx, index, |tab, _| {
+                tab.restored_root.as_deref() == Some(root)
+                    && tab.repo.is_none() && tab.watcher.is_none() && tab.stream.is_none() && tab.ui.opening.is_none()
+            })?;
+            if asleep != Some(true) {
+                return Err(format!("{} opened before its restored tab was selected", root.display()).into());
+            }
+        }
         self.key("cmd-2")?;
         self.arranged("Larch in front", (3, 2), |tab| tab.ui.repo == "Larch").await?;
+        if self.tab.read_tab(self.cx, 1, |tab, _| tab.restored_root.as_deref() == Some(rowan) && tab.repo.is_none())? != Some(true) {
+            return Err("Opening Larch also woke Rowan".into());
+        }
         let remembered = self.pinned_memory()?;
+        if settings::reload(&state).session() != [rowan.to_owned(), larch.to_owned()] {
+            return Err("Saving the session dropped the sleeping repository tab".into());
+        }
         if remembered["front"] != json!(false) {
             return Err(format!("With Larch in front state.json remembers the Overview as {remembered}").into());
         }
+        let picked = rowan.to_owned();
+        git(rowan, &["commit", "--allow-empty", "-qm", "A newer Rowan commit"])?;
+        let commit = git(rowan, &["rev-parse", "HEAD^"])?.trim().to_owned();
+        let wanted = commit.clone();
+        if !self.cx.update(|cx| {
+            tabs::open_elsewhere(picked.clone(), move |tab, cx| tab.choose(Selection::Commit(commit), cx), cx)
+                && tabs::open_elsewhere(picked, |_, _| {}, cx)
+        })? {
+            return Err("The workspace refused to open the commit in the sleeping tab".into());
+        }
+        self.arranged("Rowan's commit opened in its restored tab", (3, 1), |tab| {
+            tab.ui.repo == "Rowan" && !tab.loading_status && !tab.loading_page
+                && matches!(&tab.ui.selection, Some(Selection::Commit(oid)) if *oid == wanted)
+        }).await?;
+        self.key("cmd-2")?;
+        self.arranged("Larch back in front", (3, 2), |tab| tab.ui.repo == "Larch").await?;
         self.relaunch_with(|memory| memory["overview"] = json!({"shown": "library", "front": false})).await?;
         if !self.overview_read(|_, model, _| model.held())? {
             return Err("The Overview behind Larch began checking before Larch's own status".into());

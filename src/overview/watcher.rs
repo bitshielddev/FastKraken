@@ -1,6 +1,7 @@
 use super::pace::{GIT, TREE};
+use crate::watch::{self, Lease, Signal};
 use notify::{
-    EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    EventKind,
     event::{CreateKind, RemoveKind},
 };
 use std::{
@@ -268,8 +269,12 @@ impl Router {
     }
 
     pub(crate) fn everywhere(&mut self, now: Instant) -> bool {
+        self.rescan(now, false)
+    }
+
+    fn rescan(&mut self, now: Instant, full: bool) -> bool {
         for index in 0..self.members.len() {
-            let bits = self.members[index].rescanned(now);
+            let bits = if full { GIT | TREE } else { self.members[index].rescanned(now) };
             let stir = self.inbox.entry(index).or_default();
             stir.bits |= bits;
             stir.stirred = Some(now);
@@ -315,33 +320,27 @@ impl Router {
     }
 }
 
-pub(crate) fn handle(router: &Mutex<Router>, event: notify::Result<notify::Event>) -> bool {
+fn handle(router: &Mutex<Router>, signal: Signal<'_>) -> bool {
     let Ok(mut router) = router.lock() else { return false };
     let now = Instant::now();
-    match event {
-        Ok(event) if matches!(event.kind, EventKind::Access(_)) => false,
-        Ok(event) if event.need_rescan() && event.paths.is_empty() => router.everywhere(now),
-        Ok(event) => {
+    match signal {
+        Signal::Rescan => router.rescan(now, true),
+        Signal::Event(Ok(event)) if matches!(event.kind, EventKind::Access(_)) => false,
+        Signal::Event(Ok(event)) if event.need_rescan() && event.paths.is_empty() => router.everywhere(now),
+        Signal::Event(Ok(event)) => {
             let folder = matches!(event.kind, EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder));
             let rescan = event.need_rescan();
             event.paths.iter().fold(false, |signal, path| router.route(path, folder, rescan, now) | signal)
         }
-        Err(_) => router.everywhere(now),
+        Signal::Event(Err(_)) => router.everywhere(now),
     }
-}
-
-pub(crate) fn outermost(places: &[Place]) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = places.iter().flat_map(|place| std::iter::once(place.root.clone()).chain(place.git.iter().cloned())).collect();
-    all.sort();
-    all.dedup();
-    all.iter().filter(|path| !all.iter().any(|outer| outer != *path && path.starts_with(outer))).cloned().collect()
 }
 
 pub(crate) struct Watching {
     pub(crate) places: Vec<Place>,
     pub(crate) folders: Vec<PathBuf>,
     pub(crate) router: Arc<Mutex<Router>>,
-    _watcher: RecommendedWatcher,
+    _watcher: Lease,
 }
 
 pub(crate) fn watch(places: Vec<Place>, previous: Option<&Watching>) -> Result<(Watching, async_channel::Receiver<()>), String> {
@@ -356,26 +355,20 @@ pub(crate) fn watch(places: Vec<Place>, previous: Option<&Watching>) -> Result<(
     };
     let (send, ready) = async_channel::bounded(1);
     let routing = Arc::clone(&router);
-    let mut watcher = notify::recommended_watcher(move |event| {
-        if handle(&routing, event) {
+    let paths = places.iter().flat_map(|place| std::iter::once(place.root.clone()).chain(place.git.iter().cloned())).collect();
+    let (watcher, folders) = watch::listen(paths, true, move |signal| {
+        if handle(&routing, signal) {
             let _ = send.try_send(());
         }
-    })
-    .map_err(|error| error.to_string())?;
-    let mut folders = Vec::new();
-    let mut adding = watcher.paths_mut();
-    for folder in outermost(&places) {
-        if adding.add(&folder, RecursiveMode::Recursive).is_ok() {
-            folders.push(folder);
-        }
-    }
-    adding.commit().map_err(|error| error.to_string())?;
+    })?;
     Ok((Watching { places, folders, router, _watcher: watcher }, ready))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static NATIVE_WATCH_TESTS: Mutex<()> = Mutex::new(());
 
     fn place(key: &str, root: &str, git: &[&str]) -> Place {
         Place { key: key.into(), root: root.into(), git: git.iter().map(PathBuf::from).collect() }
@@ -590,17 +583,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_outermost_folders_are_watched() {
-        let places = [
-            place("/w/app", "/w/app", &["/w/app/.git"]),
-            place("/w/app/vendor/lib", "/w/app/vendor/lib", &["/w/app/vendor/lib/.git"]),
-            place("/w/review", "/w/review", &["/w/app/.git/worktrees/review", "/w/app/.git"]),
-        ];
-        assert_eq!(outermost(&places), [PathBuf::from("/w/app"), PathBuf::from("/w/review")]);
-    }
-
-    #[test]
     fn builds_in_a_learned_ignored_folder_wake_no_repository_even_when_the_stream_drops_events() {
+        let _isolated = NATIVE_WATCH_TESTS.lock().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(folder.path()).unwrap();
         let places: Vec<Place> = (0..12)
@@ -648,6 +632,7 @@ mod tests {
 
     #[test]
     fn a_watcher_sees_a_file_written_in_a_watched_repository() {
+        let _isolated = NATIVE_WATCH_TESTS.lock().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(folder.path()).unwrap();
         std::fs::create_dir(root.join(".git")).unwrap();

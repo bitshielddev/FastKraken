@@ -15,6 +15,8 @@ type Result<T> = std::result::Result<T, String>;
 pub(crate) const RECENT: usize = 3;
 
 const STATUS: &[&str] = &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--show-stash", "--ignore-submodules=dirty", "-z"];
+const SLOW_COUNT: Duration = Duration::from_millis(300);
+const COUNT_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ask {
@@ -79,6 +81,7 @@ pub(crate) struct Probed {
     pub(crate) processes: usize,
     pub(crate) took: Duration,
     pub(crate) counted: bool,
+    pub(crate) slow_count: Option<bool>,
 }
 
 pub(crate) fn parse(output: &[u8]) -> Result<Summary> {
@@ -255,6 +258,27 @@ fn status(repo: &Repository, untracked: bool, count: bool, deadline: Instant) ->
     unrecorded(&mut command, deadline)
 }
 
+fn measure_count(repo: &Repository, summary: &Summary, took: Duration, deadline: Instant, processes: &mut usize) -> bool {
+    let now = Instant::now();
+    if took < SLOW_COUNT || summary.operation.is_some() || summary.sync.is_none_or(|sync| sync == (0, 0))
+        || now + COUNT_DEADLINE + Duration::from_secs(1) >= deadline || crate::maintenance::has_commit_graph(repo)
+    {
+        return false;
+    }
+    // Time only the revision walk. Slow index or untracked-file reads can also slow down status.
+    let mut command = repo.read_command();
+    command.args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}", "--"]);
+    *processes += 1;
+    let Ok(output) = unrecorded(&mut command, now + COUNT_DEADLINE) else { return false };
+    if now.elapsed() < SLOW_COUNT {
+        return false;
+    }
+    let said = String::from_utf8_lossy(&output);
+    let mut counts = said.split_whitespace().map(|part| part.parse::<usize>().ok());
+    let measured = counts.next().flatten().zip(counts.next().flatten());
+    counts.next().is_none() && measured == summary.sync
+}
+
 pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadline: Instant) -> Result<Probed> {
     let known = before.and_then(|before| before.sync);
     let mut count = ask.count || known.is_none();
@@ -300,7 +324,8 @@ pub(crate) fn run(repo: &Repository, before: Option<&Summary>, ask: Ask, deadlin
     summary.stashed = if summary.stashes > 0 { oldest_stash(repo.common_dir()) } else { None };
     summary.unpublished = unpublished(repo, &summary);
     let counted = count && summary.upstream.is_some();
-    Ok(Probed { summary, processes, took, counted })
+    let slow_count = counted.then(|| measure_count(repo, &summary, took, deadline, &mut processes));
+    Ok(Probed { summary, processes, took, counted, slow_count })
 }
 
 pub(crate) fn entries(repo: &Repository) -> Option<u32> {

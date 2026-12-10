@@ -125,7 +125,7 @@ mod watch;
 mod worktree;
 mod zoom;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -172,6 +172,8 @@ impl Follow {
 struct Tab {
     ui: Ui,
     repo: Option<Repository>,
+    restored_root: Option<PathBuf>,
+    opening_then: Option<tabs::Then>,
     diff: Option<Arc<Diff>>,
     epoch: u64,
     opening_ticket: u64,
@@ -189,7 +191,7 @@ struct Tab {
     queued: Option<Box<dyn FnOnce(&mut Tab, &mut Context<Tab>)>>,
     trail: activity::Trail,
     acting: Option<Action>,
-    watcher: Option<notify::RecommendedWatcher>,
+    watcher: Option<watch::Lease>,
     bench: Option<perf::Run>,
     front: bool,
     stale: Option<bool>,
@@ -203,6 +205,8 @@ impl Tab {
         Self {
             ui: Ui::new(cx),
             repo: None,
+            restored_root: None,
+            opening_then: None,
             diff: None,
             epoch: 0,
             opening_ticket: 0,
@@ -251,14 +255,34 @@ impl Tab {
         self.open_then(path, |_, _| {}, cx);
     }
 
+    fn tab_root(&self) -> Option<&Path> {
+        self.repo.as_ref().map(|repo| repo.root.as_path()).or(self.restored_root.as_deref())
+    }
+
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        if self.ui.opening.is_none() && let Some(root) = self.restored_root.clone() {
+            self.open(root, cx);
+        }
+    }
+
     fn open_then(
         &mut self,
         path: PathBuf,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = tabs::holding(&path, cx.entity_id(), cx) {
-            tabs::ask(cx, tabs::Request::Show(index));
+        if self.ui.opening.is_some() && self.restored_root.as_ref() == Some(&path) {
+            let earlier = self.opening_then.take();
+            self.opening_then = Some(Box::new(move |tab, cx| {
+                if let Some(earlier) = earlier {
+                    earlier(tab, cx);
+                }
+                then(tab, cx);
+            }));
+            return;
+        }
+        if tabs::holding(&path, cx.entity_id(), cx).is_some() {
+            tabs::ask(cx, tabs::Request::Open { path, then: Box::new(then) });
             return;
         }
         if tabs::is_overview(self) {
@@ -281,6 +305,7 @@ impl Tab {
         }
         self.opening_ticket += 1;
         let ticket = self.opening_ticket;
+        self.opening_then = Some(Box::new(then));
         self.ui.opening = Some(path.display().to_string());
         cx.notify();
         let asked = path.clone();
@@ -298,6 +323,8 @@ impl Tab {
                     return;
                 }
                 tab.ui.opening = None;
+                tab.restored_root = None;
+                let then = tab.opening_then.take();
                 let (repo, subscription, configured, fetched) = match result {
                     Ok(opened) => opened,
                     Err(why) => {
@@ -308,11 +335,11 @@ impl Tab {
                     }
                 };
                 let me = cx.entity_id();
-                if let Some(index) = tabs::holding(&repo.root, me, cx) {
+                if tabs::holding(&repo.root, me, cx).is_some() {
                     if std::mem::take(&mut tab.transient) && tab.repo.is_none() {
                         tabs::ask(cx, tabs::Request::Close(me));
                     }
-                    tabs::ask(cx, tabs::Request::Show(index));
+                    tabs::ask(cx, tabs::Request::Open { path: repo.root, then: then.unwrap_or_else(|| Box::new(|_, _| {})) });
                     guide::pass_on(cx);
                     cx.notify();
                     return;
@@ -404,16 +431,18 @@ impl Tab {
                         tab.error(format!("Automatic refresh unavailable: {err}"), cx)
                     }
                 }
-                then(tab, cx);
+                if let Some(then) = then {
+                    then(tab, cx);
+                }
                 cx.notify();
             },
         );
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
-        if self.repo.is_none() {
+        let Some(root) = self.tab_root().map(Path::to_owned) else {
             return;
-        }
+        };
         if !self.can_open() {
             let reason = match self.ui.jobs.refusal() {
                 Some(running) => format!("{running}. Cancel it or let it finish before closing {}.", self.ui.repo),
@@ -423,15 +452,15 @@ impl Tab {
             return;
         }
         autofetch::stop(self);
-        if let Some(repo) = &self.repo {
-            let at = tabs::index_of(cx.entity_id(), cx).unwrap_or(0);
-            tabs::remember_closed(repo.root.clone(), self.name.take(), at, cx);
-        }
+        let at = tabs::index_of(cx.entity_id(), cx).unwrap_or(0);
+        tabs::remember_closed(root, self.name.take(), at, cx);
         self.opening_ticket += 1;
+        self.opening_then = None;
         self.epoch += 1;
         self.watcher = None;
         self.diff = None;
         self.repo = None;
+        self.restored_root = None;
         self.stream = None;
         self.history_park = None;
         self.loading_page = false;

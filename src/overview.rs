@@ -1,7 +1,10 @@
+#[cfg(any(target_os = "macos", test))]
+mod dock;
 pub(crate) mod fetch;
 pub(crate) mod foreground;
 pub(crate) mod hosted;
 pub(crate) mod fingerprint;
+pub(crate) mod notifications;
 pub(crate) mod pace;
 pub(crate) mod probe;
 pub(crate) mod rank;
@@ -75,6 +78,7 @@ pub(crate) struct Record {
     pub(crate) attention: Attention,
     pub(crate) fetch: Option<Arc<fetch::Fetched>>,
     pub(crate) fetching: bool,
+    slow_count: bool,
     hosting: Option<Box<hosted::Observation>>,
     repo: Option<Repository>,
     fingerprint: Option<Fingerprint>,
@@ -110,6 +114,14 @@ impl Record {
 
     pub(crate) fn repository(&self) -> Option<&Repository> {
         self.repo.as_ref()
+    }
+
+    pub(crate) fn network_volume(&self) -> bool {
+        self.repo.as_ref().is_some_and(Repository::network_volume)
+    }
+
+    pub(crate) fn offer_commit_graph(&self) -> bool {
+        self.slow_count && self.summary().is_some_and(|summary| summary.operation.is_none())
     }
 
     pub(crate) fn summary(&self) -> Option<&Summary> {
@@ -163,7 +175,9 @@ impl Record {
 
     pub(crate) fn notes(&self, now: Instant, pace: &Pace) -> Vec<String> {
         let mut notes = Vec::new();
-        if self.listed && !self.live && self.library {
+        if self.network_volume() {
+            notes.push("Network volume: checked periodically because changes from another computer may not send file events.".to_owned());
+        } else if self.listed && !self.live && self.library {
             notes.push("Not watched live: the Library is checked each time it is shown. Add it to a collection to watch it live.".to_owned());
         } else if self.listed && !self.live {
             notes.push(format!(
@@ -237,6 +251,7 @@ struct Known {
     probe: bool,
     untracked: bool,
     failed: bool,
+    slow_count: bool,
 }
 
 #[derive(Default)]
@@ -253,6 +268,7 @@ struct Checked {
     pointing: Option<u64>,
     entries: Option<u32>,
     activity: Option<i64>,
+    slow_count: Option<bool>,
 }
 
 enum Work {
@@ -305,6 +321,9 @@ fn check(path: &Path, known: Known, deadline: Instant, open: impl FnOnce(&Path) 
     checked.fetched = crate::autofetch::fetched_at(&repo);
     checked.filled = fetch::filled(&repo);
     checked.activity = before.activity();
+    if known.slow_count && crate::maintenance::has_commit_graph(&repo) {
+        checked.slow_count = Some(false);
+    }
     let seen = known.fingerprint.as_ref();
     if !known.probe && (known.summary.is_some() || known.failed) && seen == Some(&before) {
         checked.fingerprint = Some(before);
@@ -321,6 +340,7 @@ fn check(path: &Path, known: Known, deadline: Instant, open: impl FnOnce(&Path) 
         Ok(probed) => {
             checked.processes += probed.processes;
             checked.took = Some(probed.took);
+            checked.slow_count = probed.slow_count.or(checked.slow_count);
             checked.untracked = known.untracked;
             checked.entries = probe::entries(&repo);
             let upstream = probed.summary.upstream.as_deref();
@@ -441,11 +461,15 @@ impl Cache {
         self.list(paths, live, now, pace)
     }
 
+    fn same_listing(&self, paths: &[PathBuf], live: usize) -> bool {
+        paths == self.members && live == self.boundary && self.listed == self.showing
+    }
+
     fn list(&mut self, paths: Vec<PathBuf>, live: usize, now: Instant, pace: &Pace) -> bool {
-        let limit = live.min(LIVE);
-        if paths == self.members && limit == self.live && live == self.boundary && self.listed == self.showing {
+        if self.same_listing(&paths, live) {
             return false;
         }
+        let limit = live.min(LIVE);
         let before: Vec<PathBuf> = self.members.iter().take(self.live).cloned().collect();
         let listed: HashSet<PathBuf> = self.members.iter().cloned().collect();
         let watched: HashSet<&PathBuf> = before.iter().collect();
@@ -604,6 +628,16 @@ impl Cache {
         }
     }
 
+    fn see_foreground(&mut self, active: bool) -> bool {
+        if active && let Some(record) = self.foreground.as_ref().and_then(|path| self.records.get_mut(path))
+            && record.listed && record.attention.unseen()
+        {
+            record.attention.look();
+            return true;
+        }
+        false
+    }
+
     fn want(&mut self, path: &Path, mut work: u8) {
         if self.foreground.as_deref() == Some(path) {
             work &= ASK;
@@ -707,6 +741,7 @@ impl Cache {
                 probe: std::mem::take(&mut record.probe) || record.health.trial(),
                 untracked: record.health.untracked(now, pace) || (record.urgent && !record.health.trial()),
                 failed: record.failures > 0,
+                slow_count: record.slow_count,
             };
             record.urgent = false;
             Work::Check(known)
@@ -774,6 +809,12 @@ impl Cache {
         if let Some(record) = self.records.get_mut(path) {
             record.seen = Some(showing);
             record.checks += u32::from(counted);
+            record.slow_count = checked.slow_count.unwrap_or_else(|| {
+                record.slow_count && checked.repo.is_some() && checked.state.as_ref().is_none_or(|state| match (record.summary(), state) {
+                    (Some(before), State::Ready(after)) => before.head == after.head && before.upstream == after.upstream && before.sync == after.sync,
+                    _ => false,
+                })
+            });
             record.repo = checked.repo;
             let refs_changed = record.fingerprint.as_ref().zip(checked.fingerprint.as_ref())
                 .is_some_and(|(before, after)| !before.same_hosting_refs(after));
@@ -899,6 +940,9 @@ impl Cache {
             .take(self.live)
             .filter_map(|path| {
                 let repo = self.records.get(path)?.repo.as_ref()?;
+                if repo.network_volume() {
+                    return None;
+                }
                 let mut git = vec![repo.git_dir().to_owned(), repo.common_dir().to_owned()];
                 git.dedup();
                 Some(watcher::Place { key: path.clone(), root: repo.root.clone(), git })
@@ -906,6 +950,12 @@ impl Cache {
             .collect();
         places.sort_by(|one, other| one.key.cmp(&other.key));
         places
+    }
+
+    fn foreground_check_due(&self, record: &Record, pace: &Pace, active: bool) -> Option<Instant> {
+        let periodic = record.probed.filter(|_| record.network_volume()).map(|at| at + pace.sweep(active));
+        let due = record.confirming(pace).into_iter().chain(periodic).min()?;
+        Some(self.recheck_foreground.map_or(due, |retry| retry.max(due)))
     }
 
     fn due(&self, path: &Path, record: &Record, now: Instant, pace: &Pace, active: bool) -> Option<Instant> {
@@ -922,7 +972,7 @@ impl Cache {
         }
         due.extend(record.attention.seen_at(pace.glimpse));
         if self.foreground.as_deref() == Some(path) {
-            due.extend(record.confirming(pace).map(|at| self.recheck_foreground.map_or(at, |retry| retry.max(at))));
+            due.extend(self.foreground_check_due(record, pace, active));
             return due.into_iter().min();
         }
         if let (Some(first), Some(last)) = (record.first, record.last)
@@ -1278,6 +1328,8 @@ pub(crate) fn model(cx: &mut App) -> Entity<Overview> {
         return shared.0.clone();
     }
     let model = cx.new(|_| Overview::default());
+    #[cfg(all(target_os = "macos", not(test)))]
+    dock::watch(cx, &model);
     cx.set_global(Shared(model.clone()));
     model
 }
@@ -1335,6 +1387,7 @@ pub(crate) fn report(repo: &Repository, observed: foreground::Observed, cx: &mut
         }
         overview.cache.set_foreground(Some(&repo.root));
         overview.cache.report(repo, observed, Instant::now());
+        overview.cache.see_foreground(overview.active);
         overview.remember(cx);
         overview.settle();
         overview.arm(cx);
@@ -1406,10 +1459,14 @@ pub(crate) fn covers_hosting(repo: &Repository, cx: &App) -> bool {
 
 pub(crate) fn listing(paths: Vec<PathBuf>, live: usize, cx: &mut App) {
     let model = model(cx);
-    model.update(cx, |overview, _| {
+    model.update(cx, |overview, cx| {
+        if overview.cache.same_listing(&paths, live) {
+            return;
+        }
         if overview.cache.list(paths, live, Instant::now(), &overview.pace) {
             overview.rewatch.get_or_insert(Instant::now());
         }
+        cx.notify();
     });
     later(&model, cx);
 }
@@ -1478,6 +1535,18 @@ pub(crate) fn force(paths: Vec<PathBuf>, cx: &mut App) {
         cx.notify();
     });
     later(&model, cx);
+}
+
+pub(crate) fn commit_graph_written(common: &Path, cx: &mut App) {
+    let Some(model) = shared(cx) else { return };
+    model.update(cx, |overview, cx| {
+        for record in overview.cache.records.values_mut() {
+            if record.slow_count && record.repo.as_ref().is_some_and(|repo| repo.common_dir() == common) {
+                record.slow_count = false;
+            }
+        }
+        cx.notify();
+    });
 }
 
 pub(crate) fn refresh(path: &Path, cx: &mut App) {
@@ -1576,6 +1645,7 @@ pub(crate) fn report_fetch(path: &Path, result: Result<(), String>, cx: &mut App
             (trouble, _) => trouble,
         });
         overview.cache.note_fetch(&common, result, Instant::now(), crate::view::now());
+        overview.cache.see_foreground(overview.active);
         overview.remember(cx);
         cx.notify();
     });
@@ -1685,6 +1755,7 @@ impl Overview {
 
     fn stop(&mut self) {
         self.cache.stop(Instant::now());
+        notifications::clear();
         self.watching = None;
         self.listening = None;
         self.timer = None;
@@ -1723,6 +1794,7 @@ impl Overview {
             return;
         }
         if woke {
+            notifications::clear();
             self.cache.sweep(Instant::now());
         }
         self.pump(cx);
@@ -1740,6 +1812,9 @@ impl Overview {
         }
         self.held = None;
         self.cache.set_foreground(crate::tabs::foreground_root(cx));
+        if self.cache.see_foreground(self.active) {
+            cx.notify();
+        }
         if self.rewatch.is_some_and(|at| at <= now) {
             self.rebuild(cx);
         }
@@ -1818,8 +1893,11 @@ impl Overview {
     fn hosting_landed(&mut self, found: Vec<(PathBuf, hosted::Observation)>, cx: &mut Context<Self>) {
         let now = Instant::now();
         let wall = crate::view::now();
-        let toasts = crate::settings::peek(cx, |settings| settings.overview_checks_notices);
+        let (toasts, alerts) = crate::settings::peek(cx, |settings| {
+            (settings.overview_checks_notices, settings.overview_system_alerts)
+        });
         let showing_overview = crate::tabs::strip(cx).is_some_and(|strip| strip.front == 0 && crate::tabs::pinned(cx));
+        let mut alert_items = Vec::new();
         for (path, found) in found {
             let Some(record) = self.cache.records.get_mut(&path).filter(|record| record.listed && !record.library) else { continue };
             if record.summary().is_none_or(|summary| hosting_branch(summary) != found.branch.as_deref() || summary.upstream != found.upstream)
@@ -1840,17 +1918,26 @@ impl Overview {
             let failed = found.checks().is_some_and(|checks| checks.state == crate::github::RunState::Failed);
             if failed && let Some(sha) = found.sha() {
                 let first = self.cache.hosting.first_failure(&path, sha);
-                if first && toasts && self.active && !showing_overview && crate::tabs::foreground_root(cx) != Some(path.as_path()) {
+                let toast = toasts && self.active && !showing_overview && crate::tabs::foreground_root(cx) != Some(path.as_path());
+                let alert = alerts && !self.active;
+                if first && (toast || alert) {
                     let name = crate::settings::memory(cx).and_then(|memory| memory.name_of(&path))
                         .map(str::to_owned).unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                    let notice = crate::notice::Notice::new(crate::view::Tone::Error, format!("Checks failed in {name}"), found.checks_text().unwrap_or_default());
-                    crate::tabs::ask(cx, crate::tabs::Request::Tell(notice));
+                    let detail = found.checks_text().unwrap_or_default();
+                    if toast {
+                        let notice = crate::notice::Notice::new(crate::view::Tone::Error, format!("Checks failed in {name}"), detail);
+                        crate::tabs::ask(cx, crate::tabs::Request::Tell(notice));
+                    } else {
+                        alert_items.push((name, detail));
+                    }
                 }
             }
             record.hosting = Some(Box::new(found));
             let verdict = record.verdict(&path, false, wall);
             record.attention.observe(verdict.as_ref(), now);
         }
+        notifications::post(&alert_items);
+        self.cache.see_foreground(self.active);
         let running = self.cache.records.values().any(|record| record.hosted().is_some_and(|row| {
             !row.stale(wall) && row.checks().is_some_and(|checks| checks.state == crate::github::RunState::Running)
         }));
@@ -2046,11 +2133,12 @@ impl Overview {
         let pace = self.pace;
         self.cache.tick(now, &pace, self.active, &open);
         if let Some(path) = self.cache.foreground.as_deref()
-            && self.cache.recheck_foreground.is_none_or(|retry| retry <= now)
-            && self.cache.record(path).and_then(|record| record.confirming(&pace)).is_some_and(|at| at <= now)
+            && let Some(record) = self.cache.record(path)
+            && self.cache.foreground_check_due(record, &pace, self.active).is_some_and(|at| at <= now)
         {
             crate::tabs::ask(cx, crate::tabs::Request::CheckForeground(path.to_owned()));
-            self.cache.recheck_foreground = Some(now + pace.sweep);
+            let retry = if record.network_volume() { pace.sweep(self.active) } else { pace.sweep };
+            self.cache.recheck_foreground = Some(now + retry);
         }
         self.pump(cx);
         cx.notify();
@@ -2361,6 +2449,29 @@ mod tests {
     }
 
     #[test]
+    fn a_network_foreground_repository_uses_its_tab_for_periodic_checks() {
+        let fixture = Fixture::new();
+        let repo = fixture.repo.clone().test_network_volume();
+        let path = &repo.root;
+        let now = Instant::now();
+        let pace = Pace::default();
+        let mut cache = shown(now);
+        cache.list(vec![path.clone()], 1, now, &pace);
+        cache.set_foreground(Some(path));
+        let summary = summary();
+        let fingerprint = Fingerprint::read(&repo, summary.upstream.as_deref());
+        cache.report(&repo, foreground::Observed { summary, fingerprint, started: now }, now);
+
+        let record = cache.record(path).unwrap();
+        assert!(cache.places().is_empty());
+        assert!(record.notes(now, &pace)[0].starts_with("Network volume"));
+        assert_eq!(cache.foreground_check_due(record, &pace, true), Some(now + pace.sweep));
+        assert_eq!(cache.foreground_check_due(record, &pace, false), Some(now + pace.idle_sweep));
+        cache.tick(now + pace.sweep, &pace, true, std::slice::from_ref(path));
+        assert!(cache.next(now + pace.sweep, &pace).is_none());
+    }
+
+    #[test]
     fn collections_are_live_and_the_library_after_them_is_only_listed_and_glanced_at() {
         let mut cache = shown(Instant::now());
         let all = paths(&["/a", "/b", "/c", "/d"]);
@@ -2519,6 +2630,7 @@ mod tests {
             probe,
             untracked: true,
             failed: record.is_some_and(|record| record.failures > 0),
+            slow_count: record.is_some_and(|record| record.slow_count),
         }
     }
 
@@ -2601,7 +2713,7 @@ mod tests {
             _ => None,
         }), Some("trunk".to_owned()));
         fs::remove_dir_all(inner.join(".git")).unwrap();
-        let stale = Known { repo, fingerprint: first.fingerprint, summary: None, pointing: None, probe: false, untracked: true, failed: false };
+        let stale = Known { repo, fingerprint: first.fingerprint, summary: None, pointing: None, probe: false, untracked: true, failed: false, slow_count: false };
         let after = check(&inner, stale, soon(), open);
         assert_eq!(after.processes, 1);
         assert!(matches!(after.state, Some(State::Unopenable(ref error)) if error.contains("not a repository of its own")), "{:?}", after.state);

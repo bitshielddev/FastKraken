@@ -362,6 +362,7 @@ pub(crate) enum Action {
     Reveal(PathBuf),
     SignIn(PathBuf),
     OpenChecks(PathBuf),
+    CommitGraph(PathBuf),
     Features(features_view::Action),
 }
 
@@ -1105,6 +1106,7 @@ pub(crate) enum Ask {
     Close { kind: Kind, left: usize },
     Switch { paths: Vec<PathBuf>, branches: BTreeMap<String, usize> },
     Review(bulk_view::Review),
+    CommitGraph { path: PathBuf, expected: [(u64, u64); 3] },
 }
 
 pub(crate) fn length(text: &str, _: &Ui) -> Option<String> {
@@ -1139,6 +1141,9 @@ pub(crate) fn describe(ask: &Ask, _: &Ui) -> Spec {
         }
         Ask::Switch { paths, branches } => bulk_view::describe_switch(paths, branches),
         Ask::Review(review) => bulk_view::describe(review),
+        Ask::CommitGraph { path, .. } => Spec::new(format!("Write a commit graph for {}?", folder_name(path)), "Write commit graph")
+            .line(path.display().to_string())
+            .line("Git will store a graph in the repository’s metadata to speed up ahead and behind counts."),
         Ask::Close { kind, left } => Spec::new("Close the Overview?", "Stop and close")
             .line(format!(
                 "{} {} is still under way. Closing the Overview stops the ones not started yet; any already running finish.",
@@ -1172,6 +1177,13 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
         }
         Ask::Switch { paths, .. } => bulk_view::switch(tab, paths, answer.text, cx),
         Ask::Review(review) => bulk_view::start(tab, review, answer, cx),
+        Ask::CommitGraph { path, expected } => {
+            if tab.ui.repos.running() {
+                tab.refuse(BUSY.to_owned(), cx);
+            } else if !tabs::open_elsewhere(path, move |tab, cx| crate::maintenance::start_commit_graph(tab, expected, cx), cx) {
+                tab.refuse("Open the repository in FastKraken to write the commit graph.".to_owned(), cx);
+            }
+        }
         Ask::Close { .. } => {
             if let Some(batch) = tab.ui.repos.batch.as_mut() {
                 batch.stop();
@@ -1440,6 +1452,15 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Rename(path) => {
             let current = settings::memory(cx).and_then(|memory| memory.name_of(&path)).unwrap_or_default().to_owned();
             prompt::ask(&mut tab.ui, prompt::Kind::Repos(Ask::Display { path, current }), cx);
+        }
+        Action::CommitGraph(path) => {
+            if tab.ui.repos.running() {
+                return tab.refuse(BUSY.to_owned(), cx);
+            }
+            let Some(expected) = commit_graph_candidate(&path, cx) else {
+                return tab.refuse("This repository no longer needs a commit graph.".to_owned(), cx);
+            };
+            prompt::ask(&mut tab.ui, prompt::Kind::Repos(Ask::CommitGraph { path, expected }), cx);
         }
         Action::OpenRepository(path) => {
             tab.ui.repos.focus = Some(path.clone());
@@ -2336,6 +2357,13 @@ pub(crate) fn key(tab: &mut Tab, action: crate::navigate::Action, window: &mut W
     cx.notify();
 }
 
+fn commit_graph_candidate(path: &Path, cx: &App) -> Option<[(u64, u64); 3]> {
+    let model = overview::shared(cx)?;
+    let record = model.read(cx).cache().record(path)?;
+    let repo = record.repository()?;
+    record.offer_commit_graph().then(|| repo.opened_identity())
+}
+
 pub(crate) fn row_menu(ui: &Ui, path: &Path, cx: &App) -> Vec<crate::commands::Entry> {
     use crate::commands::Entry;
     let Some(memory) = settings::memory(cx).filter(|_| managing(ui)) else { return Vec::new() };
@@ -2399,6 +2427,9 @@ pub(crate) fn row_menu(ui: &Ui, path: &Path, cx: &App) -> Vec<crate::commands::E
     let (title, icon) = if row.favourite { ("Remove from favourites", "star-filled") } else { ("Add to favourites", "star") };
     entries.push(entry("overview.row-favourite", title.to_owned(), Some(icon), Group::Manage, act(Action::Favourite(path.to_owned(), !row.favourite)), None));
     entries.push(entry("overview.row-display-name", "Set display name…".to_owned(), Some("pencil"), Group::Manage, act(Action::Rename(path.to_owned())), None));
+    if !many && !row.missing && commit_graph_candidate(path, cx).is_some() {
+        entries.push(entry("overview.row-commit-graph", "Write commit graph…".to_owned(), Some("list-tree"), Group::Manage, act(Action::CommitGraph(path.to_owned())), busy));
+    }
     let collection = shown_collection(ui, memory);
     if let Some(collection) = collection {
         let kept = collection.keeps(path);

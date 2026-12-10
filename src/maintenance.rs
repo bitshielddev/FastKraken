@@ -143,6 +143,28 @@ pub(crate) fn tidy(repo: &Repository) -> Result<(Stored, Stored), String> {
     Ok((before, stored(repo)?))
 }
 
+pub(crate) fn has_commit_graph(repo: &Repository) -> bool {
+    let info = repo.common_dir().join("objects/info");
+    info.join("commit-graph").is_file() || info.join("commit-graphs/commit-graph-chain").is_file()
+}
+
+fn write_commit_graph(repo: &Repository, expected: [(u64, u64); 3]) -> Result<bool, String> {
+    let current = Repository::open(&repo.root)?;
+    if current.opened_identity() != expected {
+        return Err("This repository changed since the review. Open it again before writing a commit graph.".into());
+    }
+    current.expect_no_operation()?;
+    if has_commit_graph(&current) {
+        return Ok(false);
+    }
+    checked(current.command().args(["commit-graph", "write", "--reachable"]))
+        .map_err(|error| format!("Git could not write a commit graph — {error}"))?;
+    if !has_commit_graph(&current) {
+        return Err("Git finished without creating a commit graph.".into());
+    }
+    Ok(true)
+}
+
 fn objects(count: u64) -> String {
     match count {
         1 => "1 object".to_owned(),
@@ -222,7 +244,7 @@ fn job<R: Send + 'static>(
     tab: &mut Tab,
     progress: &'static str,
     work: impl FnOnce(&Repository) -> Result<R, String> + Send + 'static,
-    done: impl FnOnce(R) -> Notice + 'static,
+    done: impl FnOnce(R, &mut Context<Tab>) -> Notice + 'static,
     cx: &mut Context<Tab>,
 ) {
     let Some(repo) = tab.repo.clone() else { return };
@@ -246,7 +268,7 @@ fn job<R: Send + 'static>(
                 tab.ui.jobs.end_write();
             }
             let notice = match result {
-                Ok(value) => done(value),
+                Ok(value) => done(value, cx),
                 Err(error) => Notice::from_text(Tone::Error, &error),
             };
             tab.ui.notices.finish(spinner, notice);
@@ -256,17 +278,30 @@ fn job<R: Send + 'static>(
     );
 }
 
+pub(crate) fn start_commit_graph(tab: &mut Tab, expected: [(u64, u64); 3], cx: &mut Context<Tab>) {
+    let Some(repo) = tab.repo.as_ref() else { return };
+    if crate::tabs::repository_held(&repo.root, Some(repo.common_dir()), cx) {
+        return tab.refuse("Wait for the current operation to finish".to_owned(), cx);
+    }
+    let common = repo.common_dir().to_owned();
+    job(tab, "Writing the commit graph…", move |repo| write_commit_graph(repo, expected), move |written, cx| {
+        crate::overview::commit_graph_written(&common, cx);
+        let title = if written { "Commit graph written" } else { "The repository already has a commit graph" };
+        Notice::new(Tone::Success, title, "Git can use the graph to speed up commit history walks.")
+    }, cx);
+}
+
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: &mut Context<Tab>) {
     if tab.repo.is_none() {
         return;
     }
     match action {
-        Action::Check => job(tab, CHECKING, check, |(health, store)| checked_notice(&health, store), cx),
+        Action::Check => job(tab, CHECKING, check, |(health, store), _| checked_notice(&health, store), cx),
         Action::Tidy => {
             if let Some(reason) = operating(&tab.ui) {
                 return tab.refuse(reason, cx);
             }
-            job(tab, TIDYING, tidy, |(before, after)| tidied_notice(before, after), cx)
+            job(tab, TIDYING, tidy, |(before, after), _| tidied_notice(before, after), cx)
         }
     }
 }
@@ -294,6 +329,27 @@ mod tests {
         fs::write(f.dir.join("trail.txt"), text).unwrap();
         f.git(&["add", "trail.txt"]);
         f.git(&["commit", "-qm", message]);
+    }
+
+    #[test]
+    fn writing_a_commit_graph_respects_the_reviewed_identity_and_preserves_the_worktree() {
+        let f = Fixture::new();
+        committed(&f, "first version\n", "Start the trail");
+        committed(&f, "second version\n", "Extend the trail");
+        fs::write(f.dir.join("trail.txt"), "staged version\n").unwrap();
+        f.git(&["add", "trail.txt"]);
+        fs::write(f.dir.join("trail.txt"), "unstaged version\n").unwrap();
+        let before = picture(&f);
+        assert!(!has_commit_graph(&f.repo));
+        assert!(write_commit_graph(&f.repo, [(0, 0); 3]).is_err());
+        assert!(!has_commit_graph(&f.repo));
+
+        let expected = f.repo.opened_identity();
+        assert!(write_commit_graph(&f.repo, expected).unwrap());
+        assert!(has_commit_graph(&f.repo));
+        f.git(&["commit-graph", "verify"]);
+        assert!(!write_commit_graph(&f.repo, expected).unwrap());
+        assert_eq!(picture(&f), before);
     }
 
     #[test]
