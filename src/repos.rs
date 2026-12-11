@@ -33,6 +33,7 @@ pub(crate) mod activity;
 pub(crate) mod features;
 pub(crate) mod features_view;
 pub(crate) mod panel;
+pub(crate) mod peek;
 pub(crate) mod table;
 
 pub(crate) use table::Show;
@@ -364,6 +365,9 @@ pub(crate) enum Action {
     OpenChecks(PathBuf),
     CommitGraph(PathBuf),
     Features(features_view::Action),
+    Resize(table::Edge, f32),
+    File(peek::Peek),
+    MoreFiles(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -549,6 +553,8 @@ pub(crate) struct State {
     reading: Option<(u64, panel::Mark)>,
     latest: Arc<AtomicU64>,
     drawn: Cell<table::Layout>,
+    peek: peek::State,
+    expanded: Option<PathBuf>,
 }
 
 impl State {
@@ -590,6 +596,8 @@ impl State {
             reading: None,
             latest: Arc::default(),
             drawn: Cell::new(table::Layout::default()),
+            peek: peek::State::default(),
+            expanded: None,
         }
     }
 
@@ -826,6 +834,9 @@ pub(crate) fn brought(tab: &mut Tab, cx: &mut Context<Tab>) {
 
 pub(crate) fn set_segment(tab: &mut Tab, segment: Segment, cx: &mut Context<Tab>) {
     tab.ui.repos.segment = if matches!(tab.ui.repos.page, Page::Collection(_)) { segment } else { Segment::Repositories };
+    if tab.ui.repos.segment != Segment::Repositories {
+        peek::close(tab);
+    }
     show_segment(tab, cx);
     cx.notify();
 }
@@ -1214,6 +1225,8 @@ pub(crate) fn begin(tab: &mut Tab, page: Option<Page>, cx: &mut Context<Tab>) {
 }
 
 pub(crate) fn end(tab: &mut Tab) {
+    peek::close(tab);
+    tab.ui.repos.expanded = None;
     activity::hide(tab);
     features_view::hide(tab);
     let state = &mut tab.ui.repos;
@@ -1395,6 +1408,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         }
         Action::Showing(show) => {
+            peek::close(tab);
             tab.ui.repos.show = show;
             tab.ui.repos.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -1449,6 +1463,19 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 }
             }
         }
+        Action::Resize(edge, x) => {
+            let width = crate::theme::unzoomed(window.viewport_size().width);
+            let layout = table::layout(width, table::chosen(cx));
+            let sides = layout.sides().dragged(edge, width, layout.sidebar, x);
+            if sides != layout.sides() {
+                Memory::update(cx, |memory| memory.overview_sides = Some(sides));
+            }
+        }
+        Action::File(file) => {
+            peek::open(tab, file, cx);
+            view::focus(&tab.ui, window);
+        }
+        Action::MoreFiles(path) => tab.ui.repos.expanded = Some(path),
         Action::Rename(path) => {
             let current = settings::memory(cx).and_then(|memory| memory.name_of(&path)).unwrap_or_default().to_owned();
             prompt::ask(&mut tab.ui, prompt::Kind::Repos(Ask::Display { path, current }), cx);
@@ -1546,6 +1573,10 @@ fn set_page(tab: &mut Tab, page: Page, cx: &mut Context<Tab>) {
         }
         page => page,
     };
+    if tab.ui.repos.page != page {
+        peek::close(tab);
+        tab.ui.repos.expanded = None;
+    }
     let state = &mut tab.ui.repos;
     if state.page != page || state.since.is_none() {
         state.page = page;
@@ -2088,11 +2119,12 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     )
 }
 
-pub(crate) fn page<T: Desk>(app: &T, window: f32, cx: &mut Context<T>) -> Div {
+pub(crate) fn page<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> Div {
+    let width = crate::theme::unzoomed(window.viewport_size().width);
     match app.ui().repos.segment {
-        Segment::Repositories => table::page(app, window, cx),
-        Segment::Features => features_view::page(app, window, cx),
-        Segment::Activity => activity::page(app, window, cx),
+        Segment::Repositories => table::page(app, width, window, cx),
+        Segment::Features => features_view::page(app, width, cx),
+        Segment::Activity => activity::page(app, width, cx),
     }
 }
 
@@ -2321,6 +2353,10 @@ pub(crate) fn key(tab: &mut Tab, action: crate::navigate::Action, window: &mut W
         return;
     }
     use crate::navigate::{Action as Nav, Move};
+    if peek::showing(&tab.ui) {
+        peek::key(tab, action, window, cx);
+        return;
+    }
     if action == Nav::Choose {
         dispatch(tab, Action::OpenFocused, window, cx);
         return;

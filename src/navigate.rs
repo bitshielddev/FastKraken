@@ -296,7 +296,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     }
 }
 
-fn scroll_patch(ui: &view::Ui, action: Action) {
+pub(crate) fn scroll_patch(ui: &view::Ui, action: Action) {
     let state = ui.diff_scroll.0.borrow();
     let handle = &state.base_handle;
     let height = handle.bounds().size.height;

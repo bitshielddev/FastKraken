@@ -537,8 +537,14 @@ pub(crate) fn working_root(repo: &Repository, selection: &Selection) -> Option<P
 }
 
 pub(crate) fn run(tab: &mut Tab, requests: Vec<Request>, cx: &mut Context<Tab>) {
+    match tab.repo.clone() {
+        Some(repo) => run_in(tab, repo, requests, cx),
+        None => tab.ui.syntax.stop(),
+    }
+}
+
+pub(crate) fn run_in(tab: &mut Tab, repo: Repository, requests: Vec<Request>, cx: &mut Context<Tab>) {
     tab.ui.syntax.stop();
-    let Some(repo) = tab.repo.clone() else { return };
     if requests.is_empty() {
         return;
     }
@@ -567,6 +573,10 @@ pub(crate) fn run(tab: &mut Tab, requests: Vec<Request>, cx: &mut Context<Tab>) 
 }
 
 pub(crate) fn start(tab: &mut Tab, cx: &mut Context<Tab>) {
+    if crate::repos::peek::showing(&tab.ui) {
+        crate::repos::peek::reload(tab, cx);
+        return;
+    }
     let (Some(repo), Some(selection)) = (tab.repo.clone(), tab.ui.selection.clone()) else { return };
     let working = if tab.ui.diff.file.is_some() {
         crate::file_view::working_root(&tab.ui.diff, &repo.root)

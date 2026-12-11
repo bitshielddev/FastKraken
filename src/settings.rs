@@ -214,6 +214,8 @@ pub(crate) struct Memory {
     pub(crate) collections: Vec<crate::collections::Collection>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) overview: Option<Pinned>,
+    #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) overview_sides: Option<crate::repos::table::Sides>,
     #[serde(deserialize_with = "storage::lenient_list")]
     pub(crate) fetched: Vec<crate::overview::fetch::Fetched>,
     #[serde(deserialize_with = "storage::lenient_list")]
@@ -568,6 +570,7 @@ fn read(dir: &Path) -> (Settings, Memory, Option<String>) {
     settings.graph_columns = settings.graph_columns.sanitized();
     let (mut memory, second) = storage::load_or_set_aside::<Memory>(dir, MEMORY);
     memory.columns = memory.columns.map(ColumnWidths::sanitized);
+    memory.overview_sides = memory.overview_sides.map(crate::repos::table::Sides::sanitized);
     memory.collections = crate::collections::sanitized(std::mem::take(&mut memory.collections));
     let notice = match (first, second) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
@@ -822,6 +825,7 @@ mod tests {
             overview: Some(Pinned {
                 shown: "collection".into(), collection: Some(7), front: true, segment: crate::repos::Segment::Activity,
             }),
+            overview_sides: Some(crate::repos::table::Sides { sidebar: 260., panel: 520. }),
             fetched: vec![crate::overview::fetch::Fetched {
                 dir: b"/tmp/Cedar/.git".to_vec(),
                 at: Some(1_795_000_100),

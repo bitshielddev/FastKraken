@@ -15,10 +15,12 @@ use crate::{
     view::{self, Desk, Ui},
 };
 use crate::theme::px;
+use crate::theme::unzoomed;
 use gpui::{
-    App, Context, Div, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, Stateful, Window, div, prelude::*, rgb,
-    uniform_list,
+    App, Context, CursorStyle, Div, DragMoveEvent, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, Stateful,
+    Window, div, prelude::*, rgb, uniform_list,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
@@ -31,6 +33,12 @@ pub(crate) const ROW: f32 = 28.;
 pub(crate) const SIDEBAR: f32 = 220.;
 pub(crate) const PANEL: f32 = 340.;
 pub(crate) const PANEL_NARROW: f32 = 300.;
+pub(crate) const SIDEBAR_MIN: f32 = 170.;
+pub(crate) const SIDEBAR_MAX: f32 = 420.;
+pub(crate) const PANEL_MIN: f32 = 260.;
+pub(crate) const PANEL_MAX: f32 = 800.;
+pub(crate) const TABLE_MIN: f32 = 480.;
+const HANDLE: f32 = 6.;
 pub(crate) const WIDE: f32 = 1300.;
 pub(crate) const ROOMY: f32 = 1100.;
 pub(crate) const SETTLE: Duration = Duration::from_secs(10);
@@ -100,9 +108,75 @@ impl Show {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edge {
+    Sidebar,
+    Panel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Sides {
+    pub(crate) sidebar: f32,
+    pub(crate) panel: f32,
+}
+
+impl Default for Sides {
+    fn default() -> Self {
+        Self { sidebar: SIDEBAR, panel: PANEL }
+    }
+}
+
+impl Sides {
+    fn standard(window: f32) -> Self {
+        Self { sidebar: SIDEBAR, panel: if window >= WIDE { PANEL } else { PANEL_NARROW } }
+    }
+
+    pub(crate) fn sanitized(self) -> Self {
+        let clamp = |value: f32, least: f32, most: f32, default: f32| if value.is_finite() { value.clamp(least, most) } else { default };
+        Self { sidebar: clamp(self.sidebar, SIDEBAR_MIN, SIDEBAR_MAX, SIDEBAR), panel: clamp(self.panel, PANEL_MIN, PANEL_MAX, PANEL) }
+    }
+
+    fn fit(self, window: f32, sidebar: bool) -> Self {
+        let (side, least) = if sidebar { (self.sidebar, SIDEBAR_MIN) } else { (0., 0.) };
+        let extra = side - least + self.panel - PANEL_MIN;
+        let available = (window - TABLE_MIN - least - PANEL_MIN).max(0.);
+        if extra <= available {
+            return self;
+        }
+        let scale = available / extra;
+        Self {
+            sidebar: if sidebar { SIDEBAR_MIN + (self.sidebar - SIDEBAR_MIN) * scale } else { self.sidebar },
+            panel: PANEL_MIN + (self.panel - PANEL_MIN) * scale,
+        }
+    }
+
+    pub(crate) fn dragged(self, edge: Edge, window: f32, sidebar: bool, x: f32) -> Self {
+        let mut sides = self.fit(window, sidebar);
+        let side = if sidebar { sides.sidebar } else { 0. };
+        match edge {
+            Edge::Sidebar => {
+                let most = (window - TABLE_MIN - sides.panel).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                sides.sidebar = x.clamp(SIDEBAR_MIN, most);
+            }
+            Edge::Panel => {
+                let most = (window - TABLE_MIN - side).clamp(PANEL_MIN, PANEL_MAX);
+                sides.panel = (window - x).clamp(PANEL_MIN, most);
+            }
+        }
+        sides
+    }
+}
+
+pub(crate) fn chosen(cx: &App) -> Option<Sides> {
+    settings::memory(cx).and_then(|memory| memory.overview_sides)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Layout {
+    pub(crate) window: f32,
     pub(crate) sidebar: bool,
+    pub(crate) side: f32,
     pub(crate) panel: f32,
     pub(crate) table: f32,
     pub(crate) request: bool,
@@ -110,11 +184,56 @@ pub(crate) struct Layout {
     pub(crate) fetched: bool,
 }
 
-pub(crate) fn layout(window: f32) -> Layout {
+impl Layout {
+    pub(crate) fn sides(&self) -> Sides {
+        Sides { sidebar: self.side, panel: self.panel }
+    }
+}
+
+pub(crate) fn layout(window: f32, chosen: Option<Sides>) -> Layout {
     let sidebar = window >= ROOMY;
-    let panel = if window >= WIDE { PANEL } else { PANEL_NARROW };
-    let table = (window - panel - if sidebar { SIDEBAR } else { 0. }).max(0.);
-    Layout { sidebar, panel, table, request: table >= 960., last: table >= 800., fetched: table >= 880. }
+    let sides = chosen.unwrap_or_else(|| Sides::standard(window)).fit(window, sidebar);
+    let table = (window - sides.panel - if sidebar { sides.sidebar } else { 0. }).max(0.);
+    Layout {
+        window,
+        sidebar,
+        side: sides.sidebar,
+        panel: sides.panel,
+        table,
+        request: table >= 960.,
+        last: table >= 800.,
+        fetched: table >= 880.,
+    }
+}
+
+fn handle(edge: Edge, at: f32) -> Stateful<Div> {
+    let placed = div()
+        .id(match edge {
+            Edge::Sidebar => "overview-sidebar-divider",
+            Edge::Panel => "overview-panel-divider",
+        })
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(HANDLE))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .hover(|style| style.bg(rgb(palette().line_strong)))
+        .on_drag(edge, |_, _, _, cx| cx.new(|_| view::DividerDrag));
+    match edge {
+        Edge::Sidebar => placed.left(px(at - HANDLE / 2.)),
+        Edge::Panel => placed.right(px(at + crate::scrollbar::INSET - HANDLE)),
+    }
+}
+
+fn resizable<T: Desk>(frame: Div, layout: &Layout, panel: bool, cx: &mut Context<T>) -> Div {
+    frame
+        .relative()
+        .when(layout.sidebar, |d| d.child(handle(Edge::Sidebar, layout.side)))
+        .when(panel, |d| d.child(handle(Edge::Panel, layout.panel)))
+        .on_drag_move(cx.listener(|app, event: &DragMoveEvent<Edge>, window, cx| {
+            let edge = *event.drag(cx);
+            app.dispatch(view::Action::Repos(Action::Resize(edge, unzoomed(event.event.position.x))), window, cx);
+        }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -557,24 +676,29 @@ pub(crate) fn row_tip(ui: &Ui, path: &Path, cx: &App) -> Option<String> {
     Some(tip(&ranked, &shown.detail, record.and_then(Record::slow), &notes))
 }
 
-pub(crate) fn page<T: Desk>(app: &T, window: f32, cx: &mut Context<T>) -> Div {
+pub(crate) fn page<T: Desk>(app: &T, width: f32, window: &Window, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
-    let layout = layout(window);
+    let layout = layout(width, chosen(cx));
     ui.repos.drawn.set(layout);
     let listed = rows(ui, cx);
     let present: Vec<PathBuf> = listed.iter().filter(|row| !row.missing).map(|row| row.path.clone()).collect();
     let (paths, live_count) = super::members(ui, &present, cx);
     overview::listing(paths, live_count, cx);
     if ui.repos.page == Page::New {
-        return div().flex_1().min_h_0().flex().when(layout.sidebar, |d| d.child(sidebar(app, None, cx))).child(start_page(app, cx));
+        let frame = div().flex_1().min_h_0().flex().when(layout.sidebar, |d| d.child(sidebar(app, None, layout.side, cx))).child(start_page(app, cx));
+        return resizable(frame, &layout, false, cx);
     }
     let shown = shown(ui, cx);
     let overlay = !layout.sidebar && ui.repos.overlay;
-    let centre = centre(app, &shown, live_count, &layout, cx);
+    let centre = if super::peek::showing(ui) {
+        view::diff_pane(app, window, cx)
+    } else {
+        centre(app, &shown, live_count, &layout, cx)
+    };
     let panel = super::panel::panel(app, &shown, &layout, cx);
-    let side = (layout.sidebar || overlay).then(|| sidebar(app, Some(&shown.all), cx));
+    let side = (layout.sidebar || overlay).then(|| sidebar(app, Some(&shown.all), layout.side, cx));
     let body = div().flex_1().min_w_0().min_h_0().flex().relative().child(centre).child(panel);
-    match side {
+    let frame = match side {
         Some(side) if overlay => div().flex_1().min_h_0().flex().child(
             body.child(
                 div()
@@ -590,10 +714,11 @@ pub(crate) fn page<T: Desk>(app: &T, window: f32, cx: &mut Context<T>) -> Div {
         ),
         Some(side) => div().flex_1().min_h_0().flex().child(side).child(body),
         None => div().flex_1().min_h_0().flex().child(body),
-    }
+    };
+    resizable(frame, &layout, true, cx)
 }
 
-fn sidebar<T: Desk>(app: &T, ranked: Option<&[Ranked]>, cx: &mut Context<T>) -> Stateful<Div> {
+fn sidebar<T: Desk>(app: &T, ranked: Option<&[Ranked]>, width: f32, cx: &mut Context<T>) -> Stateful<Div> {
     let ui = app.ui();
     let state = &ui.repos;
     let page = state.page;
@@ -605,7 +730,7 @@ fn sidebar<T: Desk>(app: &T, ranked: Option<&[Ranked]>, cx: &mut Context<T>) -> 
     let projects = memory.and_then(Memory::projects);
     let mut side = div()
         .id("overview-sidebar")
-        .w(px(SIDEBAR))
+        .w(px(width))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -1404,21 +1529,21 @@ mod tests {
 
     #[test]
     fn narrow_windows_hide_the_sidebar_then_drop_columns_and_the_reason_keeps_its_room() {
-        let widest = layout(1600.);
+        let widest = layout(1600., None);
         assert!(widest.request && widest.fetched && widest.last);
-        let wide = layout(1440.);
+        let wide = layout(1440., None);
         assert_eq!((wide.sidebar, wide.panel, wide.table), (true, PANEL, 880.));
         assert!(wide.fetched && wide.last && !wide.request);
-        let usual = layout(1180.);
+        let usual = layout(1180., None);
         assert_eq!((usual.sidebar, usual.panel, usual.table), (true, PANEL_NARROW, 660.));
         assert!(!usual.fetched && !usual.last && !usual.request);
-        let small = layout(1099.);
+        let small = layout(1099., None);
         assert_eq!((small.sidebar, small.table), (false, 799.));
         assert!(!small.request && !small.last && !small.fetched);
-        let least = layout(860.);
+        let least = layout(860., None);
         assert!(!least.sidebar && !least.request && !least.last);
         for window in [1600., 1440., 1180., 1099.] {
-            let (sizes, state) = widths(&layout(window));
+            let (sizes, state) = widths(&layout(window, None));
             assert!(state >= STATE_ROOM - 0.5, "{window}: {sizes:?} {state}");
         }
         assert_eq!(widths(&wide), (Widths { repo: 150., branch: 110., sync: 62., changes: 78. }, 260.));
@@ -1428,6 +1553,32 @@ mod tests {
         assert!(state > STATE && least.sync < 62., "{least:?} {state}");
         assert_eq!((sync_text("Up to date".into(), least.sync), sync_text("↑2".into(), least.sync)), ("✓".to_owned(), "↑2".to_owned()));
         assert_eq!(sync_text("Up to date".into(), 62.), "Up to date");
+    }
+
+    #[test]
+    fn dragged_sides_keep_the_table_its_room_and_shrink_with_the_window() {
+        let wide = layout(1600., None);
+        let sides = wide.sides().dragged(Edge::Panel, 1600., true, 1000.);
+        assert_eq!(sides, Sides { sidebar: SIDEBAR, panel: 600. });
+        let drawn = layout(1600., Some(sides));
+        assert_eq!((drawn.side, drawn.panel, drawn.table), (SIDEBAR, 600., 780.));
+        assert!(!drawn.request && !drawn.fetched && !drawn.last);
+        assert_eq!(sides.dragged(Edge::Panel, 1600., true, 0.).panel, PANEL_MAX);
+        assert_eq!(sides.dragged(Edge::Panel, 1300., true, 0.).panel, 1300. - TABLE_MIN - SIDEBAR);
+        assert_eq!(sides.dragged(Edge::Panel, 1600., true, 1590.).panel, PANEL_MIN);
+        assert_eq!(sides.dragged(Edge::Sidebar, 1600., true, 330.).sidebar, 330.);
+        assert_eq!(sides.dragged(Edge::Sidebar, 1600., true, 900.).sidebar, SIDEBAR_MAX);
+        assert_eq!(sides.dragged(Edge::Sidebar, 1300., true, 400.).sidebar, 1300. - TABLE_MIN - 600.);
+        assert_eq!(sides.dragged(Edge::Sidebar, 1600., true, 20.).sidebar, SIDEBAR_MIN);
+        let wider = Sides { sidebar: SIDEBAR_MAX, panel: PANEL_MAX };
+        let small = layout(1180., Some(wider));
+        assert!((small.table - TABLE_MIN).abs() < 0.01 && small.side < SIDEBAR_MAX && small.panel < PANEL_MAX, "{small:?}");
+        assert!(small.side > SIDEBAR_MIN && small.panel > PANEL_MIN, "{small:?}");
+        let narrow = layout(1000., Some(wider));
+        assert!(!narrow.sidebar && (narrow.panel - (1000. - TABLE_MIN)).abs() < 0.01 && narrow.side == SIDEBAR_MAX, "{narrow:?}");
+        assert_eq!(layout(1600., Some(Sides::default())), layout(1600., None));
+        let odd = Sides { sidebar: f32::NAN, panel: 5_000. }.sanitized();
+        assert_eq!(odd, Sides { sidebar: SIDEBAR, panel: PANEL_MAX });
     }
 
     #[test]

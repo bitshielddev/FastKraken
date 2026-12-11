@@ -37,6 +37,9 @@ pub(crate) const COMMANDS: &[Command] = {
         if *target != Target::Repo {
             return Availability::Hidden;
         }
+        if crate::repos::peek::showing(ui) {
+            return Availability::Enabled;
+        }
         if crate::repos::managing(ui) {
             return Availability::Disabled(PINNED.to_owned());
         }
@@ -62,6 +65,7 @@ pub(crate) const COMMANDS: &[Command] = {
             |ui, target| {
                 match view::centre(ui) {
                     _ if matches!(target, Target::Tab(_)) => "Close tab",
+                    _ if crate::repos::peek::showing(ui) => "Close the open file",
                     _ if ui.repo.is_empty() => "Close tab",
                     Centre::Activity => "Close the activity log",
                     Centre::Diff | Centre::Resolver | Centre::Chooser => "Close the open file",
@@ -77,6 +81,7 @@ pub(crate) const COMMANDS: &[Command] = {
             |ui, target| {
                 Some(match view::centre(ui) {
                     _ if matches!(target, Target::Tab(_)) => view::Action::Tabs(Action::Close(index_of_target(target))),
+                    _ if crate::repos::peek::showing(ui) => view::Action::CloseDiff,
                     _ if ui.repo.is_empty() => view::Action::Tabs(Action::Close(None)),
                     Centre::Activity => view::Action::Activity(crate::activity::Action::Close),
                     Centre::Resolver => view::Action::Merge(crate::merge::Action::Close),

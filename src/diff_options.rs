@@ -181,6 +181,10 @@ fn jump(tab: &mut Tab, forward: bool) -> bool {
 }
 
 pub(crate) fn reload(tab: &mut Tab, cx: &mut Context<Tab>) {
+    if crate::repos::peek::showing(&tab.ui) {
+        crate::repos::peek::reload(tab, cx);
+        return;
+    }
     if tab.ui.blame.open() {
         return;
     }

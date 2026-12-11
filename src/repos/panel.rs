@@ -1,5 +1,6 @@
 use super::{
     Action, BUSY, GONE, Kind,
+    peek::{self, Peek},
     table::{self, Layout, Shown},
 };
 use crate::{
@@ -182,7 +183,14 @@ pub(crate) fn cancel(state: &mut super::State) {
 }
 
 pub(crate) fn follow(tab: &mut Tab, cx: &mut Context<Tab>) {
-    let Some(path) = tab.ui.repos.focus.clone().filter(|_| tab.ui.repos.open) else {
+    let focus = tab.ui.repos.focus.clone().filter(|_| tab.ui.repos.open);
+    if tab.ui.repos.expanded.is_some() && tab.ui.repos.expanded != focus {
+        tab.ui.repos.expanded = None;
+    }
+    if peek::held(&tab.ui) && peek::current(&tab.ui).is_none() {
+        peek::close(tab);
+    }
+    let Some(path) = focus else {
         tab.ui.repos.detail = None;
         cancel(&mut tab.ui.repos);
         return;
@@ -231,6 +239,7 @@ fn start(tab: &mut Tab, ticket: u64, cx: &mut Context<Tab>) {
             }
             tab.ui.repos.reading = None;
             tab.ui.repos.detail = Some(Detail { path: mark.path.clone(), mark, read });
+            peek::refresh(tab, cx);
             cx.notify();
         },
     );
@@ -341,7 +350,27 @@ fn section(title: impl Into<gpui::SharedString>, count: Option<usize>) -> Div {
         .children(count.map(|count| div().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_3)).child(count.to_string())))
 }
 
-fn file_line(file: &Counted) -> Div {
+fn shown_files(state: &super::State, repository: &Path, count: usize) -> usize {
+    if state.expanded.as_deref() == Some(repository) { count } else { count.min(SHOWN_FILES) }
+}
+
+pub(crate) fn listed(ui: &view::Ui) -> Vec<Peek> {
+    let state = &ui.repos;
+    let Some(detail) = state.detail.as_ref().filter(|detail| state.focus.as_ref() == Some(&detail.path)) else { return Vec::new() };
+    let Ok(read) = &detail.read else { return Vec::new() };
+    [(true, &read.staged), (false, &read.unstaged)]
+        .into_iter()
+        .flat_map(|(staged, list)| {
+            list.iter().take(shown_files(state, &detail.path, list.len())).map(move |file| Peek {
+                repository: detail.path.clone(),
+                path: file.path.clone(),
+                staged,
+            })
+        })
+        .collect()
+}
+
+fn file_line<T: Desk>(file: &Counted, peek: Peek, open: bool, index: usize, cx: &Context<T>) -> Stateful<Div> {
     let counted = match (file.added, file.removed) {
         (Some(added), Some(removed)) => div()
             .flex()
@@ -352,28 +381,40 @@ fn file_line(file: &Counted) -> Div {
             .child(div().text_color(rgb(palette().deleted)).child(format!("−{removed}"))),
         _ => div().flex_shrink_0().text_size(px(TEXT_TINY)).text_color(rgb(palette().text_3)).child("binary"),
     };
-    div()
+    let id = (if peek.staged { "overview-staged-file" } else { "overview-unstaged-file" }, index);
+    kit::row(id, open)
+        .w_auto()
+        .mx(px(-12.))
+        .pl(px(10.))
+        .pr_3()
         .h(px(22.))
-        .flex()
-        .items_center()
         .gap_2()
         .children(file.status.map(kit::badge))
-        .child(kit::fit(file.path.clone()).size(TEXT_SMALL).color(palette().text_2).cut(kit::Cut::Start).grow())
+        .child(kit::fit(file.path.clone()).size(TEXT_SMALL).color(if open { palette().text } else { palette().text_2 }).cut(kit::Cut::Start).grow())
         .child(counted)
+        .tooltip(kit::tip(file.path.clone()))
+        .on_click(cx.listener(move |app, _, window, cx| app.dispatch(view::Action::Repos(Action::File(peek.clone())), window, cx)))
 }
 
-fn files(title: &str, list: &[Counted], extra: Option<String>) -> Div {
+fn files<T: Desk>(title: &str, list: &[Counted], extra: Option<String>, repository: &Path, staged: bool, ui: &view::Ui, cx: &Context<T>) -> Div {
     let mut block = div().flex().flex_col().child(section(title.to_owned(), Some(list.len())));
     if list.is_empty() && extra.is_none() {
         block = block.child(kit::muted("None"));
     }
-    for file in list.iter().take(SHOWN_FILES) {
-        block = block.child(file_line(file));
+    let open = peek::current(ui);
+    let shown = shown_files(&ui.repos, repository, list.len());
+    for (index, file) in list.iter().take(shown).enumerate() {
+        let peek = Peek { repository: repository.to_owned(), path: file.path.clone(), staged };
+        let chosen = open == Some(&peek);
+        block = block.child(file_line(file, peek, chosen, index, cx));
     }
-    if list.len() > SHOWN_FILES {
-        let more = list.len() - SHOWN_FILES;
-        let said = if list.len() >= FILES { format!("{more} more, or more still") } else { format!("{more} more") };
-        block = block.child(kit::muted(said));
+    if list.len() > shown {
+        let more = list.len() - shown;
+        let id = if staged { "overview-staged-more" } else { "overview-unstaged-more" };
+        let more = kit::link(id, format!("Show {more} more"), view::Action::Repos(Action::MoreFiles(repository.to_owned())), cx);
+        block = block.child(div().h(px(22.)).flex().items_center().child(more));
+    } else if list.len() >= FILES {
+        block = block.child(kit::muted(format!("Only the first {FILES} are listed")));
     }
     block.children(extra.map(kit::muted))
 }
@@ -535,7 +576,9 @@ pub(crate) fn panel<T: Desk>(app: &T, shown: &Shown, layout: &Layout, cx: &mut C
                 }
                 body = body.child(block);
             }
-            body = body.child(files("Staged", &read.staged, None)).child(files("Unstaged", &read.unstaged, untracked));
+            body = body
+                .child(files("Staged", &read.staged, None, &path, true, ui, cx))
+                .child(files("Unstaged", &read.unstaged, untracked, &path, false, ui, cx));
             let behind = summary.sync.map_or(0, |(_, behind)| behind);
             let heading = match &summary.upstream {
                 Some(upstream) => format!("Incoming from {upstream}"),

@@ -3184,7 +3184,7 @@ fn context_menu<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoElemen
 }
 
 
-struct DividerDrag;
+pub(crate) struct DividerDrag;
 
 impl Render for DividerDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -3552,7 +3552,7 @@ pub fn render<T: Desk>(
             )
             .child(kit::muted(path))
     } else if !open && ui.repos.open {
-        crate::repos::page(app, unzoomed(window.viewport_size().width), cx)
+        crate::repos::page(app, window, cx)
     } else if !open {
         crate::start::screen(app, cx)
     } else {

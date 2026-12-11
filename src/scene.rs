@@ -392,6 +392,12 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "repopick" => Some(Action::Repos(crate::repos::Action::Pick(argument.into()))),
         "repofocus" => Some(Action::Repos(crate::repos::Action::Focus(argument.into()))),
         "repofetch" => Some(Action::Repos(crate::repos::Action::Run(crate::repos::Kind::Fetch))),
+        "repofile" => crate::repos::panel::listed(&tab.ui).into_iter().nth(index).map(|file| Action::Repos(crate::repos::Action::File(file))),
+        "repopanel" => {
+            let window = crate::theme::unzoomed(window.viewport_size().width);
+            argument.parse::<f32>().ok().map(|width| Action::Repos(crate::repos::Action::Resize(crate::repos::table::Edge::Panel, window - width)))
+        }
+        "reposidebar" => argument.parse::<f32>().ok().map(|width| Action::Repos(crate::repos::Action::Resize(crate::repos::table::Edge::Sidebar, width))),
         "promptok" => Some(Action::Prompt(crate::prompt::Action::Confirm)),
         "tickedmenu" => Some(Action::Menu(Some(Menu::Object {
             target: crate::commands::Target::Ticked,

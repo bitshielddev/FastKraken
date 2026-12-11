@@ -1940,6 +1940,11 @@ impl Tab {
                 browse::dispatch(self, browse::Action::Back, window, cx);
                 view::focus(&self.ui, window);
             }
+            Action::CloseDiff if repos::peek::held(&self.ui) => {
+                repos::peek::close(self);
+                view::focus(&self.ui, window);
+                cx.notify();
+            }
             Action::CloseDiff => {
                 self.ui.diff_open = false;
                 if matches!(self.ui.selection, Some(Selection::File { .. })) {

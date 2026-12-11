@@ -410,6 +410,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         Some(Selection::File { staged, .. }) => Some(*staged),
         _ => None,
     };
+    let peeked = crate::repos::peek::current(ui);
     let committed_file = matches!(ui.selection, Some(Selection::Commit(_)))
         .then(|| ui.inspection.path.clone())
         .flatten();
@@ -470,7 +471,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
                         .cut(kit::Cut::Start),
                 )
             })
-            .when_some(side, |d, staged| {
+            .when_some(side.or(peeked.map(|file| file.staged)), |d, staged| {
                 d.child(kit::chip(
                     kit::Chip::Plain,
                     if staged { "Staged" } else { "Unstaged" },
@@ -521,7 +522,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
             .child(kit::icon_btn(
                 "close-diff",
                 "x",
-                "Back to the graph (Esc)",
+                if peeked.is_some() { "Back to the repositories (Esc)" } else { "Back to the graph (Esc)" },
                 Action::CloseDiff,
                 cx,
             ))
@@ -535,7 +536,10 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         Some(Selection::Commit(oid)) => format!("patch-{oid}-{committed_file:?}"),
         Some(Selection::Stash(oid)) => format!("stash-patch-{oid}-{stashed_file:?}"),
         Some(Selection::Compare { from, to, since_fork }) => format!("compare-patch-{from:?}-{to:?}-{since_fork}-{compared_file:?}"),
-        _ => "patch".to_owned(),
+        _ => match peeked {
+            Some(file) => format!("overview-patch-{}-{}-{}", file.staged, file.repository.display(), file.path),
+            None => "patch".to_owned(),
+        },
     };
     let split = mode == Mode::Split;
     let wrapping = ui.diff_options.wrapped.is_some();
