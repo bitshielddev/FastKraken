@@ -1,12 +1,18 @@
 use super::{
     atlas::{self, Atlas, Edit, Remote},
+    flow::{self, Flow},
     local::Found,
+    look::{LARGEST, Look, SMALLEST},
+    page::Page,
+    places::{self, Place, Side},
     push::after_push,
     scope::Net,
+    screen, sheet,
     *,
 };
 use crate::{
     compare::{self, Rev},
+    diff_doc::{DiffDoc, Kind, PatchState},
     graph_view::GraphView,
     picked::{How, ListId, Picked},
     pull_request::{self, Known},
@@ -1187,4 +1193,333 @@ fn the_patch_of_one_file_holds_no_other_when_a_file_and_a_folder_swap() {
     assert_eq!(shown(&net(&read).files), [("Deleted".into(), "plan".into(), None), ("Renamed".into(), "plan/spots".into(), Some("old".into()))]);
     let text = patch(&sheet, &net(&read).change, Some(gone));
     assert!(text.contains("deleted file mode") && text.matches("diff --git ").count() == 1, "{text}");
+}
+
+fn survey(rows: impl Iterator<Item = u32>) -> String {
+    rows.map(|row| format!("point {row} of the survey\n")).collect()
+}
+
+fn surveyed(sheet: &Sheet) -> (Change, ChangedFile) {
+    let atlas = &sheet.atlas;
+    let before = survey(1..=300);
+    let after = before
+        .replace("point 40 of the survey\n", "point 40 was measured twice\n")
+        .replace("point 150 of the survey\npoint 151 of the survey\n", "")
+        .replace("point 280 of the survey\n", "point 280 of the survey\na cairn\na spring\n");
+    let first = atlas.commit(80, &[&atlas.lines], &[Edit::write("survey.txt", before)], "Survey the ridge").unwrap();
+    let second = atlas.commit(81, &[&first], &[Edit::write("survey.txt", after)], "Correct the survey").unwrap();
+    let file = ChangedFile { path: "survey.txt".into(), status: "Modified", from: None, submodule: None };
+    (Change { from: first, to: second }, file)
+}
+
+fn git_changes(sheet: &Sheet, change: &Change, path: &str) -> Vec<(Side, u32)> {
+    let text = sheet.git(&["diff", "--unified=0", &change.from, &change.to, "--", path]);
+    let range = |part: &str| {
+        let (start, count) = part[1..].split_once(',').unwrap_or((&part[1..], "1"));
+        (start.parse::<u32>().unwrap(), count.parse::<u32>().unwrap())
+    };
+    text.lines()
+        .filter(|line| line.starts_with("@@ "))
+        .map(|line| {
+            let parts: Vec<&str> = line.split(' ').collect();
+            match (range(parts[1]), range(parts[2])) {
+                (_, (start, count)) if count > 0 => (Side::New, start),
+                ((start, _), _) => (Side::Old, start),
+            }
+        })
+        .collect()
+}
+
+fn code(doc: &DiffDoc, row: usize) -> &str {
+    doc.code(&doc.lines[row])
+}
+
+fn text_of(doc: &DiffDoc) -> String {
+    (0..doc.lines.len()).map(|row| code(doc, row).to_owned() + "\n").collect()
+}
+
+#[test]
+fn every_change_is_found_at_the_line_git_gives_it_in_the_file_and_in_its_diff() {
+    let sheet = Sheet::new(Remote::Absent);
+    let (change, file) = surveyed(&sheet);
+    let page = Page::read(&sheet.local, &change, &file, false);
+    let (text, diff) = (&page.text.as_ref().unwrap().doc, &page.diff.as_ref().unwrap().doc);
+    assert_eq!(text_of(text), sheet.git(&["show", &format!("{}:survey.txt", change.to)]));
+    let wanted = git_changes(&sheet, &change, "survey.txt");
+    assert_eq!(page.changes.iter().map(|place| (place.side, place.line)).collect::<Vec<_>>(), wanted);
+    assert_eq!(wanted.len(), 3);
+
+    let starts = |doc: &DiffDoc| page.changes.iter().map(|&place| places::start_of(doc, place).unwrap()).collect::<Vec<_>>();
+    let shown: Vec<&str> = starts(text).into_iter().map(|row| code(text, row)).collect();
+    assert_eq!(shown, ["point 40 was measured twice", "point 152 of the survey", "a cairn"]);
+    let shown: Vec<&str> = starts(diff).into_iter().map(|row| diff.text(&diff.lines[row])).collect();
+    assert_eq!(shown, ["-point 40 of the survey", "-point 150 of the survey", "+a cairn"]);
+}
+
+#[test]
+fn a_place_survives_the_way_from_the_file_to_the_diff_and_back() {
+    let sheet = Sheet::new(Remote::Absent);
+    let (change, file) = surveyed(&sheet);
+    let page = Page::read(&sheet.local, &change, &file, false);
+    let (text, diff) = (&page.text.as_ref().unwrap().doc, &page.diff.as_ref().unwrap().doc);
+    for (row, line) in diff.lines.iter().enumerate().filter(|(_, line)| line.kind.is_code()) {
+        let place = places::place_of(diff, row).unwrap();
+        assert_eq!(places::row_of(diff, place), Some(row), "{}", diff.text(line));
+        let beside = places::row_of(text, place).unwrap();
+        if line.kind != Kind::Deleted {
+            assert_eq!(code(text, beside), diff.code(line));
+            assert_eq!(places::row_of(diff, places::place_of(text, beside).unwrap()), Some(row));
+        }
+    }
+    let far = places::place_of(text, 79).unwrap();
+    assert_eq!(far, Place { side: Side::New, line: 80, beside: 80 });
+    let near = places::row_of(diff, far).unwrap();
+    assert_eq!(diff.code(&diff.lines[near]), "point 43 of the survey");
+    let whole = Page::read(&sheet.local, &change, &file, true);
+    let whole = &whole.diff.as_ref().unwrap().doc;
+    let same = places::row_of(whole, far).unwrap();
+    assert_eq!(whole.code(&whole.lines[same]), "point 80 of the survey");
+}
+
+#[test]
+fn a_deleted_file_is_read_as_it_was_before() {
+    let sheet = Sheet::new(Remote::Absent);
+    let deleted = sheet.atlas.deleted().unwrap();
+    let read = sheet.read(&Scope::Commit(deleted.clone()));
+    let page = Page::read(&sheet.local, &net(&read).change, &net(&read).files[0], false);
+    let shown = page.text.as_ref().unwrap();
+    assert_eq!(text_of(&shown.doc), sheet.git(&["show", &format!("{deleted}^:tests/contours.rs")]));
+    assert_eq!(shown.warnings, ["This file is deleted. Here it is as it was before."]);
+    assert_eq!(places::place_of(&shown.doc, 4), Some(Place { side: Side::Old, line: 5, beside: 5 }));
+}
+
+#[test]
+fn each_kind_of_content_says_what_it_is() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let assets = atlas.assets().unwrap();
+    let read = sheet.read(&Scope::Commit(assets.clone()));
+    let page = |path: &str| {
+        let file = net(&read).files.iter().find(|file| file.path == Path::new(path)).unwrap();
+        Page::read(&sheet.local, &net(&read).change, file, false)
+    };
+    let said = |page: &Page| page.text.as_ref().unwrap().said.clone();
+
+    let pointer = page("assets/hills.terrain");
+    let size = atlas::POINTER.lines().find_map(|line| line.strip_prefix("size ")).unwrap();
+    assert_eq!(pointer.kind, Some("Git LFS"));
+    assert!(matches!(pointer.diff.as_ref().unwrap().doc.state, PatchState::Lfs { .. }));
+    let text = said(&pointer).unwrap();
+    assert!(text.contains("LFS object") && text.contains("Reading here never downloads the file itself."), "{size}: {text}");
+    assert_eq!(pointer.diff.as_ref().unwrap().said.as_ref(), Some(&text));
+
+    let link = page("docs/latest");
+    assert_eq!(link.kind, Some("Symbolic link"));
+    let to = sheet.git(&["cat-file", "blob", &format!("{assets}:docs/latest")]);
+    assert_eq!(said(&link), Some(format!("This is a symbolic link to {to}. Only the link is kept here, not the file it leads to.")));
+
+    let module = page("vendor/projection");
+    let at = sheet.git(&["rev-parse", "--short=7", &format!("{assets}:vendor/projection")]);
+    assert_eq!(module.kind, Some("Submodule"));
+    assert_eq!(said(&module), Some(format!("This is a submodule at {}. Its files are kept in a repository of their own.", at.trim())));
+
+    let picture = page("assets/relief.png");
+    assert_eq!(picture.kind, Some("Image"));
+    assert!(picture.text.as_ref().unwrap().image.is_some() && picture.readable());
+    assert!(picture.diff.as_ref().unwrap().image.is_some());
+
+    let edits = [
+        Edit::write("empty.txt", ""),
+        Edit::write("blob.bin", [0u8, 1, 2, 3, 0, 255]),
+        Edit::write("bytes.txt", b"caf\xe9 in Latin 1\n"),
+    ];
+    let odd = atlas.commit(82, &[&atlas.guide], &edits, "Add odd files").unwrap();
+    let read = sheet.read(&Scope::Commit(odd));
+    let mut words = net(&read).files.iter().map(|file| {
+        let page = Page::read(&sheet.local, &net(&read).change, file, false);
+        (file.path.to_string_lossy().into_owned(), page.kind, said(&page), page.readable())
+    });
+    let binary = "This is a binary file (6 bytes), so it is not shown as text.";
+    assert_eq!(words.next(), Some(("blob.bin".to_owned(), Some("Binary"), Some(binary.to_owned()), false)));
+    assert_eq!(words.next().map(|(path, kind, _, readable)| (path, kind, readable)), Some(("bytes.txt".to_owned(), None, true)));
+    assert_eq!(words.next(), Some(("empty.txt".to_owned(), None, Some(crate::diff_doc::EMPTY_FILE.to_owned()), false)));
+    assert_eq!(words.next(), None);
+}
+
+#[test]
+fn a_change_of_mode_alone_shows_the_file_and_says_so() {
+    let sheet = Sheet::new(Remote::Absent);
+    let root = &sheet.atlas.root;
+    sheet.git(&["checkout", "-qf", atlas::FEATURE]);
+    let path = root.join("src/tiles.rs");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    sheet.git(&["commit", "-qm", "Make the tiles a program", "--", "src/tiles.rs"]);
+    let read = sheet.read(&Scope::Commit(sheet.atlas.id("HEAD").unwrap()));
+    let page = Page::read(&sheet.local, &net(&read).change, &net(&read).files[0], false);
+    let shown = page.text.as_ref().unwrap();
+    assert_eq!(text_of(&shown.doc), sheet.git(&["show", "HEAD:src/tiles.rs"]));
+    assert_eq!((shown.warnings.as_slice(), page.changes.len()), (&[crate::diff_doc::mode_only_text(0o100644, 0o100755)][..], 0));
+    assert_eq!(page.diff.as_ref().unwrap().said, Some(crate::diff_doc::mode_only_text(0o100644, 0o100755)));
+}
+
+#[test]
+fn a_file_larger_than_the_limit_is_never_shown_as_whole() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let long: String = (0..90_000).map(|row| format!("{row},0,328\n")).collect();
+    let oid = atlas.commit(83, &[&atlas.lines], &[Edit::write("survey.csv", &long)], "Import every height").unwrap();
+    let read = sheet.read(&Scope::Commit(oid));
+    let page = Page::read(&sheet.local, &net(&read).change, &net(&read).files[0], false);
+    let (text, diff) = (page.text.as_ref().unwrap(), page.diff.as_ref().unwrap());
+    assert!(long.len() > 1024 * 1024);
+    assert!(text.warnings.iter().any(|said| said == crate::file_view::CUT), "{:?}", text.warnings);
+    assert!(text.doc.lines.len() < long.lines().count());
+    assert_eq!(diff.doc.state, PatchState::Truncated);
+    assert!(diff.warnings.iter().any(|said| said == crate::diff_doc::truncated_text(false)), "{:?}", diff.warnings);
+}
+
+#[test]
+fn a_lost_file_leaves_its_diff_and_the_other_files_alone() {
+    let sheet = Sheet::new(Remote::Absent);
+    let read = sheet.read(&branch_on_main());
+    let blob = sheet.atlas.id(&format!("{}:src/contours.rs", sheet.atlas.guide)).unwrap();
+    sheet.atlas.lose(&blob).unwrap();
+    let missing = Problem::Missing { oid: blob, partial: false };
+    for file in &net(&read).files {
+        let page = Page::read(&sheet.local, &net(&read).change, file, false);
+        let lost = file.path == Path::new("src/contours.rs");
+        assert_eq!(page.text.as_ref().err(), lost.then_some(&missing), "{}", file.path.display());
+        assert_eq!(page.diff.is_err(), lost);
+    }
+}
+
+fn branch_on_main() -> Scope {
+    against(atlas::FEATURE, "refs/heads/main")
+}
+
+#[test]
+fn a_net_result_that_cannot_be_read_leaves_the_commits_to_read() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let whole = sheet.read(&branch_on_main());
+    let tree = atlas.id(&format!("{}^{{tree}}", atlas.guide)).unwrap();
+    atlas.lose(&tree).unwrap();
+    for scope in [branch_on_main(), picks(&[&atlas.metres, &atlas.labels, &atlas.guide])] {
+        let read = sheet.read(&scope);
+        assert_eq!(read.commits, whole.commits);
+        assert_eq!(read.lost, Some(Problem::Missing { oid: tree.clone(), partial: false }));
+        assert_eq!((read.net.is_none(), read.empty()), (true, None));
+    }
+    assert_eq!(sheet.local.message(&atlas.guide).unwrap().subject, "Explain contour labels in the guide");
+}
+
+#[test]
+fn the_commits_that_change_a_file_are_listed_in_order_under_the_name_it_had() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let contours = sheet.git(&["show", &format!("{}:src/contours.rs", atlas.guide)]);
+    let moved = [Edit::remove("src/contours.rs"), Edit::write("src/relief lines.rs", &contours)];
+    let moved = atlas.commit(84, &[&atlas.guide], &moved, "Call them relief lines").unwrap();
+    let edit = Edit::write("src/relief lines.rs", contours + "\npub const BOLD: f32 = 2.0;\n");
+    let bold = atlas.commit(85, &[&moved], &[edit], "Draw bold lines").unwrap();
+    let tip = atlas.commit(86, &[&bold], &[Edit::remove("tests/contours.rs")], "Remove the contour test").unwrap();
+    atlas.branch("relief", &tip).unwrap();
+    let read = sheet.read(&against("relief", "refs/heads/main"));
+    let touches = sheet.local.touches(&read.commits, &net(&read).files).unwrap();
+    let range = format!("{}..{tip}", atlas.lines);
+    for (file, touches) in net(&read).files.iter().zip(&touches) {
+        let path = file.path.to_str().unwrap();
+        let follow: &[&str] = if file.status == "Deleted" { &[] } else { &["--follow"] };
+        let mut wanted = sheet.lines(&[&["log", "--format=%H"], follow, &[&range, "--", path]].concat());
+        wanted.reverse();
+        assert_eq!(touches.iter().map(|touch| touch.oid.clone()).collect::<Vec<_>>(), wanted, "{path}");
+    }
+    let relief = net(&read).files.iter().position(|file| file.path == Path::new("src/relief lines.rs")).unwrap();
+    let names: Vec<&str> = touches[relief].iter().map(|touch| touch.path.to_str().unwrap()).collect();
+    assert_eq!(names, ["src/contours.rs", "src/contours.rs", "src/relief lines.rs", "src/relief lines.rs"]);
+
+    let gone = atlas.commit(88, &[&tip], &[Edit::remove("src/relief lines.rs")], "Drop relief lines").unwrap();
+    let last = Change { from: atlas.guide.clone(), to: gone.clone() };
+    let commits = [moved, bold, tip, gone.clone()];
+    let lost = ChangedFile { path: "src/contours.rs".into(), status: "Deleted", from: None, submodule: None };
+    assert!(sheet.listed(&last.from, &last.to).contains(&("Deleted".into(), "src/contours.rs".into(), None)));
+    let touches = sheet.local.touches(&commits, &[lost]).unwrap();
+    assert_eq!(touches[0].iter().map(|touch| &touch.oid).collect::<Vec<_>>(), [&commits[0], &commits[1], &gone]);
+}
+
+#[test]
+fn wrapped_lines_keep_every_character_and_their_place() {
+    let sheet = Sheet::new(Remote::Absent);
+    let long = "a ridge, ".repeat(40);
+    let text = format!("short\n{long}\n\tmarked\n\nend\n");
+    let oid = sheet.atlas.commit(87, &[&sheet.atlas.lines], &[Edit::write("notes.txt", &text)], "Write notes").unwrap();
+    let read = sheet.read(&Scope::Commit(oid));
+    let page = Page::read(&sheet.local, &net(&read).change, &net(&read).files[0], false);
+    let doc = &page.text.as_ref().unwrap().doc;
+    let flow = Flow::new(doc, Some(50), 4);
+    let mut pieces = vec![String::new(); doc.lines.len()];
+    for visual in 0..flow.rows() {
+        let (row, part) = flow.at(visual).unwrap();
+        let piece = flow.piece(doc, row, part);
+        assert_eq!(flow.visual(row, piece.start), Some(visual));
+        assert!(piece.len() <= 50);
+        pieces[row].push_str(&code(doc, row)[piece]);
+    }
+    assert_eq!(pieces, text.lines().collect::<Vec<_>>());
+    assert_eq!((flow.first(0), flow.first(1), flow.at(flow.rows())), (Some(0), Some(1), None));
+    assert!(flow.rows() >= 4 + long.len() / 50);
+    assert_eq!(Flow::new(doc, None, 4).rows(), doc.lines.len());
+}
+
+#[test]
+fn changes_are_stepped_through_from_what_is_in_view_and_stop_at_the_ends() {
+    let stops = [3, 40, 41, 200];
+    assert_eq!(flow::current(&stops, None, &(0..5)), None);
+    assert_eq!(flow::step(&stops, None, &(0..5), true), Some(0));
+    assert_eq!(flow::step(&stops, None, &(0..5), false), None);
+    assert_eq!(flow::current(&stops, Some(2), &(30..60)), Some(2));
+    assert_eq!(flow::step(&stops, Some(2), &(30..60), true), Some(3));
+    assert_eq!(flow::step(&stops, Some(2), &(30..60), false), Some(1));
+    assert_eq!(flow::current(&stops, Some(0), &(100..130)), Some(2));
+    assert_eq!(flow::step(&stops, Some(2), &(100..130), false), Some(2));
+    assert_eq!(flow::step(&stops, Some(3), &(190..220), true), None);
+    assert_eq!(flow::step(&[], None, &(0..5), true), None);
+}
+
+#[test]
+fn a_change_is_centred_unless_it_is_already_in_view_from_the_top() {
+    let view = flow::View { top: 0., head: 100., line: 20., height: 600. };
+    assert_eq!(view.centred(3), 0.);
+    let top = view.centred(200);
+    let there = flow::View { top, ..view };
+    assert_eq!(there.y(200), 290.);
+    assert!(there.seen(1000).contains(&200));
+    assert_eq!((view.seen(1000), view.seen(3)), (0..25, 0..3));
+}
+
+#[test]
+fn what_aa_changes_stays_within_reading_sizes() {
+    let mut look = Look::default();
+    assert!((65. ..=75.).contains(&(look.measure() / ((look.size + 1) as f32 * 0.5))));
+    for choice in [Choice::Wrap, Choice::Numbers, Choice::Marks, Choice::Body, Choice::Column, Choice::Whole] {
+        let was = look.on(choice);
+        look.set(choice, !was);
+        assert_eq!(look.on(choice), !was);
+    }
+    look.size = SMALLEST;
+    assert_eq!((look.resized(-1), look.resized(1)), (None, Some(SMALLEST + 1)));
+    look.size = LARGEST;
+    assert_eq!((look.resized(1), look.resized(-1)), (None, Some(LARGEST - 1)));
+}
+
+#[test]
+fn hunks_and_counts_are_named_in_plain_words() {
+    assert_eq!(sheet::heading("@@ -10,6 +12,9 @@ impl Queue {"), "Line 12 · impl Queue {");
+    assert_eq!(sheet::heading("@@ -1 +1 @@"), "Line 1");
+    assert_eq!(sheet::heading("@@ -4,2 +3,0 @@"), "Line 4");
+    assert_eq!(sheet::heading("@@ -0,0 +1,7 @@"), "Line 1");
+    assert_eq!(sheet::touched_by(1, true), "The one commit here that changes this file");
+    assert_eq!(sheet::touched_by(3, true), "Latest of 3 commits that change this file");
+    assert_eq!(screen::selected(3, 0), "3 selected commits");
+    assert_eq!(screen::selected(3, 1), "3 selected commits, 1 not shown in the graph");
 }
