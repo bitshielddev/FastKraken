@@ -30,6 +30,7 @@ mod overview_table;
 mod publishing;
 #[cfg(feature = "publish-replay")]
 mod publishing_mock;
+mod reader;
 mod reversals;
 mod stashes;
 mod upstream;
@@ -72,6 +73,8 @@ const OVERVIEW: &[&str] = &[
     "OVW54", "OVW55", "OVW56", "OVW57", "OVW58", "OVW59", "OVW60", "OVW61", "OVW62", "OVW63",
 ];
 
+const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05"];
+
 const GAP_WAVES: &[(u8, &[&str])] =
     &[
         (1, &["GAP0101", "GAP0102", "GAP0103", "GAP0104", "GAP0110", "GAP0105", "GAP0106", "GAP0107", "GAP0111", "GAP0108", "GAP0112", "GAP0113", "GAP0114", "GAP0115", "GAP0109"]),
@@ -96,6 +99,7 @@ pub enum Wave {
     Three,
     Mcp,
     Overview,
+    Reader,
     Gap(u8),
     #[cfg(feature = "publish-replay")]
     Publish,
@@ -109,6 +113,7 @@ impl Wave {
             Self::Three => "--acceptance-wave-3".into(),
             Self::Mcp => "--acceptance-mcp".into(),
             Self::Overview => "--acceptance-overview".into(),
+            Self::Reader => "--acceptance-reader".into(),
             Self::Gap(phase) => format!("--acceptance-gap-{phase:02}"),
             #[cfg(feature = "publish-replay")]
             Self::Publish => "--acceptance-publish".into(),
@@ -129,6 +134,7 @@ impl Wave {
             Self::Three,
             Self::Mcp,
             Self::Overview,
+            Self::Reader,
             #[cfg(feature = "publish-replay")]
             Self::Publish,
         ]
@@ -142,6 +148,7 @@ impl Wave {
             Self::Two => SECOND_WAVE,
             Self::Mcp => &["MCP"],
             Self::Overview => OVERVIEW,
+            Self::Reader => READER,
             Self::Three => &["OBS14", "OBS15", "OBS16", "EXT14", "EXT15"],
             Self::Gap(phase) => GAP_WAVES
                 .iter()
@@ -947,6 +954,7 @@ pub fn run(wave: Wave) {
                     Wave::Three => replay.upstream(&sandbox).await,
                     Wave::Mcp => replay.mcp(&sandbox).await,
                     Wave::Overview => replay.overview(&sandbox).await,
+                    Wave::Reader => replay.reader(&sandbox).await,
                     Wave::Gap(phase) => replay.gap(phase, &sandbox).await,
                     #[cfg(feature = "publish-replay")]
                     Wave::Publish => replay.publishing(&sandbox).await,

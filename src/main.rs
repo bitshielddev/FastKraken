@@ -2261,7 +2261,7 @@ fn main() {
     };
     if path.as_deref() == Some("--help".as_ref()) {
         println!(
-            "fastkraken [repository]           Open the repository, in a tab of the FastKraken already running\nfastkraken                        Through the installed command: open the folder you are in\nfastkraken --mcp                  Serve an authorized local MCP client over stdin and stdout\nfastkraken --acceptance-wave-1    Replay the first 16 core Git scenarios in temporary repositories\nfastkraken --acceptance-wave-2    Replay 13 stash, merge, reset and revert scenarios\nfastkraken --acceptance-wave-3    Replay five sync scenarios against local bare remotes\nfastkraken --acceptance-gap-NN    Run additional acceptance suite NN (01 to 13)\nfastkraken --acceptance-overview  Replay the scenarios for the Overview of many repositories\nfastkraken --measure repository   Measure a read-only walkthrough\nfastkraken --measure-edits        Measure staging and committing in a new temporary repo\nAppend -offscreen to a measure option to time native scene builds without display presentation."
+            "fastkraken [repository]           Open the repository, in a tab of the FastKraken already running\nfastkraken                        Through the installed command: open the folder you are in\nfastkraken --mcp                  Serve an authorized local MCP client over stdin and stdout\nfastkraken --acceptance-wave-1    Replay the first 16 core Git scenarios in temporary repositories\nfastkraken --acceptance-wave-2    Replay 13 stash, merge, reset and revert scenarios\nfastkraken --acceptance-wave-3    Replay five sync scenarios against local bare remotes\nfastkraken --acceptance-gap-NN    Run additional acceptance suite NN (01 to 13)\nfastkraken --acceptance-overview  Replay the scenarios for the Overview of many repositories\nfastkraken --acceptance-reader    Replay the scenarios for reading changes locally\nfastkraken --measure repository   Measure a read-only walkthrough\nfastkraken --measure-edits        Measure staging and committing in a new temporary repo\nAppend -offscreen to a measure option to time native scene builds without display presentation."
         );
         return;
     }
@@ -2387,6 +2387,8 @@ mod tests {
         assert_eq!(unknown(&["--acceptance-gap-12"]), None);
         assert_eq!(unknown(&["--acceptance-gap-13"]), None);
         assert_eq!(unknown(&["--acceptance-overview"]), None);
+        assert_eq!(unknown(&["--acceptance-reader"]), None);
+        assert_eq!(unknown(&["--acceptance-readers"]).as_deref(), Some("--acceptance-readers"));
         assert_eq!(unknown(&["--acceptance-overviews"]).as_deref(), Some("--acceptance-overviews"));
     }
 

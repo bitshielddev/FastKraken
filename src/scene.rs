@@ -1,5 +1,7 @@
 use crate::{
-    Tab, merge, publish, refs, search, sync,
+    Tab, merge, publish,
+    reader::{Action as Read, Base, Scope},
+    refs, search, sync,
     view::{Action, Desk, Discard, Menu, Selection, Tone},
 };
 use gpui::{App, Size, px};
@@ -160,6 +162,22 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "tabwidth" => Some(Action::DiffText(crate::diff_text::Action::Tab(index as u32))),
         "linenumbers" => Some(Action::DiffText(crate::diff_text::Action::ToggleNumbers)),
         "difffont" => Some(Action::DiffText(crate::diff_text::Action::Font(argument.to_owned()))),
+        "read" => Some(match argument {
+            "" => Action::Run("branch.read"),
+            branch => Action::Reader(Read::Open(Scope::Branch { branch: branch.into(), base: Base::Suggested })),
+        }),
+        "readcommit" => Some(Action::Run("commit.read")),
+        "readpicks" => Some(Action::Run("commits.read")),
+        "readbases" => Some(Action::Reader(Read::ToggleBases)),
+        "readfilter" => {
+            tab.ui.reader.filter_bases(argument, cx);
+            None
+        }
+        "readbase" => Some(Action::Reader(Read::Base(Base::Ref(argument.into())))),
+        "readtogether" => Some(Action::Reader(Read::Together)),
+        "readentry" => tab.ui.reader.commits().get(index).map(|row| Action::Reader(Read::Commit(row.oid.clone()))),
+        "readfile" => tab.ui.reader.files().get(index).map(|file| Action::Reader(Read::File(file.path.clone()))),
+        "readclose" => Some(Action::Reader(Read::Close)),
         "branches" => Some(Action::Refs(refs::Action::ToggleList)),
         "find" => {
             tab.ui.refs.find.update(cx, |input, cx| input.set_text(argument, cx));
@@ -533,6 +551,7 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
                 && !tab.loading_page
                 && !tab.ui.search.loading()
                 && !tab.ui.blame.reading()
+                && (!tab.ui.reader.open() || tab.ui.reader.settled())
                 && !tab.ui.amend.as_ref().is_some_and(|amend| amend.original.is_none())
         };
         let present = |cx: &mut gpui::AsyncApp, nudge: f32| {

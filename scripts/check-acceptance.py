@@ -19,6 +19,7 @@ CORE_SCENARIOS = {
 }
 ADDITIONAL_SUITE_SIZES = (15, 21, 21, 13, 14, 15, 17, 15, 15, 17, 12, 12, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12])
 OVERVIEW_SCENARIOS = 63
+READER_SCENARIOS = 5
 
 
 def waves():
@@ -28,6 +29,7 @@ def waves():
         name = f"gap-{phase:02}"
         yield f"--acceptance-{name}", name
     yield "--acceptance-overview", "overview"
+    yield "--acceptance-reader", "reader"
 
 
 def limit(wave):
@@ -39,7 +41,7 @@ def check(output):
         f"GAP{phase:02}{n:02}"
         for phase, size in enumerate(ADDITIONAL_SUITE_SIZES, start=1)
         for n in (range(1, size + 1) if isinstance(size, int) else size)
-    } | {f"OVW{n:02}" for n in range(1, OVERVIEW_SCENARIOS + 1)}
+    } | {f"OVW{n:02}" for n in range(1, OVERVIEW_SCENARIOS + 1)} | {f"RDR{n:02}" for n in range(1, READER_SCENARIOS + 1)}
     executable = APP / "MacOS/fastkraken"
     results = []
     with tempfile.TemporaryDirectory(prefix="fastkraken-empty-path-") as empty:
