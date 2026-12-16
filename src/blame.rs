@@ -675,6 +675,7 @@ fn open(tab: &mut Tab, mut request: Request, cx: &mut Context<Tab>) {
     if tab.repo.is_none() {
         return;
     }
+    crate::reader::leave(&mut tab.ui);
     let state = &mut tab.ui.blame;
     if let Some(open) = &state.open {
         request.owner = open.request.owner.clone();

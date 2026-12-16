@@ -433,6 +433,7 @@ fn open(tab: &mut Tab, mut request: Request, cx: &mut Context<Tab>) {
     if tab.repo.is_none() {
         return;
     }
+    crate::reader::leave(&mut tab.ui);
     let state = &mut tab.ui.file_history;
     if let Some(open) = &state.open {
         request.back = open.request.back.clone();

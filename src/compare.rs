@@ -760,7 +760,7 @@ pub(crate) fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .when(state.names.is_some() && comparing.as_ref().is_some_and(|(_, to, _)| *to != Rev::WorkingTree), |d| {
             d.child(fork_switch(comparing.as_ref().is_some_and(|(_, _, since)| *since), cx))
         })
-        .when(state.count() == 1 && state.picks_working_tree(), |d| {
+        .when(state.count() <= 1, |d| {
             d.children(crate::reader::picked_button(ui, cx).map(|button| div().pt(px(2.)).flex().child(button)))
         })
         .when(state.count() > 1, |d| {

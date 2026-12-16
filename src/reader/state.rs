@@ -47,7 +47,6 @@ pub(super) enum List {
 }
 
 pub(super) struct Leaf {
-    pub(super) commit: Option<Commit>,
     pub(super) change: Change,
     pub(super) files: Vec<ChangedFile>,
     pub(super) notes: Vec<Note>,
@@ -69,6 +68,7 @@ pub(super) struct Open {
     pub(super) rows: Vec<Commit>,
     pub(super) paging: bool,
     pub(super) at: At,
+    pub(super) commit: Option<Commit>,
     pub(super) leaf: Option<Leaf>,
     pub(super) leaf_problem: Option<Problem>,
     pub(super) file: Option<PathBuf>,
@@ -97,6 +97,7 @@ impl Open {
             rows: Vec::new(),
             paging: false,
             at: At::Together,
+            commit: None,
             leaf: None,
             leaf_problem: None,
             file: None,
@@ -180,11 +181,6 @@ impl State {
         self.open.as_ref()?.resolved.as_ref()
     }
 
-    pub(crate) fn problem(&self) -> Option<&Problem> {
-        let open = self.open.as_ref()?;
-        open.problem.as_ref().or(open.leaf_problem.as_ref()).or(open.page_problem.as_ref())
-    }
-
     pub(crate) fn at(&self) -> Option<&At> {
         self.open.as_ref().map(|open| &open.at)
     }
@@ -212,6 +208,10 @@ impl State {
 
     pub(crate) fn filter_bases(&self, text: &str, cx: &mut gpui::App) {
         self.picker.filter.update(cx, |field, cx| field.set_text(text, cx));
+    }
+
+    pub(super) fn unlisted(&self) -> bool {
+        matches!(self.listed, Some(Err(_)))
     }
 
     pub(crate) fn settled(&self) -> bool {
@@ -267,6 +267,20 @@ pub(crate) fn leave(ui: &mut Ui) {
     ui.reader.close();
 }
 
+pub(crate) fn hides(ui: &Ui, action: &view::Action) -> Option<&'static str> {
+    use view::Action as A;
+    if !showing(ui) {
+        return None;
+    }
+    match action {
+        A::ToggleSidebar | A::TogglePanel => Some("Close Reader to show or hide the side panels"),
+        A::Sidebar(crate::sidebar::Action::FocusFilter) => Some("Close Reader to filter the sidebar"),
+        A::FileList(crate::file_list::Action::Filter(_)) => Some("Close Reader to filter the list of files"),
+        A::Commit | A::CommitAll => Some("Close Reader to commit"),
+        _ => None,
+    }
+}
+
 pub(crate) fn refusal(ui: &Ui) -> Option<String> {
     if ui.rebase_editor.open() {
         return Some("Finish or cancel the interactive rebase first".to_owned());
@@ -296,12 +310,16 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         }
         Action::Together => {
-            if tab.ui.reader.open.as_ref().is_some_and(Open::together) {
+            let Some(open) = tab.ui.reader.open.as_mut() else { return };
+            if open.together() {
+                open.list = List::Commits;
                 turn(tab, At::Together, cx);
             }
         }
         Action::Commit(oid) => {
-            if tab.ui.reader.resolved().is_some_and(|found| found.commits.contains(&oid)) {
+            let Some(open) = tab.ui.reader.open.as_mut() else { return };
+            if open.resolved.as_ref().is_some_and(|found| found.commits.contains(&oid)) {
+                open.list = List::Commits;
                 turn(tab, At::Commit(oid), cx);
             }
         }
@@ -480,8 +498,11 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
     let ticket = state.page_ticket;
     let Some(open) = state.open.as_mut() else { return };
     if open.at != at {
+        open.commit = None;
         open.leaf = None;
         open.lost = None;
+        open.page = None;
+        open.page_problem = None;
         open.file_scroll = UniformListScrollHandle::new();
         open.message_scroll = ScrollHandle::new();
     }
@@ -492,7 +513,7 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
         At::Together => {
             let net = open.resolved.as_ref().and_then(|found| found.net.clone());
             match net {
-                Some(net) => show(tab, Leaf { commit: None, change: net.change, files: net.files, notes: Vec::new() }, cx),
+                Some(net) => show(tab, Leaf { change: net.change, files: net.files, notes: Vec::new() }, cx),
                 None => {
                     open.leaf = None;
                     open.page = None;
@@ -512,32 +533,38 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
         move || {
             let commit = local.commits(std::slice::from_ref(&oid))?.pop();
             let commit = commit.ok_or(Problem::Missing { oid: oid.clone(), partial: false })?;
-            Ok::<_, Problem>((local.group(&commit)?, local.message(&oid)?))
+            let message = local.message(&oid)?;
+            let group = local.group(&commit);
+            Ok::<_, Problem>((commit, message, group))
         },
-        move |tab, result: Result<(Group, Message), Problem>, cx| {
+        move |tab, result: Result<(Commit, Message, Result<Group, Problem>), Problem>, cx| {
             if tab.epoch != epoch || tab.ui.reader.page_ticket != ticket {
                 return;
             }
-            match result {
-                Ok((group, message)) => {
-                    let Group { commit, change, files, notes } = group;
-                    let words = &tab.ui.reader.message;
-                    let subject = if message.subject.is_empty() { "No commit message" } else { &message.subject };
-                    words.subject.update(cx, |field, cx| field.show(subject, cx));
-                    words.body.update(cx, |field, cx| field.show(&message.body, cx));
-                    show(tab, Leaf { commit: Some(commit), change, files, notes }, cx);
-                }
+            let State { open, message: words, .. } = &mut tab.ui.reader;
+            let Some(open) = open.as_mut() else { return };
+            let group = result.and_then(|(commit, message, group)| {
+                words.subject.update(cx, |field, cx| field.show(subject(&message.subject), cx));
+                words.body.update(cx, |field, cx| field.show(&message.body, cx));
+                open.commit = Some(commit);
+                group
+            });
+            match group {
+                Ok(Group { change, files, notes, .. }) => show(tab, Leaf { change, files, notes }, cx),
                 Err(problem) => {
-                    if let Some(open) = tab.ui.reader.open.as_mut() {
-                        open.reading = false;
-                        open.leaf = None;
-                        open.leaf_problem = Some(problem);
-                    }
+                    open.reading = false;
+                    open.leaf = None;
+                    open.page = None;
+                    open.leaf_problem = Some(problem);
                 }
             }
             cx.notify();
         },
     );
+}
+
+pub(super) fn subject(written: &str) -> &str {
+    if written.trim().is_empty() { "No commit message" } else { written }
 }
 
 fn followed(files: &[ChangedFile], wanted: &PathBuf) -> Option<usize> {

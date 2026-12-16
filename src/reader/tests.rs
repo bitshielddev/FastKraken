@@ -369,7 +369,7 @@ fn a_push_offers_the_branch_while_it_has_its_own_commits_and_the_pushed_ones_oth
         assert_eq!(sheet.read(&pushed).commits, [capped.as_str(), noted.as_str()]);
         let sends = [created("archive/main"), went("backup/main", &capped, &noted), sent];
         assert_eq!(offered("main", &sends), Some(pushed));
-        assert_eq!(offered("main", &[created("archive/main")]), Some(branch("main")));
+        assert_eq!(offered("main", &[created("archive/main")]), None);
         assert_eq!(offered("main", &[went("origin/main", &noted, &capped)]), None);
     }
 }
@@ -986,8 +986,33 @@ fn a_partial_clone_reads_what_it_holds_without_its_attributes_or_trees() {
     assert_eq!(bare_history.file(unknown, guide), Err(Problem::Missing { oid: unknown.into(), partial: true }));
     assert_eq!(sheet.local.file(unknown, guide), Err(Problem::Missing { oid: unknown.into(), partial: false }));
     assert_eq!(bare_history.message(&shorter).unwrap().subject, "Shorten the guide");
-    let refused = bare_history.resolve(&Scope::Commit(shorter), None).unwrap_err();
+    let read = bare_history.resolve(&Scope::Commit(shorter.clone()), None).unwrap();
+    assert_eq!((read.net, read.commits.as_slice()), (None, std::slice::from_ref(&shorter)));
+    let row = bare_history.commits(&read.commits).unwrap().pop().unwrap();
+    let refused = bare_history.group(&row).unwrap_err();
     assert!(matches!(refused, Problem::Missing { partial: true, .. }), "{refused:?}");
+}
+
+#[test]
+fn a_commit_without_a_message_is_listed_by_words() {
+    assert_eq!(super::state::subject(""), "No commit message");
+    assert_eq!(super::state::subject(" "), "No commit message");
+    assert_eq!(super::state::subject("Label contours"), "Label contours");
+}
+
+#[test]
+fn a_branch_with_nothing_of_its_own_names_both_sides() {
+    let sheet = Sheet::new(Remote::Hosted);
+    let said = |scope: &Scope| {
+        let read = sheet.read(scope);
+        assert_eq!(read.empty(), Some(Empty::Commits));
+        scope.settled_by(&read)
+    };
+    assert_eq!(said(&branch("main")).as_deref(), Some("Every commit on main is already in origin/main."));
+    assert_eq!(said(&against("main", "refs/heads/main")).as_deref(), Some("Every commit on main is already in main."));
+    let at = Scope::Branch { branch: "main".into(), base: Base::Commit(sheet.atlas.cache.clone()) };
+    let words = format!("Every commit on main is already in {}.", &sheet.atlas.cache[..7]);
+    assert_eq!(said(&at), Some(words));
 }
 
 #[test]

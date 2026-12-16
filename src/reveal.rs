@@ -146,6 +146,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
 }
 
 fn choose(tab: &mut Tab, selection: &Selection, window: &mut Window, cx: &mut Context<Tab>) {
+    crate::reader::leave(&mut tab.ui);
     if tab.ui.selection.as_ref() != Some(selection) {
         tab.dispatch(view::Action::Select(selection.clone()), window, cx);
     }

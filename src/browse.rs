@@ -715,6 +715,7 @@ fn open(tab: &mut Tab, rev: Rev, window: &mut Window, cx: &mut Context<Tab>) {
     {
         return;
     }
+    crate::reader::leave(&mut tab.ui);
     crate::blame::leave(tab);
     crate::file_history::leave(tab);
     let wanted = owner_of(&rev);

@@ -1,7 +1,7 @@
 use super::{
-    Action, Empty, Problem, Remedy, Scope,
+    Action, Empty, Problem, Remedy, Resolved, Scope,
     bases,
-    state::{At, List, Open, Page},
+    state::{At, List, Open, Page, subject},
 };
 use crate::{
     diff_doc, kit,
@@ -16,7 +16,9 @@ use gpui::{
 };
 use std::ops::Range;
 
+const TOGETHER: &str = "All changes together";
 const LISTS: f32 = 320.;
+const TITLE_LINE: f32 = 18.;
 
 pub(super) fn selected(count: usize, hidden: usize) -> String {
     match hidden {
@@ -33,9 +35,12 @@ impl Open {
     pub(crate) fn title(&self) -> String {
         match &self.scope {
             Scope::Commits(picks) => selected(picks.len(), self.hidden),
-            scope => match (&self.resolved, scope) {
+            scope => match (self.resolved.as_ref().filter(|_| self.problem.is_none()), scope) {
                 (Some(found), _) => found.title.clone(),
-                (None, Scope::Branch { branch, .. }) => branch.to_string_lossy().into_owned(),
+                (None, Scope::Branch { branch, base }) => {
+                    let branch = branch.to_string_lossy();
+                    base.place().map_or_else(|| branch.clone().into_owned(), |place| format!("{place} ← {branch}"))
+                }
                 (None, Scope::Pushed { place, .. }) => format!("Pushed to {place}"),
                 (None, Scope::Commit(oid)) => format!("Commit {}", short(oid)),
                 (None, Scope::Commits(_)) => String::new(),
@@ -50,6 +55,16 @@ impl Open {
             Scope::Commit(_) | Scope::Commits(_) => changed,
             _ => [Some(commits(found.commits.len())), changed].into_iter().flatten().reduce(|all, part| format!("{all} · {part}")),
         }
+    }
+
+    fn unread(&self) -> Option<String> {
+        if let Some(problem) = &self.leaf_problem {
+            let At::Commit(oid) = &self.at else { return Some(problem.text()) };
+            return Some(format!("Could not list the files of commit {}. {}", short(oid), problem.text()));
+        }
+        let problem = self.page_problem.as_ref()?;
+        let path = self.file.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
+        Some(format!("Could not show {path}. {}", problem.text()))
     }
 
     fn notes(&self) -> Vec<String> {
@@ -79,6 +94,11 @@ impl super::State {
         self.open.as_ref().map(Open::notes).unwrap_or_default()
     }
 
+    pub(crate) fn trouble(&self) -> Option<String> {
+        let open = self.open.as_ref()?;
+        open.problem.as_ref().map(Problem::text).or_else(|| open.unread())
+    }
+
     pub(crate) fn blank(&self) -> Option<String> {
         let open = self.open.as_ref()?;
         let found = open.resolved.as_ref()?;
@@ -99,12 +119,34 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let Some(open) = ui.reader.open.as_ref() else { return bar };
     let choosing = super::choosing(ui);
     let branch = matches!(open.scope, Scope::Branch { .. });
+    let (repo, size, clipped) = (crate::repos::shown(ui, cx), open.size(), kit::Clipped::default());
+    let whole = size.as_ref().map_or_else(|| open.title(), |size| format!("{} · {size}", open.title()));
     let rule = || div().w(px(1.)).h(px(18.)).mx_1().flex_shrink_0().bg(rgb(palette().line_strong));
     bar.child(kit::icon("book").ml(px(6.)).size(px(15.)).flex_shrink_0().text_color(rgb(palette().accent)))
-        .child(kit::fit(crate::repos::shown(ui, cx)).size(12.5).color(palette().text_2))
+        .child(
+            div()
+                .id("reader-repository")
+                .flex_shrink_0()
+                .max_w(relative(0.25))
+                .flex()
+                .child(kit::fit(repo.clone()).size(12.5).color(palette().text_2).clipped(&clipped))
+                .tooltip(kit::tip_when_clipped(repo, &clipped)),
+        )
         .child(rule())
-        .child(kit::fit(open.title()).size(TEXT_BASE).weight(FontWeight::SEMIBOLD))
-        .when_some(open.size(), |d, size| d.child(kit::fit(size).size(TEXT_SMALL).color(palette().text_3)))
+        .child(
+            div()
+                .id("reader-scope")
+                .min_w_0()
+                .h(px(TITLE_LINE))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_2()
+                .overflow_hidden()
+                .child(kit::fit(open.title()).size(TEXT_BASE).weight(FontWeight::SEMIBOLD))
+                .when_some(size, |d, size| d.child(kit::fit(size).size(TEXT_SMALL).color(palette().text_3)))
+                .tooltip(kit::tip(whole)),
+        )
         .when(open.resolving, |d| d.child(kit::spinner("reader-resolving")))
         .child(kit::grow())
         .when(branch, |d| {
@@ -185,15 +227,28 @@ fn failed<T: Desk>(open: &Open, problem: &Problem, cx: &Context<T>) -> Div {
     ])
 }
 
-fn nothing<T: Desk>(open: &Open, empty: Empty, cx: &Context<T>) -> Div {
-    let branch = matches!(open.scope, Scope::Branch { .. });
-    let why = match &open.scope {
-        Scope::Branch { .. } => "The branch holds nothing that the one it is compared with does not already have.",
-        _ => "",
-    };
+fn interrupted<T: Desk>(open: &Open, text: String, cx: &Context<T>) -> Div {
+    let buttons = div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .gap_2()
+        .when(open.together() && open.at != At::Together, |d| {
+            d.child(kit::btn("reader-all-together", TOGETHER).primary().on(view::Action::Reader(Action::Together), cx))
+        })
+        .child(kit::btn("reader-read-again", "Try again").on(view::Action::Reader(Action::Retry), cx));
     centred([
-        sentence(empty.text().to_owned()),
-        div().when(!why.is_empty(), |d| d.child(kit::muted(why))).into_any_element(),
+        kit::icon("alert").size(px(20.)).text_color(rgb(palette().modified)).into_any_element(),
+        sentence(text),
+        buttons.into_any_element(),
+    ])
+}
+
+fn nothing<T: Desk>(open: &Open, found: &Resolved, cx: &Context<T>) -> Div {
+    let branch = matches!(open.scope, Scope::Branch { .. });
+    centred([
+        sentence(Empty::Commits.text().to_owned()),
+        div().children(open.scope.settled_by(found).map(kit::muted)).into_any_element(),
         div()
             .flex()
             .gap_2()
@@ -219,7 +274,7 @@ pub(crate) fn render<T: Desk>(app: &T, _: &mut Window, cx: &mut Context<T>) -> D
         return shell.child(loading("reader-loading", "Finding the commits…"));
     };
     if found.empty() == Some(Empty::Commits) {
-        return shell.child(nothing(open, Empty::Commits, cx));
+        return shell.child(nothing(open, found, cx));
     }
     shell.child(
         div()
@@ -284,7 +339,7 @@ fn commit_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyEle
     };
     if index < together {
         return line(open.at == At::Together)
-            .child(kit::fit("All changes together").size(12.5).weight(FontWeight::MEDIUM).grow())
+            .child(kit::fit(TOGETHER).size(12.5).weight(FontWeight::MEDIUM).grow())
             .on_click(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Reader(Action::Together), w, cx)))
             .into_any_element();
     }
@@ -296,9 +351,10 @@ fn commit_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyEle
             .on_click(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Reader(Action::MoreCommits), w, cx)))
             .into_any_element();
     };
-    let oid = row.oid.clone();
+    let (oid, named, clipped) = (row.oid.clone(), subject(&row.subject).to_owned(), kit::Clipped::default());
     line(open.at == At::Commit(oid.clone()))
-        .child(kit::fit(row.subject.clone()).size(12.5).grow())
+        .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
+        .tooltip(kit::tip_when_clipped(named, &clipped))
         .child(kit::fit(short(&row.oid).to_owned()).mono().size(TEXT_TINY).color(palette().text_3))
         .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Commit(oid.clone())), w, cx)))
         .into_any_element()
@@ -308,6 +364,7 @@ fn file_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
     let count = open.files().len();
     let named = match (&open.leaf, open.reading) {
         (None, true) => "Finding the files…".to_owned(),
+        (None, false) => "Files".to_owned(),
         _ if count == 1 => "1 file changed".to_owned(),
         _ => format!("{count} files changed"),
     };
@@ -351,7 +408,7 @@ fn file_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
 }
 
 fn message(ui: &Ui, open: &Open) -> Option<Div> {
-    let commit = open.leaf.as_ref()?.commit.as_ref()?;
+    let commit = open.commit.as_ref()?;
     let words = &ui.reader.message;
     let about = format!("{} · {} · {}", commit.author, view::when(commit.time, &commit.date, view::now()), short(&commit.oid));
     Some(
@@ -383,8 +440,8 @@ fn message(ui: &Ui, open: &Open) -> Option<Div> {
 
 fn reading<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
     let shell = div().flex_1().min_w_0().min_h_0().flex().flex_col().overflow_hidden().children(message(ui, open));
-    if let Some(problem) = open.leaf_problem.as_ref().or(open.page_problem.as_ref()) {
-        return shell.child(failed(open, problem, cx));
+    if let Some(text) = open.unread() {
+        return shell.child(interrupted(open, text, cx));
     }
     if open.leaf.is_some() && open.files().is_empty() {
         return shell.child(centred([sentence(Empty::Files.text().to_owned())]));

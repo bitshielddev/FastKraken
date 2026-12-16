@@ -18,7 +18,8 @@ pub(crate) fn after_push(repo: &Repository, branch: &OsStr, sent: &[Went]) -> Op
     let whole = Scope::Branch { branch: branch.to_owned(), base: Base::Suggested };
     let onto = Landscape::read(repo).ok().and_then(|found| whole.suggestion(found.known()));
     let resolved = onto.and_then(|onto| Local::of(repo).resolve(&whole, Some(&onto)).ok());
-    if resolved.is_some_and(|found| !found.commits.is_empty()) {
+    let empty = resolved.as_ref().is_some_and(|found| found.commits.is_empty());
+    if resolved.is_some() && !empty {
         return Some(whole);
     }
     let mut widest: Option<(usize, Scope)> = None;
@@ -30,7 +31,8 @@ pub(crate) fn after_push(repo: &Repository, branch: &OsStr, sent: &[Went]) -> Op
             widest = Some((count, scope));
         }
     }
-    widest.map(|(_, scope)| scope).or_else(|| sent.iter().any(|went| went.moved.is_none()).then_some(whole))
+    let created = sent.iter().any(|went| went.moved.is_none());
+    widest.map(|(_, scope)| scope).or_else(|| (created && !empty).then_some(whole))
 }
 
 pub(crate) fn offer(repo: &Repository, branch: &OsStr, sent: &[Went]) -> Option<(SharedString, view::Action)> {

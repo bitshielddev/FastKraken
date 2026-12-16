@@ -1807,8 +1807,8 @@ impl Tab {
         ) {
             self.ui.search.hide(cx);
         }
-        if reader::showing(&self.ui) && matches!(action, Action::ToggleSidebar | Action::TogglePanel) {
-            self.ui.notices.show(notice::Notice::new(Tone::Info, "Close Reader to show or hide the side panels", ""));
+        if let Some(reason) = reader::hides(&self.ui, &action) {
+            self.ui.notices.show(notice::Notice::new(Tone::Info, reason, ""));
             cx.notify();
             return;
         }
@@ -1913,6 +1913,7 @@ impl Tab {
             Action::Keys(action) => keys::dispatch(self, action, window, cx),
             Action::Profiles(action) => profiles::dispatch(self, action, window, cx),
             Action::ViewChanges => {
+                reader::leave(&mut self.ui);
                 if let Some(first) = self.ui.files.first() {
                     self.follow = Follow::Nothing;
                     self.ui.diff_open = true;
@@ -2048,6 +2049,7 @@ impl Tab {
                 cx.notify();
             }
             Action::FocusSummary => {
+                reader::leave(&mut self.ui);
                 if self.ui.panel_hidden {
                     self.dispatch(Action::TogglePanel, window, cx);
                 }
