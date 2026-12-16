@@ -260,7 +260,7 @@ pub(crate) fn history(repo: &Repository, view: &GraphView) -> Result<HistoryCapt
         };
         let refs: Vec<_> = label(OsStr::from_bytes(refs))
             .split(", ")
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && (view.shows_other_refs() || !crate::graph_view::other_ref(s)))
             .map(str::to_owned)
             .collect();
         rows.push(json!({"oid":String::from_utf8_lossy(oid),"parents":String::from_utf8_lossy(parents).split_whitespace().collect::<Vec<_>>(),
@@ -328,6 +328,23 @@ mod tests {
             history(&f.repo, &GraphView::default()).unwrap().rows.len(),
             2
         );
+    }
+    #[test]
+    fn other_refs_are_listed_and_named_only_when_the_graph_shows_them() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "root"]);
+        f.git(&["update-ref", "refs/tool/base", "HEAD"]);
+        f.git(&["switch", "-q", "--detach"]);
+        f.git(&["commit", "--allow-empty", "-qm", "checkpoint"]);
+        f.git(&["update-ref", "refs/tool/1", "HEAD"]);
+        f.git(&["switch", "-q", "main"]);
+        let usual = history(&f.repo, &GraphView::default()).unwrap().rows;
+        assert_eq!(usual.len(), 1);
+        assert_eq!(usual[0]["refs"], json!(["HEAD -> main"]));
+        let wide = GraphView { other_refs: true, ..GraphView::default() };
+        let rows = history(&f.repo, &wide).unwrap().rows;
+        let refs: Vec<_> = rows.iter().map(|row| row["refs"].clone()).collect();
+        assert_eq!(refs, [json!(["refs/tool/1"]), json!(["HEAD -> main", "refs/tool/base"])]);
     }
     #[test]
     fn refuses_partial_clones_and_configured_filters_without_spawning_them() {

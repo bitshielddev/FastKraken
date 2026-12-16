@@ -540,10 +540,15 @@ fn hidden_labels(ui: &Ui, oid: &str, cx: &App) -> Vec<Entry> {
         .into_iter()
         .skip(view::SHOWN_LABELS)
         .flat_map(|label| {
-            let remote = label.remote.map(|name| (kit::Chip::Remote, Target::RemoteBranch(name.as_str().into()), name));
-            label.target.map(|target| (label.chip, target, label.name)).into_iter().chain(remote)
+            let remote = label.remote.map(|name| (kit::Chip::Remote, Some(Target::RemoteBranch(name.as_str().into())), name));
+            [(label.chip, label.target, label.name)].into_iter().chain(remote)
         })
         .map(|(chip, target, name)| {
+            let Some(target) = target else {
+                let copy = view::Action::CopyText { text: name.clone(), what: "ref name" };
+                let row = Entry { action: Some(copy), ..submenu("ref.copy-other", "Copy ref name".into(), "copy", Group::Copy, Vec::new()) };
+                return submenu("label", name, "commit", Group::Switch, vec![row]);
+            };
             let icon = match chip {
                 kit::Chip::Remote => "cloud",
                 kit::Chip::Tag => "tag",
@@ -1176,9 +1181,9 @@ mod tests {
         assert_eq!(ids(Bar::Window), ["tab.next", "tab.previous", "tab.rename"]);
         assert_eq!(bar_index(Bar::File, "repo.labels"), None);
         assert_eq!(ids(Bar::Edit), ["repo.find", "view.find-next", "view.find-previous"]);
-        assert_eq!(ids(Bar::View), ["overview.show", "view.sidebar", "view.panel", "view.diff-mode", "view.activity", "repo.labels", "graph.only-current", "graph.author", "view.filter-sidebar", "view.zoom-in", "view.zoom-out", "view.actual-size"]);
+        assert_eq!(ids(Bar::View), ["overview.show", "view.sidebar", "view.panel", "view.diff-mode", "view.activity", "repo.labels", "graph.only-current", "graph.other-refs", "graph.author", "view.filter-sidebar", "view.zoom-in", "view.zoom-out", "view.actual-size"]);
         assert_eq!(bar_index(Bar::View, "view.sidebar"), Some(2));
-        assert_eq!(bar_index(Bar::View, "view.zoom-in"), Some(10));
+        assert_eq!(bar_index(Bar::View, "view.zoom-in"), Some(11));
         assert_eq!(
             ids(Bar::Repository),
             [

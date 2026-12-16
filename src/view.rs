@@ -1767,6 +1767,9 @@ pub(crate) fn labels(remotes: &[String], decorations: &str) -> Vec<Label> {
                 return Some((0, head));
             } else if let Some(name) = label.strip_prefix("tag: ") {
                 (3, kit::Chip::Tag, name)
+            } else if crate::graph_view::other_ref(label) {
+                let other = Label { chip: kit::Chip::Plain, name: label.to_owned(), target: None, remote: None };
+                return Some((4, other));
             } else if label.is_empty() || label.ends_with("/HEAD") {
                 return None;
             } else if crate::refs::remote_ref(remotes, label) {
@@ -1818,6 +1821,9 @@ pub(crate) fn labels_in_view(
     upstream: impl Fn(&str) -> Option<String>,
 ) -> Vec<Label> {
     let mut shown = labels(remotes, decorations);
+    if !view.shows_other_refs() {
+        shown.retain(|label| label.chip != kit::Chip::Plain);
+    }
     if view.filtered() {
         shown.retain(|label| {
             label.chip == kit::Chip::Head
@@ -1842,6 +1848,7 @@ pub(crate) fn label_tip(items: &[crate::refs::NamedRef], label: &Label) -> Strin
     use crate::commands::Target;
     let mut lines = Vec::new();
     match &label.target {
+        None if label.chip == kit::Chip::Plain => lines.push(format!("{}\nNot a branch or tag", label.name)),
         None => lines.push("Detached HEAD: no branch is checked out".to_owned()),
         Some(Target::Branch(_)) => {
             let kind = if label.chip == kit::Chip::Head { "Checked-out branch" } else { "Local branch" };
@@ -3712,6 +3719,21 @@ mod tests {
         assert_eq!(names(&solo), [pair("main", None), pair("up/x", None)]);
         let current = GraphView { only_current: true, upstream: Some("refs/remotes/origin/main".into()), ..GraphView::default() };
         assert_eq!(names(&current), [pair("main", Some("origin/main"))]);
+    }
+
+    #[test]
+    fn a_ref_outside_branches_and_tags_is_a_plain_label_shown_only_on_request() {
+        use crate::graph_view::GraphView;
+        let decorations = "refs/tool/checkpoints/1, HEAD -> main, tag: v1";
+        let shown = |view: &GraphView| labels_in_view(&[], decorations, view, Some("main"), |_: &str| None);
+        let names = |view: &GraphView| -> Vec<String> { shown(view).into_iter().map(|label| label.name).collect() };
+        assert_eq!(names(&GraphView::default()), ["main", "v1"]);
+        let wide = GraphView { other_refs: true, ..GraphView::default() };
+        assert_eq!(names(&wide), ["main", "v1", "refs/tool/checkpoints/1"]);
+        let other = shown(&wide).pop().unwrap();
+        assert!(other.chip == kit::Chip::Plain && other.target.is_none());
+        assert_eq!(label_tip(&[], &other), "refs/tool/checkpoints/1\nNot a branch or tag");
+        assert_eq!(names(&GraphView { only_current: true, ..wide }), ["main"]);
     }
 
     #[test]

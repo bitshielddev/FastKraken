@@ -832,14 +832,16 @@ impl Repository {
         Ok(!refs.trim_ascii().is_empty())
     }
 
-    pub(crate) fn search_history(&self, query: &str, limit: usize) -> Result<Vec<Commit>> {
+    pub(crate) fn search_history(&self, query: &str, limit: usize, other_refs: bool) -> Result<Vec<Commit>> {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let revisions = GraphView { other_refs, ..GraphView::default() }.history_args();
         let matching = |pattern: String| {
             Self::read_log(
                 self.log_command(false)
-                    .args(["--exclude=refs/stash", crate::journal::HIDDEN, "--all", "--regexp-ignore-case", "--fixed-strings"])
+                    .args(&revisions)
+                    .args(["--regexp-ignore-case", "--fixed-strings"])
                     .arg(pattern)
                     .arg(format!("--max-count={limit}")),
             )
@@ -849,7 +851,7 @@ impl Repository {
         if commits.is_empty() {
             commits = by_author;
         } else if !by_author.is_empty() {
-            commits = self.in_history_order(commits, by_author, limit)?;
+            commits = self.in_history_order(&revisions, commits, by_author, limit)?;
         }
         if (4..=64).contains(&query.len()) && query.bytes().all(|b| b.is_ascii_hexdigit()) {
             let prefix = query.to_ascii_lowercase();
@@ -865,7 +867,13 @@ impl Repository {
         Ok(commits)
     }
 
-    fn in_history_order(&self, first: Vec<Commit>, second: Vec<Commit>, limit: usize) -> Result<Vec<Commit>> {
+    fn in_history_order(
+        &self,
+        revisions: &[OsString],
+        first: Vec<Commit>,
+        second: Vec<Commit>,
+        limit: usize,
+    ) -> Result<Vec<Commit>> {
         let mut all = first;
         for commit in second {
             if !all.iter().any(|row| row.oid == commit.oid) {
@@ -873,7 +881,7 @@ impl Repository {
             }
         }
         let wanted = all.iter().map(|row| row.oid.clone()).collect::<HashSet<_>>();
-        let at = self.positions(&GraphView::default().history_args(), &wanted, &AtomicBool::new(false))?;
+        let at = self.positions(revisions, &wanted, &AtomicBool::new(false))?;
         all.sort_by_key(|row| at.get(&row.oid).copied().unwrap_or(usize::MAX));
         all.truncate(limit);
         Ok(all)

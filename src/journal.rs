@@ -1837,7 +1837,7 @@ pub(crate) mod tests {
         keep(&f.repo, 7, &[kept.clone()]).unwrap();
         let listed = f.repo.history(0, 10).unwrap();
         assert!(listed.iter().all(|row| row.oid != kept), "{listed:?}");
-        let found = f.repo.search_history("Pitch", 10).unwrap();
+        let found = f.repo.search_history("Pitch", 10, false).unwrap();
         assert!(found.is_empty());
         let mut log = f.repo.log_command(false);
         log.arg(&kept).arg("--max-count=1");

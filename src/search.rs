@@ -170,9 +170,10 @@ pub fn refresh(tab: &mut Tab, force: bool, cx: &mut Context<Tab>) {
                 return;
             }
             let Some(repo) = tab.repo.clone() else { return };
+            let other_refs = tab.ui.graph_view.other_refs;
             Tab::work(
                 cx,
-                move || repo.search_history(&query, limit + 1),
+                move || repo.search_history(&query, limit + 1, other_refs),
                 move |tab, result, cx| {
                     let state = &mut tab.ui.search;
                     if tab.epoch != epoch || state.ticket != ticket {
@@ -438,9 +439,9 @@ mod tests {
         f.git(&["commit", "--allow-empty", "-m", "New commit"]);
         let tip = f.repo.history(1, 1).unwrap().remove(0);
 
-        assert_eq!(f.repo.search_history("CASE [substance]", 1).unwrap(), [tip.clone()]);
-        assert_eq!(f.repo.search_history(&tip.oid[..8].to_ascii_uppercase(), 1).unwrap(), [tip]);
-        assert!(f.repo.search_history("--all", 10).unwrap().is_empty());
+        assert_eq!(f.repo.search_history("CASE [substance]", 1, false).unwrap(), [tip.clone()]);
+        assert_eq!(f.repo.search_history(&tip.oid[..8].to_ascii_uppercase(), 1, false).unwrap(), [tip]);
+        assert!(f.repo.search_history("--all", 10, false).unwrap().is_empty());
     }
 
     #[test]
@@ -456,11 +457,28 @@ mod tests {
         by("Aspen Walker", "aspen@juniper.invalid", "Mark the camp");
         by("Cedar Contributor", "cedar@example.invalid", "Juniper berries ripen");
         let subjects = |limit| -> Vec<String> {
-            f.repo.search_history("JUNIPER", limit).unwrap().into_iter().map(|row| row.subject).collect()
+            f.repo.search_history("JUNIPER", limit, false).unwrap().into_iter().map(|row| row.subject).collect()
         };
         assert_eq!(subjects(10), ["Juniper berries ripen", "Mark the camp", "Survey the ridge", "Plant juniper"]);
         assert_eq!(subjects(2), ["Juniper berries ripen", "Mark the camp"]);
-        assert!(f.repo.search_history("1700000000", 10).unwrap().is_empty());
+        assert!(f.repo.search_history("1700000000", 10, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn commits_only_on_other_refs_are_found_only_when_the_graph_shows_them() {
+        let f = Fixture::new();
+        let by = |author: &str, subject: &str| f.git(&["commit", "--allow-empty", "-qm", subject, &format!("--author={author} <a@example.invalid>")]);
+        by("Aspen", "Mark the camp");
+        f.git(&["switch", "-q", "--detach"]);
+        by("Cedar", "Mark the checkpoint");
+        by("Mark", "Second save");
+        f.git(&["update-ref", "refs/tool/checkpoints/1", "HEAD"]);
+        f.git(&["switch", "-q", "main"]);
+        let subjects = |other_refs| -> Vec<String> {
+            f.repo.search_history("mark", 10, other_refs).unwrap().into_iter().map(|row| row.subject).collect()
+        };
+        assert_eq!(subjects(false), ["Mark the camp"]);
+        assert_eq!(subjects(true), ["Second save", "Mark the checkpoint", "Mark the camp"]);
     }
 
     #[test]
@@ -469,10 +487,10 @@ mod tests {
         for index in 0..7 {
             f.git(&["commit", "--allow-empty", "-qm", &format!("Stake {index}")]);
         }
-        let found = f.repo.search_history("stake", 6).unwrap().len();
+        let found = f.repo.search_history("stake", 6, false).unwrap().len();
         assert_eq!(found, 6);
         assert_eq!(super::worded(false, None, found, 5), "Showing the first 5");
-        let found = f.repo.search_history("stake", 26).unwrap().len();
+        let found = f.repo.search_history("stake", 26, false).unwrap().len();
         assert_eq!(super::worded(false, None, found, 25), "7 matching commits");
         assert_eq!(super::worded(false, None, 1, 100), "1 matching commit");
         assert_eq!(super::worded(false, None, 0, 100), "No matching commits");

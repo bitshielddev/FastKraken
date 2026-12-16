@@ -183,7 +183,8 @@ impl Replay<'_> {
         self.hide_a_remote(dir).await?;
         self.delete_merged_branches(dir).await?;
         self.drop_a_branch_on_another(dir).await?;
-        self.tidy_the_sidebar(dir).await
+        self.tidy_the_sidebar(dir).await?;
+        self.show_other_refs(dir).await
     }
 
     fn drawn_columns(&mut self) -> Result<Widths> {
@@ -1896,6 +1897,88 @@ impl Replay<'_> {
         self.noticed("Undid: Drop 1 stash").await?;
         git_is(&root, &["stash", "list", "--format=%H %gs"], &stashes)?;
         git_is(&root, &["rev-parse", "HEAD"], &format!("{head}\n"))?;
+        self.pass();
+        Ok(())
+    }
+
+    async fn show_other_refs(&mut self, dir: &Path) -> Result<()> {
+        self.start("GAP0815");
+        let root = init(dir, "Cairn-saves")?;
+        record(&root, "camp.txt", "Camp\n", "Pitch the cairn camp")?;
+        git(&root, &["switch", "-q", "--detach"])?;
+        record(&root, "camp.txt", "Camp\nStove\n", "Save the camp")?;
+        let save = oid(&root, "HEAD")?;
+        git(&root, &["update-ref", "refs/tool/checkpoints/1", &save])?;
+        git(&root, &["switch", "-q", "main"])?;
+        let camp = oid(&root, "main")?;
+        for name in ["refs/tool/a", "refs/tool/b", "refs/tool/c"] {
+            git(&root, &["update-ref", name, &camp])?;
+        }
+        let refs = git(&root, &["show-ref"])?;
+        let everything = [save.clone(), camp.clone()];
+        let only = |name: &str| (name.to_owned(), None);
+
+        self.open(&root)?;
+        self.until("Cairn-saves open with only main's commit and label", |tab| {
+            tab.ui.repo == "Cairn-saves"
+                && graph_rows(tab) == [camp.clone()]
+                && graph_labels(tab) == [only("main")]
+                && tab.ui.refs.lists(Kind::Branch, "main")
+        })
+        .await?;
+        self.run_command("graph.other-refs")?;
+        self.until("the saved commit and every other label in the graph with no strip", |tab| {
+            graph_rows(tab) == everything
+                && graph_labels(tab)
+                    == ["refs/tool/checkpoints/1", "main", "refs/tool/c", "refs/tool/b", "refs/tool/a"].map(only)
+                && strip_reads(tab).is_empty()
+        })
+        .await?;
+        let tips = self.tab.read_with(self.cx, |tab, _| chips(tab, &save))?;
+        if tips != [("refs/tool/checkpoints/1".to_owned(), None, "refs/tool/checkpoints/1\nNot a branch or tag".to_owned())] {
+            return Err(format!("The saved commit's labels read {tips:?}").into());
+        }
+        self.action(Action::Menu(Some(view::Menu::Labels { oid: camp.clone(), at: point(px(400.), px(90.)) })))?;
+        let more = self.open_rows()?;
+        if more != [("label", "refs/tool/a".to_owned(), vec!["ref.copy-other"])] {
+            return Err(format!("The menu of further labels lists {more:?}").into());
+        }
+        self.action(Action::Dismiss)?;
+
+        self.action(Action::GraphView(graph_view::Action::ToggleStashes))?;
+        self.action(Action::GraphView(graph_view::Action::Clear))?;
+        self.until("the filter cleared with the other refs still shown", |tab| {
+            !tab.ui.graph_view.active() && graph_rows(tab) == everything
+        })
+        .await?;
+        let stored = self.remembered()?.ok_or("Nothing is remembered for Cairn-saves")?;
+        if stored["other_refs"] != true {
+            return Err(format!("state.json remembers the view {stored}").into());
+        }
+        self.relaunch().await?;
+        self.until("Cairn-saves reopened with its other refs shown", |tab| {
+            tab.ui.repo == "Cairn-saves" && tab.ui.graph_view.other_refs && graph_rows(tab) == everything
+        })
+        .await?;
+
+        self.action(Action::GraphView(graph_view::Action::Solo("refs/heads/main".into())))?;
+        self.until("only main soloed", |tab| graph_rows(tab) == [camp.clone()] && graph_labels(tab) == [only("main")]).await?;
+        let (rows, _) = self.palette_rows()?;
+        let disabled = rows.iter().find(|row| row.0 == "graph.other-refs").map(|row| (row.1.clone(), row.3.clone()));
+        if disabled != Some(("Hide other refs".to_owned(), Some("Stop soloing first".to_owned()))) {
+            return Err(format!("While soloing the command reads {disabled:?}").into());
+        }
+        self.action(Action::GraphView(graph_view::Action::StopSoloing))?;
+        self.until("the saved commit back", |tab| graph_rows(tab) == everything).await?;
+        self.run_command("graph.other-refs")?;
+        self.until("the other refs gone from the graph", |tab| {
+            graph_rows(tab) == [camp.clone()] && graph_labels(tab) == [only("main")]
+        })
+        .await?;
+        if let Some(stored) = self.remembered()? {
+            return Err(format!("With other refs hidden state.json still remembers {stored}").into());
+        }
+        git_is(&root, &["show-ref"], &refs)?;
         self.pass();
         Ok(())
     }

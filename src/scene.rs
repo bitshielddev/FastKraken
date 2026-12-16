@@ -222,6 +222,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "pin" => Some(Action::Pin(crate::pin::Action::Pin(format!("refs/heads/{argument}")))),
         "changescolumn" => Some(Action::Columns(crate::columns::Action::Toggle(crate::columns::Column::Changes))),
         "bodies" => Some(Action::Columns(crate::columns::Action::Bodies)),
+        "otherrefs" => Some(Action::GraphView(crate::graph_view::Action::ToggleOtherRefs)),
         "highlight" => tab.ui.history.get(index).map(|row| Action::Highlight(crate::highlight::Action::Show(row.oid.clone()))),
         "pickbranch" => Some(Action::Sidebar(crate::sidebar::Action::Pick {
             name: argument.into(),

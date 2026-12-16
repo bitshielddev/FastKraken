@@ -45,6 +45,8 @@ pub(crate) struct GraphView {
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) hide_stashes: bool,
     #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) other_refs: bool,
+    #[serde(deserialize_with = "storage::lenient")]
     pub(crate) author: Option<Person>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) pin: crate::pin::Pin,
@@ -89,6 +91,10 @@ fn pattern(name: &str) -> String {
     }
 }
 
+pub(crate) fn other_ref(label: &str) -> bool {
+    label.starts_with("refs/")
+}
+
 fn covers(entry: &str, full: &str) -> bool {
     entry == full || (entry.ends_with('/') && full.starts_with(entry))
 }
@@ -102,17 +108,25 @@ impl GraphView {
         self.filtered() || self.hide_stashes || self.author.is_some() || self.stale_months.is_some()
     }
 
-    pub(crate) fn listing(&self) -> (&BTreeSet<String>, &BTreeSet<String>, &BTreeSet<String>, bool, Option<&String>) {
-        (&self.hidden, &self.stale, &self.solo, self.only_current, self.upstream.as_ref().filter(|_| self.only_current))
+    pub(crate) fn listing(&self) -> (&BTreeSet<String>, &BTreeSet<String>, &BTreeSet<String>, bool, Option<&String>, bool) {
+        let upstream = self.upstream.as_ref().filter(|_| self.only_current);
+        (&self.hidden, &self.stale, &self.solo, self.only_current, upstream, self.other_refs)
+    }
+
+    pub(crate) fn shows_other_refs(&self) -> bool {
+        self.other_refs && self.solo.is_empty() && !self.only_current
     }
 
     pub(crate) fn history_args(&self) -> Vec<OsString> {
-        let excludes: Vec<OsString> = self
-            .hidden
-            .iter()
-            .chain(self.stale.iter().filter(|name| self.hidden_by(name).is_none()))
-            .map(|name| format!("--exclude={}", pattern(name)).into())
-            .collect();
+        let excluded = |prefix: &str| -> Vec<OsString> {
+            self.hidden
+                .iter()
+                .chain(self.stale.iter().filter(|name| self.hidden_by(name).is_none()))
+                .filter(|name| name.starts_with(prefix))
+                .map(|name| format!("--exclude={}", pattern(name)).into())
+                .collect()
+        };
+        let excludes = excluded("");
         let mut args: Vec<OsString> = Vec::new();
         if self.only_current {
             if let Some(upstream) = &self.upstream {
@@ -127,10 +141,17 @@ impl GraphView {
                     None => exact_glob(name).into(),
                 });
             }
-        } else {
+        } else if self.other_refs {
             args.extend(excludes);
             args.push("--exclude=refs/stash".into());
             args.push(crate::journal::HIDDEN.into());
+            args.push("--all".into());
+        } else {
+            for prefix in [BRANCHES, REMOTES, TAGS] {
+                args.extend(excluded(prefix));
+                args.push(format!("--glob={prefix}*").into());
+            }
+            args.push("--exclude=refs/*".into());
             args.push("--all".into());
         }
         if self.filtered() {
@@ -376,6 +397,7 @@ pub enum Action {
     StopSoloing,
     ToggleCurrent,
     ToggleStashes,
+    ToggleOtherRefs,
     Stale(Option<u32>),
     OpenAuthors,
     CloseAuthors,
@@ -436,6 +458,9 @@ fn change(tab: &mut Tab, widened: bool, window: &mut Window, cx: &mut Context<Ta
     }
     if tab.ui.graph_view.hide_stashes != before.hide_stashes {
         place_stashes(&mut tab.ui);
+    }
+    if tab.ui.graph_view.other_refs != before.other_refs {
+        crate::search::refresh(tab, true, cx);
     }
     remember(tab, cx);
 }
@@ -505,6 +530,10 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             });
         }
         Action::ToggleStashes => change(tab, false, window, cx, |view| view.hide_stashes = !view.hide_stashes),
+        Action::ToggleOtherRefs => {
+            let on = !tab.ui.graph_view.other_refs;
+            change(tab, on, window, cx, |view| view.other_refs = on);
+        }
         Action::Stale(months) => {
             if months.is_some_and(|months| !STALE_MONTHS.contains(&months)) {
                 tab.error("FastKraken hides remote branches idle for 1, 3, 6 or 12 months.".to_owned(), cx);
@@ -540,7 +569,9 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             if !tab.ui.graph_view.active() {
                 return;
             }
-            change(tab, true, window, cx, |view| *view = GraphView { pin: view.pin.clone(), ..GraphView::default() });
+            change(tab, true, window, cx, |view| {
+                *view = GraphView { pin: view.pin.clone(), other_refs: view.other_refs, ..GraphView::default() };
+            });
         }
     }
     cx.notify();
@@ -918,6 +949,26 @@ pub(crate) const COMMANDS: &[Command] = &[
     .icon("branch")
     .bar(Bar::View),
     Command::new(
+        "graph.other-refs",
+        Group::View,
+        |ui, _| if ui.graph_view.other_refs { "Hide other refs" } else { "Show other refs" }.into(),
+        |ui, target, _| {
+            if !on_repo(ui, target) {
+                Availability::Hidden
+            } else if ui.graph_view.only_current {
+                Availability::Disabled("Show all branches first".to_owned())
+            } else if !ui.graph_view.solo.is_empty() {
+                Availability::Disabled("Stop soloing first".to_owned())
+            } else {
+                Availability::Enabled
+            }
+        },
+        |_, _| Some(view::Action::GraphView(Action::ToggleOtherRefs)),
+    )
+    .words(&["graph", "checkpoints", "custom", "hidden", "notes", "namespaces"])
+    .icon("eye")
+    .bar(Bar::View),
+    Command::new(
         "graph.author",
         Group::View,
         |_, _| "Filter by author…".into(),
@@ -966,11 +1017,60 @@ mod tests {
     }
 
     #[test]
-    fn an_unfiltered_view_lists_every_ref_but_the_stash() {
-        assert_eq!(args(&GraphView::default()), ["--exclude=refs/stash", "--exclude=refs/fastkraken/*", "--all"]);
+    fn an_unfiltered_view_lists_branches_remotes_tags_and_every_head() {
+        let listed = ["--glob=refs/heads/*", "--glob=refs/remotes/*", "--glob=refs/tags/*", "--exclude=refs/*", "--all"];
+        assert_eq!(args(&GraphView::default()), listed);
         let quiet = GraphView { hide_stashes: true, author: Some(Person::default()), ..GraphView::default() };
-        assert_eq!(args(&quiet), ["--exclude=refs/stash", "--exclude=refs/fastkraken/*", "--all"]);
+        assert_eq!(args(&quiet), listed);
         assert!(!quiet.filtered() && quiet.active());
+    }
+
+    #[test]
+    fn showing_other_refs_lists_every_ref_but_the_stash_and_is_not_a_filter() {
+        let wide = GraphView { other_refs: true, ..GraphView::default() };
+        assert_eq!(args(&wide), ["--exclude=refs/stash", "--exclude=refs/fastkraken/*", "--all"]);
+        assert!(!wide.filtered() && !wide.active() && wide.shows_other_refs());
+        assert_ne!(wide.listing(), GraphView::default().listing());
+        let stored = serde_json::to_value(wide.stored().unwrap()).unwrap();
+        assert_eq!(serde_json::from_value::<GraphView>(stored).unwrap().sanitized(), wide);
+        let earlier: GraphView = serde_json::from_value(serde_json::json!({"hide_stashes": true})).unwrap();
+        assert!(!earlier.other_refs);
+        let solo = GraphView { solo: set(&["refs/heads/x"]), ..wide.clone() };
+        let current = GraphView { only_current: true, ..wide };
+        assert!(!solo.shows_other_refs() && !current.shows_other_refs());
+    }
+
+    #[test]
+    fn other_refs_stay_out_until_shown_while_a_detached_worktree_stays_in() {
+        let f = Fixture::new();
+        f.git(&["commit", "--allow-empty", "-qm", "Base"]);
+        f.git(&["switch", "-qc", "deep/side"]);
+        f.git(&["commit", "--allow-empty", "-qm", "Side"]);
+        f.git(&["switch", "-q", "--detach", "main"]);
+        f.git(&["commit", "--allow-empty", "-qm", "Tagged"]);
+        f.git(&["tag", "v1"]);
+        f.git(&["commit", "--allow-empty", "-qm", "Fetched"]);
+        f.git(&["update-ref", "refs/remotes/origin/deep/far", "HEAD"]);
+        f.git(&["switch", "-q", "--detach", "main"]);
+        f.git(&["commit", "--allow-empty", "-qm", "Checkpoint"]);
+        f.git(&["update-ref", "refs/tool/checkpoints/a/1", "HEAD"]);
+        f.git(&["switch", "-q", "main"]);
+        let camp = f.dir.join("camp");
+        f.git(&["worktree", "add", "-q", "--detach", camp.to_str().unwrap()]);
+        f.git(&["-C", camp.to_str().unwrap(), "commit", "--allow-empty", "-qm", "In the worktree"]);
+        let subjects = |view: &GraphView| -> BTreeSet<String> {
+            f.repo.history_in(view, 0, 10).unwrap().into_iter().map(|row| row.subject).collect()
+        };
+        let usual = set(&["Base", "Side", "Tagged", "Fetched", "In the worktree"]);
+        assert_eq!(subjects(&GraphView::default()), usual);
+        let wide = GraphView { other_refs: true, ..GraphView::default() };
+        let mut everything = usual.clone();
+        everything.insert("Checkpoint".to_owned());
+        assert_eq!(subjects(&wide), everything);
+        let hidden = GraphView { hidden: set(&["refs/heads/deep/side", "refs/tags/"]), ..GraphView::default() };
+        assert_eq!(subjects(&hidden), set(&["Base", "Tagged", "Fetched", "In the worktree"]));
+        let remotes = GraphView { hidden: set(&["refs/remotes/origin/"]), ..GraphView::default() };
+        assert_eq!(subjects(&remotes), set(&["Base", "Side", "Tagged", "In the worktree"]));
     }
 
     #[test]
@@ -978,6 +1078,20 @@ mod tests {
         let view = GraphView { hidden: set(&["refs/heads/feature/map", "refs/remotes/origin/"]), ..GraphView::default() };
         assert_eq!(
             args(&view),
+            [
+                "--exclude=refs/heads/feature/map",
+                "--glob=refs/heads/*",
+                "--exclude=refs/remotes/origin/*",
+                "--glob=refs/remotes/*",
+                "--glob=refs/tags/*",
+                "--exclude=refs/*",
+                "--all",
+                "--ignore-missing",
+                "HEAD"
+            ]
+        );
+        assert_eq!(
+            args(&GraphView { other_refs: true, ..view }),
             [
                 "--exclude=refs/heads/feature/map",
                 "--exclude=refs/remotes/origin/*",
@@ -1061,6 +1175,7 @@ mod tests {
             solo: set(&["refs/heads/b", "refs/heads/a"]),
             only_current: true,
             hide_stashes: true,
+            other_refs: true,
             author: Some(Person { name: "Dana".into(), email: "dana@example.invalid".into() }),
             pin: crate::pin::Pin::Ref("refs/heads/a".into()),
             stale_months: Some(3),
@@ -1074,7 +1189,7 @@ mod tests {
         let clean = back.sanitized();
         assert_eq!(clean.hidden, set(&["refs/heads/a"]));
         assert_eq!(clean.solo, set(&["refs/heads/b"]));
-        assert!(clean.only_current && clean.hide_stashes && clean.author.is_some() && clean.upstream.is_none());
+        assert!(clean.only_current && clean.hide_stashes && clean.other_refs && clean.author.is_some() && clean.upstream.is_none());
         assert_eq!(clean.pin, crate::pin::Pin::Ref("refs/heads/a".into()));
         assert_eq!(clean.stale_months, Some(3));
         assert!(clean.stale.is_empty() && !clean.bodies);

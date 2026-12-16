@@ -390,7 +390,7 @@ impl Replay<'_> {
         let shown = self.tab.read_with(self.cx, |tab, _| {
             let labels = tab.ui.history.iter().any(|row| row.refs.contains("fastkraken"));
             let listed = tab.ui.refs.items.iter().any(|item| item.name.to_string_lossy().contains("fastkraken"));
-            let found = tab.repo.as_ref().map(|repo| repo.search_history("Scout", 10).map(|rows| rows.len()));
+            let found = tab.repo.as_ref().map(|repo| repo.search_history("Scout", 10, false).map(|rows| rows.len()));
             (labels, listed, found)
         })?;
         if shown != (false, false, Some(Ok(0))) {

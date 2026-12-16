@@ -605,7 +605,7 @@ impl Replay<'_> {
         self.labels(dir).await
     }
 
-    fn open_rows(&mut self) -> Result<Vec<(&'static str, String, Vec<&'static str>)>> {
+    pub(super) fn open_rows(&mut self) -> Result<Vec<(&'static str, String, Vec<&'static str>)>> {
         Ok(self.tab.read_with(self.cx, |tab, cx| {
             tab.ui.menu.as_ref().map_or_else(Vec::new, |open| {
                 commands::entries_of(&tab.ui, open, cx)
