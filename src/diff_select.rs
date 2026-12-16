@@ -7,7 +7,7 @@ use crate::{
     view::{self, Desk, DiffMode, Selection, Tone, Ui},
 };
 use gpui::{
-    Context, CursorStyle, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, UniformListScrollHandle, Window,
+    Context, CursorStyle, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle, UniformListScrollHandle, Window,
     prelude::*,
 };
 use crate::theme::{pitch, px, unzoomed, whole_px};
@@ -21,13 +21,14 @@ pub(crate) enum Column {
     Unified,
     Old,
     New,
+    Reader,
     Resolver(Pane),
 }
 
 impl Column {
     pub(crate) fn holds(self, kind: Kind) -> bool {
         match self {
-            Self::Unified => kind.is_code(),
+            Self::Unified | Self::Reader => kind.is_code(),
             Self::Old => matches!(kind, Kind::Context | Kind::Deleted),
             Self::New => matches!(kind, Kind::Context | Kind::Added),
             Self::Resolver(_) => false,
@@ -47,11 +48,16 @@ impl Column {
             Self::Resolver(Pane::Incoming) => 4,
             Self::Resolver(Pane::Original) => 5,
             Self::Resolver(Pane::Result) => 6,
+            Self::Reader => 7,
         }
     }
 
     fn resolver(self) -> bool {
         matches!(self, Self::Resolver(_))
+    }
+
+    fn apart(self) -> bool {
+        self.resolver() || self == Self::Reader
     }
 
     pub(crate) fn split(old: bool) -> Self {
@@ -130,7 +136,7 @@ pub(crate) struct State {
     edge: Edge,
     ticking: bool,
     focused: bool,
-    origins: Rc<Cell<[Pixels; 7]>>,
+    origins: Rc<Cell<[Pixels; 8]>>,
 }
 
 impl State {
@@ -154,13 +160,18 @@ fn resolving(ui: &Ui) -> bool {
 }
 
 fn present(ui: &Ui, column: Column) -> bool {
-    if column.resolver() { resolving(ui) } else { showing(ui) }
+    match column {
+        Column::Resolver(_) => resolving(ui),
+        Column::Reader => crate::reader::text_shown(ui),
+        _ => showing(ui),
+    }
 }
 
 fn held(ui: &Ui) -> Option<&Chosen> {
     let chosen = ui.text.chosen.as_ref()?;
     let same = match chosen.column {
         Column::Resolver(pane) => ui.merge.text_key(pane) == Some(chosen.fingerprint),
+        Column::Reader => crate::reader::text_key(ui) == Some(chosen.fingerprint),
         column => column.shown(ui.shown_mode()) && chosen.selection.is_some() && ui.selection == chosen.selection,
     };
     (same && present(ui, chosen.column)).then_some(chosen)
@@ -171,7 +182,7 @@ pub(crate) fn current(ui: &Ui) -> Option<&Chosen> {
 }
 
 pub(crate) fn focused(ui: &Ui) -> bool {
-    ui.text.focused && (showing(ui) || resolving(ui)) && !ui.modal_open()
+    (crate::reader::text_shown(ui) || (ui.text.focused && (showing(ui) || resolving(ui)))) && !ui.modal_open()
 }
 
 pub(crate) fn keep_focus(ui: &mut Ui) {
@@ -226,15 +237,27 @@ impl Lines for crate::merge::State {
 
 impl Lines for Ui {
     fn code_at(&self, column: Column, row: usize) -> Option<&str> {
-        if column.resolver() { self.merge.code_at(column, row) } else { self.diff.code_at(column, row) }
+        match column {
+            Column::Resolver(_) => self.merge.code_at(column, row),
+            Column::Reader => crate::reader::lines(self)?.code_at(column, row),
+            _ => self.diff.code_at(column, row),
+        }
     }
 
     fn holds(&self, column: Column, row: usize) -> bool {
-        if column.resolver() { self.merge.holds(column, row) } else { self.diff.holds(column, row) }
+        match column {
+            Column::Resolver(_) => self.merge.holds(column, row),
+            Column::Reader => crate::reader::lines(self).is_some_and(|doc| doc.holds(column, row)),
+            _ => self.diff.holds(column, row),
+        }
     }
 
     fn rows(&self, column: Column) -> usize {
-        if column.resolver() { self.merge.rows(column) } else { self.diff.rows(column) }
+        match column {
+            Column::Resolver(_) => self.merge.rows(column),
+            Column::Reader => crate::reader::lines(self).map_or(0, |doc| doc.rows(column)),
+            _ => self.diff.rows(column),
+        }
     }
 }
 
@@ -322,7 +345,7 @@ pub(crate) fn everything(doc: &impl Lines, column: Column) -> Option<(Spot, Spot
 
 pub(crate) fn reloaded(ui: &mut Ui) {
     let kept = ui.text.chosen.as_ref().is_some_and(|chosen| {
-        chosen.column.resolver()
+        chosen.column.apart()
             || (chosen.selection.is_some() && ui.selection == chosen.selection && chosen.fingerprint == ui.diff.fingerprint())
     });
     if !kept {
@@ -334,7 +357,7 @@ pub(crate) fn reloaded(ui: &mut Ui) {
 
 fn fingerprint(ui: &Ui, selection: &Selection) -> u64 {
     match &ui.text.chosen {
-        Some(chosen) if !chosen.column.resolver() && chosen.selection.as_ref() == Some(selection) => chosen.fingerprint,
+        Some(chosen) if !chosen.column.apart() && chosen.selection.as_ref() == Some(selection) => chosen.fingerprint,
         _ => ui.diff.fingerprint(),
     }
 }
@@ -343,6 +366,10 @@ fn choose(ui: &mut Ui, column: Column, anchor: Spot, head: Spot) {
     let (selection, fingerprint) = match column {
         Column::Resolver(pane) => {
             let Some(key) = ui.merge.text_key(pane) else { return };
+            (None, key)
+        }
+        Column::Reader => {
+            let Some(key) = crate::reader::text_key(ui) else { return };
             (None, key)
         }
         _ => {
@@ -491,7 +518,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: 
             cx.notify();
         }
         Action::SelectAll => {
-            let column = if resolving(&tab.ui) {
+            let column = if crate::reader::text_shown(&tab.ui) {
+                Column::Reader
+            } else if resolving(&tab.ui) {
                 current(&tab.ui).map_or(Column::Resolver(Pane::Result), |chosen| chosen.column)
             } else if showing(&tab.ui) {
                 match tab.ui.shown_mode() {
@@ -554,14 +583,13 @@ fn step(tab: &mut Tab, cx: &mut Context<Tab>) -> bool {
         return false;
     };
     if !present(ui, column) {
-        if !column.resolver() && view::diff_shown(ui) && ui.loading_diff() {
+        if !column.apart() && view::diff_shown(ui) && ui.loading_diff() {
             return true;
         }
         tab.ui.text.ticking = false;
         return false;
     }
-    let (handle, rows, line) = track(ui, column);
-    let Some(visual) = scrolled(handle, edge, rows, line) else { return true };
+    let Some(visual) = scrolled(&track(ui, column), edge) else { return true };
     let Some((row, part)) = place(ui, column, visual) else { return true };
     let piece = piece(ui, column, row, part);
     let at = if edge == Edge::Above { piece.start } else { piece.end };
@@ -571,22 +599,28 @@ fn step(tab: &mut Tab, cx: &mut Context<Tab>) -> bool {
     true
 }
 
-fn scrolled(handle: &UniformListScrollHandle, edge: Edge, rows: usize, line: f32) -> Option<usize> {
-    let state = handle.0.borrow();
-    let base = &state.base_handle;
-    let height = unzoomed(base.bounds().size.height);
-    if rows == 0 || height <= 0. {
+struct Track {
+    handle: ScrollHandle,
+    lead: Pixels,
+    rows: usize,
+    line: f32,
+}
+
+fn scrolled(track: &Track, edge: Edge) -> Option<usize> {
+    let Track { handle, lead, rows, line } = track;
+    let height = unzoomed(handle.bounds().size.height);
+    if *rows == 0 || height <= 0. {
         return None;
     }
-    let bottom = -base.max_offset().height;
-    let mut offset = base.offset();
+    let bottom = -handle.max_offset().height;
+    let mut offset = handle.offset();
     offset.y = match edge {
-        Edge::Above => (offset.y + whole_px(line)).min(px(0.)),
-        _ => (offset.y - whole_px(line)).max(bottom),
+        Edge::Above => (offset.y + whole_px(*line)).min(px(0.)),
+        _ => (offset.y - whole_px(*line)).max(bottom),
     };
-    base.set_offset(offset);
-    let line = pitch(line);
-    let top = -unzoomed(offset.y);
+    handle.set_offset(offset);
+    let line = pitch(*line);
+    let top = -unzoomed(offset.y + *lead);
     let visual = match edge {
         Edge::Above => (top / line).floor(),
         _ => ((top + height) / line).ceil() - 1.,
@@ -594,11 +628,10 @@ fn scrolled(handle: &UniformListScrollHandle, edge: Edge, rows: usize, line: f32
     Some((visual.max(0.) as usize).min(rows - 1))
 }
 
-fn pointed(handle: &UniformListScrollHandle, y: Pixels, rows: usize, line: f32) -> Option<(usize, Edge)> {
-    let state = handle.0.borrow();
-    let base = &state.base_handle;
-    let bounds = base.bounds();
-    if rows == 0 || bounds.size.height <= px(0.) {
+fn pointed(track: &Track, y: Pixels) -> Option<(usize, Edge)> {
+    let Track { handle, lead, rows, line } = track;
+    let bounds = handle.bounds();
+    if *rows == 0 || bounds.size.height <= px(0.) {
         return None;
     }
     let edge = if y < bounds.top() {
@@ -609,20 +642,31 @@ fn pointed(handle: &UniformListScrollHandle, y: Pixels, rows: usize, line: f32) 
         Edge::Inside
     };
     let inside = y.max(bounds.top()).min(bounds.bottom() - px(1.));
-    let visual = unzoomed(inside - bounds.top() - base.offset().y) / pitch(line);
+    let visual = unzoomed(inside - bounds.top() - handle.offset().y - *lead) / pitch(*line);
     Some(((visual.max(0.) as usize).min(rows - 1), edge))
 }
 
-fn track(ui: &Ui, column: Column) -> (&UniformListScrollHandle, usize, f32) {
+fn track(ui: &Ui, column: Column) -> Track {
+    let listed = |list: &UniformListScrollHandle, rows: usize, line: f32| {
+        Track { handle: list.0.borrow().base_handle.clone(), lead: Pixels::ZERO, rows, line }
+    };
     match column {
-        Column::Resolver(pane) => ui.merge.track(pane, &ui.diff_text.face),
-        _ => (&ui.diff_scroll, view::diff_rows(ui), ui.diff_text.face.line()),
+        Column::Resolver(pane) => {
+            let (list, rows, line) = ui.merge.track(pane, &ui.diff_text.face);
+            listed(list, rows, line)
+        }
+        Column::Reader => {
+            let (handle, lead, rows) = crate::reader::track(ui).unwrap_or_default();
+            Track { handle, lead, rows, line: crate::reader::face(ui).line() }
+        }
+        _ => listed(&ui.diff_scroll, view::diff_rows(ui), ui.diff_text.face.line()),
     }
 }
 
 fn place(ui: &Ui, column: Column, visual: usize) -> Option<(usize, usize)> {
     match column {
         Column::Resolver(_) => (visual < ui.rows(column)).then_some((visual, 0)),
+        Column::Reader => crate::reader::line_at(ui, visual),
         _ => Some((view::diff_doc_row(ui, visual, column)?, view::diff_part(ui, visual))),
     }
 }
@@ -630,6 +674,7 @@ fn place(ui: &Ui, column: Column, visual: usize) -> Option<(usize, usize)> {
 fn piece(ui: &Ui, column: Column, row: usize, part: usize) -> Range<usize> {
     match column {
         Column::Resolver(_) => 0..ui.code_at(column, row).map_or(0, crate::merge::shown_length),
+        Column::Reader => crate::reader::piece(ui, row, part),
         _ => view::diff_piece(ui, row, part),
     }
 }
@@ -646,9 +691,9 @@ pub(crate) fn hit(ui: &Ui, window: &Window, row: usize, part: usize, column: Col
         return boundary(code, piece.start);
     }
     let x = x - origin(ui, column);
-    let face = &ui.diff_text.face;
+    let face = if column == Column::Reader { crate::reader::face(ui) } else { ui.diff_text.face.clone() };
     let drawn = crate::diff_text::expanded(shown, face.tab);
-    let shaped = view::diff_shaped(window, face, &drawn);
+    let shaped = view::diff_shaped(window, &face, &drawn);
     let (at, nearest) = match unit {
         Unit::Character => (shaped.closest_index_for_x(x), true),
         Unit::Word | Unit::Line => (shaped.index_for_x(x).unwrap_or(drawn.len()), false),
@@ -694,10 +739,7 @@ pub(crate) fn moved<T: Desk>(app: &mut T, event: &MouseMoveEvent, window: &mut W
         return;
     }
     let Some(column) = ui.text.chosen.as_ref().map(|chosen| chosen.column) else { return };
-    let (handle, rows, line) = track(ui, column);
-    let Some((visual, edge)) = pointed(handle, event.position.y, rows, line) else {
-        return;
-    };
+    let Some((visual, edge)) = pointed(&track(ui, column), event.position.y) else { return };
     let Some((row, part)) = place(ui, column, visual) else { return };
     let at = hit(ui, window, row, part, column, event.position.x, Unit::Character);
     app.dispatch(view::Action::Text(Action::DragTo { spot: Spot { row, at }, edge }), window, cx);

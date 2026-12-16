@@ -9,9 +9,10 @@ use crate::{kit, navigate::Action as Move, stash::HistoryItem, theme::*};
 pub use commit_input::CommitInput;
 pub(crate) use diff_view::{
     Change as DiffChange, Columns as DiffColumns, Layout as DiffLayout, Marks as DiffMarks, Mode as DiffMode,
-    WHITESPACE_HIDDEN, Wrapped as DiffWrapped, bar_texts as diff_bar_texts, changes as diff_changes,
+    WHITESPACE_HIDDEN, Wrapped as DiffWrapped, bar_texts as diff_bar_texts, breaks as diff_breaks, changes as diff_changes,
     clipped as diff_clipped, doc_row as diff_doc_row, drawn as diff_drawn, highlights as diff_highlights,
-    part as diff_part, part_at as diff_part_at, piece as diff_piece, placeholder_text as diff_placeholder, plain_row, state_text,
+    line_background as diff_background, marker as diff_marker,
+    part as diff_part, part_at as diff_part_at, piece as diff_piece, placeholder_text as diff_placeholder, state_text,
     rows as diff_rows, shaped as diff_shaped, visual_of as diff_visual_of, width_in_cells as diff_cells,
 };
 use crate::diff_doc::{DiffDoc, PatchState};
@@ -184,6 +185,7 @@ pub(crate) enum Surface {
     Coauthors,
     Authors,
     ReaderBases,
+    ReaderLook,
 }
 
 impl Surface {
@@ -203,7 +205,8 @@ impl Surface {
             | (Self::StashOptions, Action::Stash(crate::stash::Action::ToggleOptions))
             | (Self::Coauthors, Action::CommitOptions(crate::commit_options::Action::OpenCoauthors))
             | (Self::Authors, Action::GraphView(crate::graph_view::Action::OpenAuthors))
-            | (Self::ReaderBases, Action::Reader(crate::reader::Action::ToggleBases)) => true,
+            | (Self::ReaderBases, Action::Reader(crate::reader::Action::ToggleBases))
+            | (Self::ReaderLook, Action::Reader(crate::reader::Action::ToggleLook)) => true,
             _ => false,
         }
     }
@@ -1208,6 +1211,8 @@ impl Ui {
             Some(Surface::Authors)
         } else if crate::reader::choosing(self) {
             Some(Surface::ReaderBases)
+        } else if crate::reader::looking(self) {
+            Some(Surface::ReaderLook)
         } else {
             None
         }
@@ -1222,6 +1227,7 @@ impl Ui {
             || self.commit_options.picking()
             || self.author_picker.open()
             || crate::reader::choosing(self)
+            || crate::reader::looking(self)
     }
 
     pub(crate) fn file_ranges(&self) -> (Range<usize>, Range<usize>) {
@@ -1381,8 +1387,8 @@ pub(crate) const OTHER_KEYS: &[(&str, &str)] = &[
     ("down", "Next row"),
     ("k", "Previous row"),
     ("j", "Next row"),
-    ("left", "Move to the sidebar, or from the files back to the graph"),
-    ("right", "Move from the sidebar to the graph, or to the files"),
+    ("left", "Move to the sidebar, or from the files back to the graph; in Reader, from the text to the lists"),
+    ("right", "Move from the sidebar to the graph, or to the files; in Reader, from the lists to the text"),
     ("h", "Move left between the sidebar, graph and files"),
     ("l", "Move right between the sidebar, graph and files"),
     ("enter", "Open the highlighted file or row"),
@@ -3292,7 +3298,8 @@ pub fn render<T: Desk>(
         app.ui_mut().modal_drawn = modal;
     }
     crate::refs::rebuild_rows(app.ui_mut(), cx);
-    crate::reader::settle(app.ui_mut());
+    crate::reader::absorb(app.ui_mut());
+    crate::reader::arrange(app.ui_mut(), window);
     crate::find::settle(app.ui_mut());
     {
         let viewport = unzoomed(window.viewport_size().width);
@@ -3340,7 +3347,9 @@ pub fn render<T: Desk>(
     let root = div()
         .id("desk")
         .track_focus(&ui.focus)
-        .key_context(if crate::diff_select::focused(ui) {
+        .key_context(if crate::reader::showing(ui) {
+            if crate::reader::text_shown(ui) { "Desk Reader DiffText" } else { "Desk Reader" }
+        } else if crate::diff_select::focused(ui) {
             "Desk DiffText"
         } else if crate::rebase_editor::keyed(ui) {
             "Desk RebaseEditor"

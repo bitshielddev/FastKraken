@@ -364,6 +364,13 @@ impl CommitInput {
         }
     }
 
+    pub(crate) fn restyle(&mut self, look: Look, cx: &mut Context<Self>) {
+        if self.reading.is_some() && self.reading != Some(look) {
+            self.reading = Some(look);
+            cx.notify();
+        }
+    }
+
     fn editable(&self) -> bool {
         self.reading.is_none()
     }

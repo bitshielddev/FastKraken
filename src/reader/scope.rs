@@ -50,6 +50,7 @@ pub(crate) struct Resolved {
     pub(crate) onto: Option<String>,
     pub(crate) commits: Vec<String>,
     pub(crate) net: Option<Net>,
+    pub(crate) lost: Option<Problem>,
     pub(crate) notes: Vec<Note>,
 }
 
@@ -57,6 +58,7 @@ pub(crate) struct Resolved {
 pub(crate) enum Empty {
     Commits,
     Files,
+    Unchanged,
 }
 
 impl Empty {
@@ -64,6 +66,7 @@ impl Empty {
         match self {
             Self::Commits => "No commits to read",
             Self::Files => "No net file changes",
+            Self::Unchanged => "This commit changes no files",
         }
     }
 }
@@ -208,9 +211,17 @@ impl Scope {
 }
 
 struct Between {
+    start: String,
     commits: Vec<String>,
-    net: Net,
+    net: Result<Net, Problem>,
     notes: Vec<Note>,
+}
+
+fn kept(net: Result<Net, Problem>) -> (Option<Net>, Option<Problem>) {
+    match net {
+        Ok(net) => (Some(net), None),
+        Err(problem) => (None, Some(problem)),
+    }
 }
 
 impl Local {
@@ -243,11 +254,13 @@ impl Local {
             (_, None) => return Err(Problem::NoBase(shown)),
         };
         let between = self.between((&onto, &place), (&source, &shown))?;
+        let (net, lost) = kept(between.net);
         Ok(Resolved {
             title: format!("{place} ← {shown}"),
             onto: Some(place),
             commits: between.commits,
-            net: Some(between.net),
+            net,
+            lost,
             notes: between.notes,
         })
     }
@@ -255,18 +268,20 @@ impl Local {
     fn pushed(&self, place: &str, old: &str, new: &str) -> Result<Resolved, Problem> {
         let (old, new) = (self.commit_id(old)?, self.commit_id(new)?);
         let mut between = self.between((&old, short(&old)), (&new, short(&new)))?;
-        if between.net.change.from != old {
+        if between.start != old {
             between.notes.insert(0, Note::Replaced(self.listed(&old, &new)?.len()));
             let cut = Note::HistoryCut(short(&old).to_owned());
             if !between.notes.contains(&cut) && self.cut_short(&old, &new)? {
                 between.notes.push(cut);
             }
         }
+        let (net, lost) = kept(between.net);
         Ok(Resolved {
             title: format!("Pushed to {place}"),
             onto: None,
             commits: between.commits,
-            net: Some(between.net),
+            net,
+            lost,
             notes: between.notes,
         })
     }
@@ -285,8 +300,8 @@ impl Local {
         if self.cut_short(to, from)? {
             notes.push(Note::HistoryCut(base.to_owned()));
         }
-        let net = self.net(Change { from: start.clone(), to: to.to_owned() }, &mut notes)?;
-        Ok(Between { commits, net, notes })
+        let net = self.net(Change { from: start.clone(), to: to.to_owned() }, &mut notes);
+        Ok(Between { start: start.clone(), commits, net, notes })
     }
 
     fn net(&self, change: Change, notes: &mut Vec<Note>) -> Result<Net, Problem> {
@@ -304,7 +319,7 @@ impl Local {
             Ok(group) => (Some(Net { change: group.change, files: group.files }), group.notes),
             Err(_) => (None, Vec::new()),
         };
-        Ok(Resolved { title: format!("Commit {}", short(&oid)), onto: None, commits: vec![oid], net, notes })
+        Ok(Resolved { title: format!("Commit {}", short(&oid)), onto: None, commits: vec![oid], net, lost: None, notes })
     }
 
     fn several(&self, picks: &BTreeSet<String>) -> Result<Resolved, Problem> {
@@ -317,12 +332,12 @@ impl Local {
         let mut notes = Vec::new();
         let Some(chain) = chain(&rows) else {
             notes.push(Note::NotOneLine);
-            return Ok(Resolved { title, onto: None, commits: self.in_order(&ids)?, net: None, notes });
+            return Ok(Resolved { title, onto: None, commits: self.in_order(&ids)?, net: None, lost: None, notes });
         };
         let (Some(oldest), Some(newest)) = (chain.first(), chain.last()) else { return Err(Problem::PicksLoading) };
         let from = self.start_of(oldest, &mut notes);
-        let net = self.net(Change { from, to: newest.oid.clone() }, &mut notes)?;
-        Ok(Resolved { title, onto: None, commits: chain.iter().map(|commit| commit.oid.clone()).collect(), net: Some(net), notes })
+        let (net, lost) = kept(self.net(Change { from, to: newest.oid.clone() }, &mut notes));
+        Ok(Resolved { title, onto: None, commits: chain.iter().map(|commit| commit.oid.clone()).collect(), net, lost, notes })
     }
 
     pub(super) fn start_of(&self, commit: &Commit, notes: &mut Vec<Note>) -> String {

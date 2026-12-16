@@ -72,6 +72,7 @@ pub(crate) struct Request {
 pub(crate) enum Owner {
     Diff { selection: Selection, open: Option<PathBuf> },
     Conflict { path: PathBuf },
+    Reader,
 }
 
 pub(crate) enum Look {
@@ -134,13 +135,14 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     pub(crate) diff: Option<Held>,
     pub(crate) chooser: Option<Held>,
+    pub(crate) reader: Option<Held>,
     retired: Vec<Arc<RenderImage>>,
     ticket: u64,
 }
 
 impl State {
     pub(crate) fn holding(&self) -> usize {
-        let held = [&self.diff, &self.chooser].into_iter().flatten().filter_map(|held| held.sides.as_ref());
+        let held = [&self.diff, &self.chooser, &self.reader].into_iter().flatten().filter_map(|held| held.sides.as_ref());
         held.flatten().flatten().filter(|picture| picture.shown()).count() + self.retired.len()
     }
 
@@ -158,12 +160,14 @@ impl State {
 enum Slot {
     Diff,
     Chooser,
+    Reader,
 }
 
 fn slot(state: &mut State, slot: Slot) -> &mut Option<Held> {
     match slot {
         Slot::Diff => &mut state.diff,
         Slot::Chooser => &mut state.chooser,
+        Slot::Reader => &mut state.reader,
     }
 }
 
@@ -620,9 +624,24 @@ fn settle_chooser(tab: &mut Tab, cx: &mut Context<Tab>) {
     }
 }
 
+fn settle_reader(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let wanted = crate::reader::image(&tab.ui);
+    let state = &mut tab.ui.images;
+    if state.reader.as_ref().map(|held| &held.request) == wanted.as_ref() {
+        return;
+    }
+    let previous = state.reader.take();
+    state.retire(previous);
+    if let Some(request) = wanted {
+        state.reader = Some(Held::new(request, Owner::Reader));
+        start(tab, Slot::Reader, cx);
+    }
+}
+
 pub(crate) fn settle(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     settle_diff(tab, cx);
     settle_chooser(tab, cx);
+    settle_reader(tab, cx);
     for image in std::mem::take(&mut tab.ui.images.retired) {
         cx.drop_image(image, Some(window));
     }
@@ -636,6 +655,7 @@ fn start(tab: &mut Tab, which: Slot, cx: &mut Context<Tab>) {
     held.started = true;
     held.ticket = ticket;
     let request = held.request.clone();
+    let repo = if which == Slot::Reader { repo.confined() } else { repo };
     let renderer = cx.svg_renderer();
     let epoch = tab.epoch;
     Tab::work(

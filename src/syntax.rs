@@ -597,6 +597,7 @@ pub(crate) fn follow(tab: &mut Tab, on: bool, cx: &mut Context<Tab>) {
         clear(&mut tab.ui.diff);
     }
     crate::merge::colour(tab, cx);
+    crate::reader::recolour(tab, cx);
 }
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: &mut Context<Tab>) {

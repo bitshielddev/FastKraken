@@ -166,6 +166,10 @@ pub(crate) fn anchor(jumped: Option<usize>, view: Option<(usize, usize)>, pendin
 }
 
 fn jump(tab: &mut Tab, forward: bool) -> bool {
+    if crate::reader::showing(&tab.ui) {
+        crate::reader::step_change(&mut tab.ui, forward);
+        return true;
+    }
     let ui = &tab.ui;
     if !showing(ui) {
         return false;
@@ -239,9 +243,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: 
     cx.notify();
 }
 
-fn diff_open(ui: &Ui, target: &crate::commands::Target) -> Availability {
+fn diff_open(ui: &Ui, target: &crate::commands::Target, forward: bool) -> Availability {
     if !on_repo(ui, target) {
         Availability::Hidden
+    } else if crate::reader::showing(ui) {
+        crate::reader::change_offered(ui, forward)
     } else if showing(ui) {
         Availability::Enabled
     } else {
@@ -278,7 +284,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "view.next-change",
         Group::View,
         |_, _| "Next change".into(),
-        |ui, target, _| diff_open(ui, target),
+        |ui, target, _| diff_open(ui, target, true),
         |_, _| Some(view::Action::DiffOptions(Action::Next)),
     )
     .words(&["hunk", "jump", "down"])
@@ -288,7 +294,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "view.previous-change",
         Group::View,
         |_, _| "Previous change".into(),
-        |ui, target, _| diff_open(ui, target),
+        |ui, target, _| diff_open(ui, target, false),
         |_, _| Some(view::Action::DiffOptions(Action::Previous)),
     )
     .words(&["hunk", "jump", "up"])

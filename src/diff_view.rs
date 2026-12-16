@@ -51,10 +51,6 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    pub(crate) fn widest(&self) -> Option<usize> {
-        self.widest_unified
-    }
-
     pub(crate) fn new(doc: &DiffDoc, tab: usize) -> Self {
         let widest_unified = doc
             .lines
@@ -1086,7 +1082,7 @@ fn split_cell<T: Desk>(
         .child(text)
 }
 
-fn line_background(kind: Kind) -> Option<u32> {
+pub(crate) fn line_background(kind: Kind) -> Option<u32> {
     match kind {
         Kind::Added => Some(palette().added_bg),
         Kind::Deleted => Some(palette().deleted_bg),
@@ -1107,7 +1103,7 @@ fn number(face: &Face, number: Option<u32>, width: f32) -> Div {
         .when_some(number, |d, number| d.child(number.to_string()))
 }
 
-fn marker(face: &Face, kind: Kind) -> Div {
+pub(crate) fn marker(face: &Face, kind: Kind) -> Div {
     let (sign, ink) = match kind {
         Kind::Added => ("+", palette().added),
         Kind::Deleted => ("−", palette().deleted),
@@ -1226,36 +1222,6 @@ pub(crate) fn drawn(face: &Face, text: &str, highlights: Vec<(Range<usize>, High
         .text_size(face.text())
         .text_color(rgb(palette().text))
         .child(StyledText::new(text).with_highlights(highlights))
-}
-
-pub(crate) fn plain_row(face: &Face, doc: &DiffDoc, index: usize) -> Option<Div> {
-    let row = doc.lines.get(index)?;
-    let text = doc.text(row);
-    Some(match row.kind {
-        Kind::Hunk => base_row(face)
-            .pl_3()
-            .bg(rgb(palette().hunk))
-            .font_family(face.family.clone())
-            .text_size(face.small())
-            .text_color(rgb(palette().text_3))
-            .whitespace_nowrap()
-            .child(text.to_owned()),
-        Kind::File | Kind::Note | Kind::NoNewline => base_row(face).pl(px(face.unified_gutter())).child(note(text)),
-        Kind::Context | Kind::Added | Kind::Deleted => {
-            let changed = if row.kind == Kind::Added { palette().added_hi } else { palette().deleted_hi };
-            let marks = Marks { chosen: &[], found: &[], focus: &[], words: &row.words, changed, syntax: &row.syntax };
-            base_row(face)
-                .when_some(line_background(row.kind), |d, bg| d.bg(rgb(bg)))
-                .child(
-                    gutter_cells()
-                        .when(face.numbers, |d| {
-                            d.child(number(face, row.old, face.number(false))).child(number(face, row.new, face.number(false)))
-                        })
-                        .child(marker(face, row.kind)),
-                )
-                .child(drawn(face, doc.code(row), marks.runs()))
-        }
-    })
 }
 
 fn note(text: &str) -> impl IntoElement {

@@ -25,6 +25,10 @@ impl Message {
     pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
         let subject = Look { size: 14., line: 20., weight: FontWeight::SEMIBOLD, secondary: false };
         let body = Look { size: TEXT_SMALL, line: 18., weight: FontWeight::NORMAL, secondary: true };
+        Self::styled(cx, subject, body)
+    }
+
+    pub(crate) fn styled(cx: &mut Context<Tab>, subject: Look, body: Look) -> Self {
         Self {
             subject: cx.new(|cx| CommitInput::reader(cx, "Commit subject", subject)),
             body: cx.new(|cx| CommitInput::reader(cx, "Commit message", body)),

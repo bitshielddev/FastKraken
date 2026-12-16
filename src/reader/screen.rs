@@ -1,29 +1,30 @@
 use super::{
-    Action, Empty, Problem, Remedy, Resolved, Scope,
-    bases,
-    state::{At, List, Open, Page, subject},
+    Action, Choice, Empty, Problem, Remedy, Resolved, Scope, View, bases,
+    look::{LARGEST, SMALLEST},
+    sheet,
+    state::{At, List, Open, listing, subject},
+    steer::COLUMN,
 };
 use crate::{
-    diff_doc, kit,
+    kit,
     notice::{commits, short},
     theme::*,
     view::{self, Desk, Ui},
 };
 use crate::theme::px;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, ListHorizontalSizingBehavior, SharedString, Window, div, prelude::*, relative, rgb,
-    uniform_list,
+    AnyElement, Context, Div, FontWeight, MouseButton, Window, div, prelude::*, relative, rgb, uniform_list,
 };
 use std::ops::Range;
 
-const TOGETHER: &str = "All changes together";
-const LISTS: f32 = 320.;
+pub(super) const ALL: &str = "All changes";
+const LISTED: usize = 7;
 const TITLE_LINE: f32 = 18.;
 
 pub(super) fn selected(count: usize, hidden: usize) -> String {
     match hidden {
         0 => format!("{count} selected commits"),
-        _ => format!("{count} selected commits, {hidden} hidden by the filter"),
+        _ => format!("{count} selected commits, {hidden} not shown in the graph"),
     }
 }
 
@@ -57,14 +58,22 @@ impl Open {
         }
     }
 
-    fn unread(&self) -> Option<String> {
+    pub(super) fn unread(&self) -> Option<String> {
         if let Some(problem) = &self.leaf_problem {
-            let At::Commit(oid) = &self.at else { return Some(problem.text()) };
-            return Some(format!("Could not list the files of commit {}. {}", short(oid), problem.text()));
+            return Some(match &self.at {
+                At::Commit(oid) => format!("Could not list the files of commit {}. {}", short(oid), problem.text()),
+                At::Together => {
+                    format!("Could not work out what these commits change together. {} Each commit can still be read on its own.", problem.text())
+                }
+            });
         }
-        let problem = self.page_problem.as_ref()?;
-        let path = self.file.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
-        Some(format!("Could not show {path}. {}", problem.text()))
+        let page = self.page.as_ref()?;
+        let problem = page.sheet(self.shown()).err()?;
+        let path = page.file.path.display();
+        Some(match self.shown() {
+            View::Diff => format!("Could not show the diff of {path}. {}", problem.text()),
+            View::File | View::Picture => format!("Could not show {path}. {}", problem.text()),
+        })
     }
 
     fn notes(&self) -> Vec<String> {
@@ -104,25 +113,68 @@ impl super::State {
         let found = open.resolved.as_ref()?;
         match found.empty() {
             Some(Empty::Commits) => Some(Empty::Commits.text().to_owned()),
-            _ if open.leaf.is_some() && open.files().is_empty() => Some(Empty::Files.text().to_owned()),
-            _ => open.page.as_ref().and_then(words),
+            _ if open.leaf.is_some() && open.files().is_empty() => {
+                let empty = if open.at == At::Together { Empty::Files } else { Empty::Unchanged };
+                Some(empty.text().to_owned())
+            }
+            _ => open.page.as_ref()?.sheet(open.shown()).ok()?.said.clone(),
         }
     }
 }
 
-fn words(page: &Page) -> Option<String> {
-    view::state_text(&page.doc, None, page.file.from.is_some())
+fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
+    let look = ui.reader.look();
+    let size = |by| view::Action::Reader(Action::Size(by));
+    let row = |id: &'static str, label: &'static str, choice: Choice, cx: &Context<T>| {
+        kit::item(id, label).check(look.on(choice)).on(view::Action::Reader(Action::Set(choice, !look.on(choice))), cx)
+    };
+    kit::float()
+        .w(px(272.))
+        .py_1()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(40.))
+                .px_3()
+                .flex()
+                .items_center()
+                .child(div().text_size(px(TEXT_BASE)).child("Type size"))
+                .child(kit::grow())
+                .child(kit::stepper(
+                    "reader-size",
+                    look.size.to_string(),
+                    (look.size > SMALLEST).then(|| size(-1)),
+                    (look.size < LARGEST).then(|| size(1)),
+                    cx,
+                )),
+        )
+        .child(kit::separator())
+        .child(row("reader-wrap", "Wrap long lines", Choice::Wrap, cx))
+        .child(row("reader-numbers", "Line numbers", Choice::Numbers, cx))
+        .child(row("reader-marks", "Change marks beside the file", Choice::Marks, cx))
+        .child(row("reader-whole", "Whole file in Diff", Choice::Whole, cx))
+        .child(kit::separator())
+        .child(row("reader-body", "Whole commit message", Choice::Body, cx))
+        .child(row("reader-column", "Column of commits and files", Choice::Column, cx))
 }
 
 pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let Some(open) = ui.reader.open.as_ref() else { return bar };
-    let choosing = super::choosing(ui);
-    let branch = matches!(open.scope, Scope::Branch { .. });
+    let (choosing, looking, quiet) = (super::choosing(ui), super::looking(ui), ui.reader.quiet);
+    let branch = !quiet && matches!(open.scope, Scope::Branch { .. });
+    let roomy = open.text.frame.roomy;
+    let listed = listing(&ui.reader);
     let (repo, size, clipped) = (crate::repos::shown(ui, cx), open.size(), kit::Clipped::default());
     let whole = size.as_ref().map_or_else(|| open.title(), |size| format!("{} · {size}", open.title()));
     let rule = || div().w(px(1.)).h(px(18.)).mx_1().flex_shrink_0().bg(rgb(palette().line_strong));
-    bar.child(kit::icon("book").ml(px(6.)).size(px(15.)).flex_shrink_0().text_color(rgb(palette().accent)))
+    let reader = |action| view::Action::Reader(action);
+    bar.when(!quiet, |d| {
+        let tip = if listed { "Hide the commits and files (C)" } else { "Show the commits and files (C)" };
+        d.child(kit::btn("reader-contents", "").ghost().icon("list").selected(listed).tip(tip).on(reader(Action::ToggleContents), cx))
+    })
+    .child(kit::icon("book").ml(px(6.)).size(px(15.)).flex_shrink_0().text_color(rgb(palette().accent)))
         .child(
             div()
                 .id("reader-repository")
@@ -162,6 +214,27 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
                 .when(choosing, |d| d.child(kit::popover(bases::surface(app, cx), true))),
             )
         })
+        .when(!quiet, |d| {
+            d.child(
+                view::held(
+                    kit::btn("reader-look", "Aa")
+                        .ghost()
+                        .selected(looking)
+                        .tip("Type size and what is shown")
+                        .on(reader(Action::ToggleLook), cx),
+                )
+                .when(looking, |d| d.child(kit::popover(aa(ui, cx), true))),
+            )
+        })
+        .child(view::held(
+            kit::btn("reader-focus", if quiet { "Leave Focus" } else { "Focus" })
+                .ghost()
+                .icon(if quiet { "eye-off" } else { "eye" })
+                .selected(quiet)
+                .tip(if quiet { "Bring back the lists, messages and controls (F)" } else { "Hide everything but the text (F)" })
+                .bare(!roomy && !quiet)
+                .on(reader(Action::ToggleFocus), cx),
+        ))
         .child(view::held(
             kit::btn("reader-close", "Close").icon("x").tip("Back to where you were (Esc)").on(view::Action::Reader(Action::Close), cx),
         ))
@@ -182,7 +255,7 @@ fn strip(text: String) -> Div {
         .child(div().flex_1().min_w_0().text_size(px(TEXT_SMALL)).text_color(rgb(palette().text_2)).child(text))
 }
 
-fn centred(children: impl IntoIterator<Item = AnyElement>) -> Div {
+pub(super) fn centred(children: impl IntoIterator<Item = AnyElement>) -> Div {
     div().flex_1().min_h_0().min_w_0().p_4().flex().flex_col().items_center().justify_center().gap_3().children(children)
 }
 
@@ -190,7 +263,7 @@ fn loading(id: &'static str, text: &'static str) -> Div {
     centred([div().flex().items_center().gap_2().child(kit::spinner(id)).child(kit::muted(text)).into_any_element()])
 }
 
-fn sentence(text: String) -> AnyElement {
+pub(super) fn sentence(text: String) -> AnyElement {
     div()
         .max_w(px(460.))
         .text_center()
@@ -227,23 +300,6 @@ fn failed<T: Desk>(open: &Open, problem: &Problem, cx: &Context<T>) -> Div {
     ])
 }
 
-fn interrupted<T: Desk>(open: &Open, text: String, cx: &Context<T>) -> Div {
-    let buttons = div()
-        .flex()
-        .flex_wrap()
-        .justify_center()
-        .gap_2()
-        .when(open.together() && open.at != At::Together, |d| {
-            d.child(kit::btn("reader-all-together", TOGETHER).primary().on(view::Action::Reader(Action::Together), cx))
-        })
-        .child(kit::btn("reader-read-again", "Try again").on(view::Action::Reader(Action::Retry), cx));
-    centred([
-        kit::icon("alert").size(px(20.)).text_color(rgb(palette().modified)).into_any_element(),
-        sentence(text),
-        buttons.into_any_element(),
-    ])
-}
-
 fn nothing<T: Desk>(open: &Open, found: &Resolved, cx: &Context<T>) -> Div {
     let branch = matches!(open.scope, Scope::Branch { .. });
     centred([
@@ -266,7 +322,8 @@ pub(crate) fn render<T: Desk>(app: &T, _: &mut Window, cx: &mut Context<T>) -> D
     let ui = app.ui();
     let shell = div().flex_1().min_h_0().min_w_0().flex().flex_col().overflow_hidden();
     let Some(open) = ui.reader.open.as_ref() else { return shell };
-    let shell = shell.children(open.notes().into_iter().map(strip));
+    let quiet = ui.reader.quiet;
+    let shell = shell.when(!quiet, |d| d.children(open.notes().into_iter().map(strip)));
     if let Some(problem) = &open.problem {
         return shell.child(failed(open, problem, cx));
     }
@@ -276,28 +333,43 @@ pub(crate) fn render<T: Desk>(app: &T, _: &mut Window, cx: &mut Context<T>) -> D
     if found.empty() == Some(Empty::Commits) {
         return shell.child(nothing(open, found, cx));
     }
-    shell.child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .child(
-                div()
-                    .w(px(LISTS))
-                    .max_w(relative(0.4))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .bg(rgb(palette().panel))
-                    .border_r_1()
-                    .border_color(rgb(palette().line))
-                    .child(commit_list(open, cx))
-                    .child(file_list(open, cx)),
-            )
-            .child(reading(ui, open, cx)),
-    )
+    let docked = open.text.frame.docked;
+    shell
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .relative()
+                .flex()
+                .when(docked, |d| d.child(lists(open, cx).border_r_1().border_color(rgb(palette().line))))
+                .child(sheet::render(app, open, cx))
+                .when(ui.reader.contents && !docked && !quiet, |d| d.child(contents(open, cx))),
+        )
+        .when(!quiet, |d| d.child(sheet::foot(open, cx)))
+}
+
+fn lists<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
+    div()
+        .w(px(COLUMN))
+        .max_w(relative(0.8))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(palette().panel))
+        .when(open.commit_lines() > 1, |d| d.child(commit_list(open, cx)))
+        .child(file_list(open, cx))
+}
+
+fn contents<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
+    let close = cx.listener(|app, _: &gpui::MouseDownEvent, w, cx| app.dispatch(view::Action::Reader(Action::ToggleContents), w, cx));
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .child(lists(open, cx).h_full().occlude().shadow_lg().border_r_1().border_color(rgb(palette().line_strong)))
+        .child(div().id("reader-backdrop").flex_1().h_full().occlude().bg(soft(palette().canvas, 0x99)).on_mouse_down(MouseButton::Left, close))
 }
 
 fn heading(text: String) -> Div {
@@ -307,7 +379,7 @@ fn heading(text: String) -> Div {
 fn commit_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
     let listed = open.resolved.as_ref().map_or(0, |found| found.commits.len());
     let count = open.commit_lines();
-    let height = pitch(ROW) * count.min(8) as f32;
+    let height = pitch(ROW) * count.min(LISTED) as f32;
     let list = uniform_list(
         "reader-commits",
         count,
@@ -339,7 +411,7 @@ fn commit_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyEle
     };
     if index < together {
         return line(open.at == At::Together)
-            .child(kit::fit(TOGETHER).size(12.5).weight(FontWeight::MEDIUM).grow())
+            .child(kit::fit(ALL).size(12.5).weight(FontWeight::MEDIUM).grow())
             .on_click(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Reader(Action::Together), w, cx)))
             .into_any_element();
     }
@@ -355,7 +427,6 @@ fn commit_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyEle
     line(open.at == At::Commit(oid.clone()))
         .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
         .tooltip(kit::tip_when_clipped(named, &clipped))
-        .child(kit::fit(short(&row.oid).to_owned()).mono().size(TEXT_TINY).color(palette().text_3))
         .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Commit(oid.clone())), w, cx)))
         .into_any_element()
 }
@@ -405,96 +476,4 @@ fn file_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
         .child(heading(named))
         .child(list)
         .child(kit::scrollbar("reader-files-scrollbar", &open.file_scroll))
-}
-
-fn message(ui: &Ui, open: &Open) -> Option<Div> {
-    let commit = open.commit.as_ref()?;
-    let words = &ui.reader.message;
-    let about = format!("{} · {} · {}", commit.author, view::when(commit.time, &commit.date, view::now()), short(&commit.oid));
-    Some(
-        div()
-            .flex_shrink_0()
-            .max_h(relative(0.5))
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(rgb(palette().line))
-            .child(
-                div()
-                    .id("reader-message")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&open.message_scroll)
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().flex_shrink_0().child(words.subject.clone()))
-                    .child(div().flex_shrink_0().child(kit::muted(about)))
-                    .child(div().flex_shrink_0().child(words.body.clone())),
-            )
-            .child(kit::scrollbar("reader-message-scrollbar", &open.message_scroll)),
-    )
-}
-
-fn reading<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
-    let shell = div().flex_1().min_w_0().min_h_0().flex().flex_col().overflow_hidden().children(message(ui, open));
-    if let Some(text) = open.unread() {
-        return shell.child(interrupted(open, text, cx));
-    }
-    if open.leaf.is_some() && open.files().is_empty() {
-        return shell.child(centred([sentence(Empty::Files.text().to_owned())]));
-    }
-    let Some(page) = &open.page else {
-        return shell.child(loading("reader-reading", "Reading the changes…"));
-    };
-    let name = div()
-        .min_h(px(34.))
-        .flex_shrink_0()
-        .px_3()
-        .flex()
-        .items_center()
-        .gap_2()
-        .bg(rgb(palette().panel))
-        .border_b_1()
-        .border_color(rgb(palette().line))
-        .child(kit::fit(page.file.path.to_string_lossy().into_owned()).size(12.5).weight(FontWeight::SEMIBOLD).cut(kit::Cut::Start))
-        .when_some(page.file.from.as_ref(), |d, from| {
-            d.child(kit::fit(format!("from {}", from.display())).size(11.5).color(palette().text_3).cut(kit::Cut::Start))
-        });
-    let shell = shell.child(name);
-    let shell = shell
-        .when(page.doc.state == diff_doc::PatchState::Truncated || page.doc.state == diff_doc::PatchState::Text, |d| {
-            d.children(shortened(page).map(|text| strip(text.to_owned())))
-        });
-    if let Some(text) = words(page) {
-        return shell.child(centred([sentence(text)]));
-    }
-    let widest = page.layout.widest();
-    let lines = uniform_list(
-        SharedString::from(format!("reader-page-{}", page.file.path.display())),
-        page.doc.lines.len(),
-        cx.processor(|app, range: Range<usize>, _, _| {
-            let ui = app.ui();
-            let Some(page) = ui.reader.open.as_ref().and_then(|open| open.page.as_ref()) else { return Vec::new() };
-            range.filter_map(|index| view::plain_row(&ui.diff_text.face, &page.doc, index)).collect()
-        }),
-    )
-    .track_scroll(open.page_scroll.clone())
-    .flex_1()
-    .min_h_0()
-    .with_width_from_item(widest)
-    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained);
-    shell
-        .child(div().flex_1().min_h_0().flex().flex_col().child(lines))
-        .child(kit::scrollbar("reader-page-scrollbar", &open.page_scroll))
-        .child(kit::scrollbar("reader-page-pan", &open.page_scroll).horizontal())
-}
-
-fn shortened(page: &Page) -> Option<&'static str> {
-    if page.doc.state == diff_doc::PatchState::Truncated {
-        return Some(diff_doc::truncated_text(false));
-    }
-    page.doc.shortened.then(|| diff_doc::shortened_text(false))
 }

@@ -146,6 +146,7 @@ pub(crate) enum Group {
     Remotes,
     Manage,
     View,
+    Reader,
     Open,
     Copy,
     App,

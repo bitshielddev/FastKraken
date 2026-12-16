@@ -1645,6 +1645,7 @@ impl Desk for Tab {
             [ui.diff_open, ui.search.open(), ui.merge.editing().is_some(), ui.conflict.showing().is_some()]
         };
         let before = covering(&self.ui);
+        reader::absorb(&mut self.ui);
         let outer = self.acting.replace(action.clone());
         self.route(action, window, cx);
         self.acting = outer;
@@ -1997,9 +1998,7 @@ impl Tab {
                 if self.ui.author_picker.open() {
                     graph_view::dispatch(self, graph_view::Action::CloseAuthors, window, cx);
                 }
-                if reader::choosing(&self.ui) {
-                    reader::dispatch(self, reader::Action::ToggleBases, window, cx);
-                }
+                reader::dismiss(&mut self.ui);
                 view::focus(&self.ui, window);
                 cx.notify();
             }

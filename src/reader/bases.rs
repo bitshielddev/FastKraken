@@ -53,7 +53,9 @@ impl Picker {
 }
 
 pub(crate) fn field_focused(ui: &Ui, window: &Window, cx: &App) -> bool {
-    !ui.reader.picker.open && ui.reader.picker.filter.focus_handle(cx).is_focused(window)
+    let filtering = ui.reader.picker.filter.focus_handle(cx).is_focused(window);
+    let hidden = !super::showing(ui) || !ui.reader.message_drawn();
+    (filtering && !ui.reader.picker.open) || (hidden && ui.reader.message.focused(window, cx))
 }
 
 pub(crate) fn choices(ui: &Ui, query: &str) -> Vec<Choice> {

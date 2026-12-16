@@ -488,8 +488,8 @@ fn load(tab: &mut Tab, cx: &mut Context<Tab>) {
                     open.entries.extend(rows);
                     let stepping = std::mem::take(&mut open.stepping);
                     match open.chosen {
-                        None if !open.entries.is_empty() => choose(tab, 0, cx),
-                        Some(_) if stepping => step(tab, 1, cx),
+                        None if !open.entries.is_empty() => crate::reader::beneath(tab, |tab| choose(tab, 0, cx)),
+                        Some(_) if stepping => crate::reader::beneath(tab, |tab| step(tab, 1, cx)),
                         _ => {}
                     }
                 }

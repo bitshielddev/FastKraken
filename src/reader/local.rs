@@ -82,6 +82,10 @@ impl Local {
         &self.0
     }
 
+    pub(super) fn stop(&self) -> &AtomicBool {
+        &self.1
+    }
+
     fn at<T>(&self, commit: &str, read: impl FnOnce(&Repository) -> Result<T, String>) -> Result<T, Problem> {
         self.0.confined_at(commit).and_then(|repo| read(&repo)).map_err(|error| self.explain(error))
     }
@@ -106,7 +110,7 @@ impl Local {
         Problem::Missing { oid: oid.to_owned(), partial: self.partial() }
     }
 
-    fn explain(&self, error: String) -> Problem {
+    pub(super) fn explain(&self, error: String) -> Problem {
         let missing = named_ids(&error).find(|oid| self.lacks(oid)).map(|oid| self.missing(oid));
         missing.unwrap_or(Problem::Git(error))
     }
@@ -264,7 +268,6 @@ impl Local {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn file(&self, at: &str, path: &Path) -> Result<Found, Problem> {
         validate_oid(at).and_then(|()| validate_path(path)).map_err(Problem::Git)?;
         let nothing = || Problem::NoFile { path: path.to_path_buf(), at: at.to_owned() };

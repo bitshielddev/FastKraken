@@ -1,4 +1,9 @@
-use super::{Action, Base, Problem, Scope, push::LOCALLY, refusal};
+use super::{
+    Action, At, Base, Choice, Problem, Scope, View,
+    look::{LARGEST, SMALLEST},
+    push::LOCALLY,
+    refusal,
+};
 use crate::{
     commands::{Availability, Command, Group, Target},
     compare, kit,
@@ -48,6 +53,28 @@ fn readable(ui: &Ui, scope: &Result<Scope, Problem>) -> Availability {
     Availability::unless(scope.as_ref().err().map(Problem::text).or_else(|| refusal(ui)))
 }
 
+const KEYED: &str = "Reader && !CommitField";
+
+fn open(ui: &Ui, target: &Target) -> bool {
+    *target == Target::Repo && super::showing(ui)
+}
+
+fn offered(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
+    if open(ui, target) { Availability::unless(refused.map(str::to_owned)) } else { Availability::Hidden }
+}
+
+fn file_offered(ui: &Ui, target: &Target, forward: bool) -> Availability {
+    let beside = ui.reader.open.as_ref().is_some_and(|open| open.beside(forward).is_some());
+    let end = if forward { "This is the last file" } else { "This is the first file" };
+    offered(ui, target, (!beside).then_some(end))
+}
+
+fn revision_offered(ui: &Ui, target: &Target, earlier: bool) -> Availability {
+    let there = ui.reader.open.as_ref().is_some_and(|open| open.revision(earlier).is_some());
+    let end = if earlier { "No earlier commit here changes this file" } else { "No later commit here changes this file" };
+    offered(ui, target, (!there).then_some(end))
+}
+
 pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "branch.read",
@@ -91,6 +118,130 @@ pub(crate) const COMMANDS: &[Command] = &[
     )
     .words(&["reader", "read changes", "review commits"])
     .icon("book"),
+    Command::new(
+        "reader.view",
+        Group::Reader,
+        |ui, _| if ui.reader.view() == Some(View::Diff) { "Show the file" } else { "Show the diff" }.into(),
+        |ui, target, _| offered(ui, target, ui.reader.page().is_none().then_some("No file is open in Reader")),
+        |ui, _| {
+            let wanted = if ui.reader.view() == Some(View::Diff) { View::File } else { View::Diff };
+            Some(view::Action::Reader(Action::Show(wanted)))
+        },
+    )
+    .words(&["reader", "unified", "diff", "whole file"])
+    .scope(KEYED)
+    .keys("v"),
+    Command::new(
+        "reader.next-file",
+        Group::Reader,
+        |_, _| "Next file".into(),
+        |ui, target, _| file_offered(ui, target, true),
+        |_, _| Some(view::Action::Reader(Action::NextFile(true))),
+    )
+    .words(&["reader"])
+    .scope(KEYED)
+    .keys("alt-right"),
+    Command::new(
+        "reader.previous-file",
+        Group::Reader,
+        |_, _| "Previous file".into(),
+        |ui, target, _| file_offered(ui, target, false),
+        |_, _| Some(view::Action::Reader(Action::NextFile(false))),
+    )
+    .words(&["reader"])
+    .scope(KEYED)
+    .keys("alt-left"),
+    Command::new(
+        "reader.earlier",
+        Group::Reader,
+        |_, _| "Earlier commit that changes this file".into(),
+        |ui, target, _| revision_offered(ui, target, true),
+        |_, _| Some(view::Action::Reader(Action::Earlier(true))),
+    )
+    .words(&["reader", "revision", "history", "older"])
+    .scope(KEYED)
+    .keys("["),
+    Command::new(
+        "reader.later",
+        Group::Reader,
+        |_, _| "Later commit that changes this file".into(),
+        |ui, target, _| revision_offered(ui, target, false),
+        |_, _| Some(view::Action::Reader(Action::Earlier(false))),
+    )
+    .words(&["reader", "revision", "history", "newer"])
+    .scope(KEYED)
+    .keys("]"),
+    Command::new(
+        "reader.all",
+        Group::Reader,
+        |_, _| "All changes".into(),
+        |ui, target, _| {
+            let there = ui.reader.open.as_ref().is_some_and(|open| open.together());
+            let refused = match ui.reader.at() {
+                _ if !there => Some("There is one commit to read"),
+                Some(At::Together) => Some("All changes are already shown"),
+                _ => None,
+            };
+            offered(ui, target, refused)
+        },
+        |_, _| Some(view::Action::Reader(Action::Together)),
+    )
+    .words(&["reader", "net result", "together", "back"])
+    .scope(KEYED)
+    .keys("a"),
+    Command::new(
+        "reader.message",
+        Group::Reader,
+        |ui, _| if ui.reader.look().body { "Fold the commit message" } else { "Read the whole commit message" }.into(),
+        |ui, target, _| {
+            let refused = (!ui.reader.message_drawn()).then_some("No commit message is shown here");
+            offered(ui, target, refused)
+        },
+        |ui, _| Some(view::Action::Reader(Action::Set(Choice::Body, !ui.reader.look().body))),
+    )
+    .words(&["reader", "body", "description"])
+    .scope(KEYED)
+    .keys("m"),
+    Command::new(
+        "reader.focus",
+        Group::Reader,
+        |ui, _| if ui.reader.quiet() { "Leave Focus" } else { "Focus on the text" }.into(),
+        |ui, target, _| offered(ui, target, None),
+        |_, _| Some(view::Action::Reader(Action::ToggleFocus)),
+    )
+    .words(&["reader", "hide", "distraction"])
+    .scope(KEYED)
+    .keys("f"),
+    Command::new(
+        "reader.contents",
+        Group::Reader,
+        |_, _| "Show or hide files and commits".into(),
+        |ui, target, _| offered(ui, target, None),
+        |_, _| Some(view::Action::Reader(Action::ToggleContents)),
+    )
+    .words(&["reader", "contents", "column", "list"])
+    .scope(KEYED)
+    .keys("c"),
+    Command::new(
+        "reader.larger",
+        Group::Reader,
+        |_, _| "Larger text in Reader".into(),
+        |ui, target, _| offered(ui, target, (ui.reader.look().size >= LARGEST).then_some("The text is as large as it goes")),
+        |_, _| Some(view::Action::Reader(Action::Size(1))),
+    )
+    .words(&["reader", "type size", "font", "bigger"])
+    .scope(KEYED)
+    .keys("alt-="),
+    Command::new(
+        "reader.smaller",
+        Group::Reader,
+        |_, _| "Smaller text in Reader".into(),
+        |ui, target, _| offered(ui, target, (ui.reader.look().size <= SMALLEST).then_some("The text is as small as it goes")),
+        |_, _| Some(view::Action::Reader(Action::Size(-1))),
+    )
+    .words(&["reader", "type size", "font"])
+    .scope(KEYED)
+    .keys("alt--"),
 ];
 
 pub(crate) struct Offer {
@@ -120,7 +271,7 @@ pub(crate) fn picked_offer(ui: &Ui) -> Option<Offer> {
     let (scope, hidden) = picks(ui, &target)?;
     let full = name(ui, &target);
     let label = match &scope {
-        Ok(Scope::Commits(oids)) if hidden > 0 => format!("Read {} commits, {hidden} hidden", oids.len()),
+        Ok(Scope::Commits(oids)) if hidden > 0 => format!("Read {} commits, {hidden} not shown", oids.len()),
         _ => full.clone(),
     };
     let scope = scope.map_err(|problem| problem.text()).and_then(|scope| refusal(ui).map_or(Ok(scope), Err));
