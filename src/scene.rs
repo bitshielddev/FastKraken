@@ -177,6 +177,29 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "readtogether" => Some(Action::Reader(Read::Together)),
         "readentry" => tab.ui.reader.commits().get(index).map(|row| Action::Reader(Read::Commit(row.oid.clone()))),
         "readfile" => tab.ui.reader.files().get(index).map(|file| Action::Reader(Read::File(file.path.clone()))),
+        "readview" => Some(Action::Reader(Read::Show(match argument {
+            "diff" => crate::reader::View::Diff,
+            "picture" => crate::reader::View::Picture,
+            _ => crate::reader::View::File,
+        }))),
+        "readnextfile" => Some(Action::Reader(Read::NextFile(true))),
+        "readnextchange" => Some(Action::Reader(Read::NextChange(true))),
+        "readlook" => Some(Action::Reader(Read::ToggleLook)),
+        "readsize" => Some(Action::Reader(Read::Size(argument.parse().unwrap_or(0)))),
+        "readset" => {
+            use crate::reader::Choice;
+            let choice = match argument {
+                "wrap" => Choice::Wrap,
+                "numbers" => Choice::Numbers,
+                "marks" => Choice::Marks,
+                "body" => Choice::Body,
+                "whole" => Choice::Whole,
+                _ => Choice::Column,
+            };
+            Some(Action::Reader(Read::Set(choice, !tab.ui.reader.look().on(choice))))
+        }
+        "readfocus" => Some(Action::Reader(Read::ToggleFocus)),
+        "readcontents" => Some(Action::Reader(Read::ToggleContents)),
         "readclose" => Some(Action::Reader(Read::Close)),
         "branches" => Some(Action::Refs(refs::Action::ToggleList)),
         "find" => {
@@ -570,6 +593,13 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
         }
         pause(cx, 300).await;
         for part in scene.split(',').filter(|part| !part.is_empty()) {
+            if part == "frame" {
+                for by in [1., -1.] {
+                    present(cx, by);
+                    pause(cx, 150).await;
+                }
+                continue;
+            }
             let _ = handle.update(cx, |tab, window, cx| step(tab, part, window, cx));
             for _ in 0..100 {
                 pause(cx, 50).await;

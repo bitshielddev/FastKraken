@@ -8,7 +8,7 @@ use crate::{
     picked::How,
     publish, pull_request, push_to, rebase_editor,
     reader::{
-        Action as Read, At, Base, Scope,
+        Action as Read, At, Base, Choice, Scope, View,
         atlas::{Atlas, Edit, FEATURE, PAGE, Remote, STAGED, UNSTAGED},
         commit_offer, picked_offer,
     },
@@ -151,7 +151,17 @@ impl Replay<'_> {
     }
 
     fn page_has(&mut self, line: &str) -> Result<bool> {
-        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.doc().is_some_and(|doc| doc.has(line)))?)
+        Ok(self.tab.read_with(self.cx, |tab, _| {
+            tab.ui.reader.page().and_then(|page| page.diff.as_ref().ok()).is_some_and(|sheet| sheet.doc.has(line))
+        })?)
+    }
+
+    fn page_text(&mut self) -> Result<String> {
+        let text = self.tab.read_with(self.cx, |tab, _| {
+            let doc = tab.ui.reader.doc()?;
+            Some(doc.lines.iter().map(|line| doc.code(line).to_owned() + "\n").collect())
+        })?;
+        text.ok_or_else(|| "Reader shows no file".into())
     }
 
     fn chosen_file(&mut self) -> Result<Option<String>> {
@@ -466,7 +476,7 @@ impl Replay<'_> {
     }
 
     async fn read_picks_a_filter_hides(&mut self, atlas: &Atlas) -> Result<()> {
-        let hidden = "3 selected commits, 1 hidden by the filter".to_owned();
+        let hidden = "3 selected commits, 1 not shown in the graph".to_owned();
         self.pick_each(&[&atlas.labels, &atlas.guide, &atlas.cache]).await?;
         same("The command with every pick shown", &self.picks_row()?, &Some(PICKED.to_owned()))?;
         self.hide_main(atlas).await?;
@@ -495,7 +505,7 @@ impl Replay<'_> {
         self.hide_main(atlas).await?;
         let guide = atlas.guide.clone();
         self.until("one pick left as the selected commit", move |tab| tab.ui.selection == Some(Selection::Commit(guide.clone()))).await?;
-        same("The command with one pick left", &self.picks_row()?, &Some("Read 2 selected commits, 1 hidden by the filter".to_owned()))?;
+        same("The command with one pick left", &self.picks_row()?, &Some("Read 2 selected commits, 1 not shown in the graph".to_owned()))?;
         self.action(Action::Select(Selection::Changes))?;
         self.until("the changes selected", |tab| tab.ui.selection == Some(Selection::Changes) && !tab.ui.loading_diff()).await?;
         self.select_commit(&atlas.guide).await?;
@@ -509,8 +519,8 @@ impl Replay<'_> {
         self.hide_main(atlas).await?;
         self.until("every pick hidden", |tab| tab.ui.compare.count() == 0 && !tab.ui.loading_diff()).await?;
         let both = Scope::Commits([atlas.cache.clone(), aged.clone()].into());
-        same("The button with every pick hidden", &self.picked_scope()?, &Some(("Read 2 commits, 2 hidden".to_owned(), Ok(both))))?;
-        let hidden = "2 selected commits, 2 hidden by the filter";
+        same("The button with every pick hidden", &self.picked_scope()?, &Some(("Read 2 commits, 2 not shown".to_owned(), Ok(both))))?;
+        let hidden = "2 selected commits, 2 not shown in the graph";
         self.palette_choose("read selected commits", |row| row.title == format!("Read {hidden}")).await?;
         let seen = self.seen("two picks, both hidden").await?;
         same("The title with every pick hidden", &seen.title, &hidden.to_owned())?;
@@ -525,6 +535,7 @@ impl Replay<'_> {
         let [_, merge] = atlas.merged()?;
         let [added, reverted] = atlas.reverted()?;
         let (renamed, deleted, assets, imported) = (atlas.renamed()?, atlas.deleted()?, atlas.assets()?, atlas.imported()?);
+        let quiet = atlas.empty()?;
         let long = (0..90_000).map(|row| format!("{row},0,328\n")).collect::<String>();
         let survey = atlas.commit(70, &[&atlas.lines], &[Edit::write("survey.csv", long)], "Import every height")?;
         atlas.branch("survey/heights", &survey)?;
@@ -538,12 +549,19 @@ impl Replay<'_> {
         same("The note on a merge", &seen.notes, &vec![basis])?;
         self.read_closed().await?;
 
+        let seen = self.read_one(&quiet).await?;
+        let words = (seen.words.0, seen.files, seen.blank);
+        same("A commit that changes no files", &words, &("Record the survey date".to_owned(), Vec::new(), Some("This commit changes no files".to_owned())))?;
+        self.read_closed().await?;
+
         self.choose(&local("feature/shading"), "branch.read")?;
         let seen = self.seen("a branch whose changes cancel out").await?;
         same("The commits that cancel out", &seen.commits, &vec![added.clone(), reverted])?;
         same("The files that cancel out", &(seen.files, seen.blank), &(Vec::new(), Some("No net file changes".to_owned())))?;
-        self.read_action(Read::Commit(added.clone()))?;
+        self.read_action(Read::ReadFirst)?;
         let seen = self.seen("the commit that was reverted").await?;
+        let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        same("The first of the commits that cancel out", &at, &Some(At::Commit(added.clone())))?;
         same("The reverted file in its own commit", &seen.files, &vec!["src/shading.rs".to_owned()])?;
         if !self.page_has("+pub fn shade(slope: f32) -> u8 {")? {
             return Err("The reverted file's text is not shown in the commit that added it".into());
@@ -561,6 +579,7 @@ impl Replay<'_> {
         self.read_closed().await?;
         self.read_one(&deleted).await?;
         let gone = String::from_utf8(atlas.bytes(&format!("{deleted}^"), Path::new("tests/contours.rs"))?)?;
+        same("A deleted file as it was before", &self.page_text()?, &gone)?;
         for line in gone.lines().filter(|line| !line.is_empty()) {
             if !self.page_has(&format!("-{line}"))? {
                 return Err(format!("The deleted file does not show {line:?}").into());
@@ -568,16 +587,16 @@ impl Replay<'_> {
         }
         self.read_closed().await?;
 
-        self.read_one(&assets).await?;
-        self.read_action(Read::File("assets/hills.terrain".into()))?;
-        let seen = self.seen("a file kept by Git LFS").await?;
-        if !seen.blank.as_ref().is_some_and(|text| text.contains("LFS")) {
-            return Err(format!("A Git LFS file reads as {:?}", seen.blank).into());
-        }
-        self.read_closed().await?;
+        self.read_each_kind_of_content(&atlas, &assets).await?;
         self.read_one(&survey).await?;
-        let cut = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.doc().map(|doc| doc.state == crate::diff_doc::PatchState::Truncated))?;
-        same("A very long file is marked as cut", &cut, &Some(true))?;
+        let cut = self.tab.read_with(self.cx, |tab, _| {
+            let page = tab.ui.reader.page()?;
+            Some((page.text.as_ref().ok()?.warnings.clone(), page.diff.as_ref().ok()?.warnings.clone()))
+        })?;
+        let (text, diff) = cut.ok_or("The very long file was not read")?;
+        if !text.iter().any(|said| said == crate::file_view::CUT) || !diff.iter().any(|said| said == crate::diff_doc::truncated_text(false)) {
+            return Err(format!("A very long file says {text:?}, and its diff says {diff:?}").into());
+        }
         self.read_closed().await?;
 
         self.choose(&local("imported/survey"), "branch.read")?;
@@ -612,9 +631,52 @@ impl Replay<'_> {
         same("Reading goes on after a lost file", &(seen.problem, seen.commits), &(None, vec![atlas.lines.clone()]))?;
         self.read_closed().await?;
         self.read_a_commit_without_its_files(&atlas).await?;
+        self.read_without_a_net_result(&atlas).await?;
         self.read_once_the_refs_are_mended(dir).await?;
         self.pass();
         Ok(())
+    }
+
+    async fn read_each_kind_of_content(&mut self, atlas: &Atlas, assets: &str) -> Result<()> {
+        self.read_one(assets).await?;
+        let short = notice::short(&atlas.start).to_owned();
+        let kinds: [(&str, Option<&str>, Option<String>); 5] = [
+            ("assets/hills.terrain", Some("Git LFS"), Some("LFS object".to_owned())),
+            ("assets/relief.png", Some("Image"), None),
+            ("docs/latest", Some("Symbolic link"), Some("This is a symbolic link to guide.md.".to_owned())),
+            ("scripts/survey.sh", None, None),
+            ("vendor/projection", Some("Submodule"), Some(format!("This is a submodule at {short}."))),
+        ];
+        for (path, kind, words) in kinds {
+            self.read_action(Read::File(path.into()))?;
+            let seen = self.seen(path).await?;
+            let named = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.page().and_then(|page| page.kind))?;
+            same(&format!("The kind of {path}"), &named, &kind)?;
+            let said = seen.blank.unwrap_or_default();
+            if words.as_ref().is_some_and(|words| !said.starts_with(words)) {
+                return Err(format!("{path} reads as {said:?}").into());
+            }
+        }
+        self.read_action(Read::File("assets/relief.png".into()))?;
+        self.until("the picture drawn", |tab| tab.ui.images.reader.as_ref().is_some_and(|held| held.picture(1).is_some())).await?;
+        self.read_closed().await
+    }
+
+    async fn read_without_a_net_result(&mut self, atlas: &Atlas) -> Result<()> {
+        let tree = atlas.id(&format!("{}^{{tree}}", atlas.guide))?;
+        let commits = between(atlas, "origin/main", FEATURE)?;
+        atlas.lose(&tree)?;
+        self.read_action(Read::Open(Scope::Branch { branch: FEATURE.into(), base: Base::Suggested }))?;
+        let seen = self.seen("a branch that lost the tree it ends with").await?;
+        let missing = format!("{} is not in this repository, so it cannot be read.", notice::short(&tree));
+        same("The commits without their net result", &seen.commits, &commits)?;
+        if !seen.problem.as_ref().is_some_and(|said| said.contains(&missing) && said.contains("Each commit can still be read")) {
+            return Err(format!("A lost net result reads as {:?}", seen.problem).into());
+        }
+        self.read_action(Read::ReadFirst)?;
+        let seen = self.seen("the first commit of that branch").await?;
+        same("The files of the first commit", &(seen.files, seen.problem), &(changed(atlas, &atlas.lines, &atlas.metres)?, None))?;
+        self.read_closed().await
     }
 
     async fn choose_turns(&mut self, atlas: &Atlas) -> Result<()> {
@@ -688,6 +750,7 @@ impl Replay<'_> {
         let wanted = changed(&atlas, &atlas.lines, FEATURE)?;
         same("The files to move through", &seen.files, &wanted)?;
         same("The first file", &self.chosen_file()?, &wanted.first().cloned())?;
+        self.key("left")?;
         self.key("down")?;
         self.seen("the next file").await?;
         same("The file after Down", &self.chosen_file()?, &wanted.get(1).cloned())?;
@@ -737,8 +800,235 @@ impl Replay<'_> {
         self.until("Reader closed by Command W", |tab| !tab.ui.reader.open() && tab.repo.is_some()).await?;
         same("The tabs after Command W", &self.tab.tabs(self.cx)?, &tabs)?;
         self.commands_leave_or_refuse(&atlas).await?;
+        self.read_in_comfort(&atlas).await?;
         self.pass();
         Ok(())
+    }
+
+    fn line_read(&mut self) -> Result<u32> {
+        let spot = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?;
+        Ok(spot.ok_or("Reader has no place in the file")?.0.line)
+    }
+
+    fn steps(&mut self) -> Result<(Option<usize>, usize)> {
+        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.steps())?)
+    }
+
+    fn top(&mut self) -> Result<(f32, f32)> {
+        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.top())?)
+    }
+
+    async fn landed(&mut self, what: &str) -> Result<()> {
+        for _ in 0..4 {
+            self.seen(what).await?;
+        }
+        Ok(())
+    }
+
+    fn ordinary(&mut self) -> Result<(bool, bool, u32, bool, bool, bool, f32)> {
+        Ok(self.tab.read_with(self.cx, |tab, _| {
+            let (options, face) = (&tab.ui.diff_options, &tab.ui.diff_text.face);
+            let panels = (tab.ui.sidebar_hidden, tab.ui.panel_hidden);
+            (options.whole_file, options.wrap, face.size, face.numbers, panels.0, panels.1, crate::theme::zoom())
+        })?)
+    }
+
+    async fn read_in_comfort(&mut self, atlas: &Atlas) -> Result<()> {
+        let ridge = |edits: &[(u32, &str)]| -> String {
+            let named = |row: u32| edits.iter().find(|(at, _)| *at == row).map_or("as surveyed", |(_, said)| said);
+            (1..=400).map(|row| format!("point {row}: {}\n", named(row))).collect()
+        };
+        let long = (1..=60).map(|part| format!("Part {part} says why the ridge was measured again\nand what was found there.")).collect::<Vec<_>>().join("\n\n");
+        let path = "survey/ridge.txt";
+        let base = atlas.commit(70, &[&atlas.lines], &[Edit::write(path, ridge(&[]))], "Survey the ridge")?;
+        let first = atlas.commit(71, &[&base], &[Edit::write(path, ridge(&[(60, "a cairn")]))], "Mark the cairn\n\nIt stands on the path.")?;
+        let source = atlas.commit(72, &[&first], &[Edit::write("survey/source.md", "Surveyed on foot.\n")], "Say where the survey came from")?;
+        let last = atlas.commit(73, &[&source], &[Edit::write(path, ridge(&[(60, "a cairn"), (300, "a spring")]))], &format!("Mark the spring\n\n{long}"))?;
+        atlas.branch("survey/ridge", &last)?;
+        self.tip_listed("survey/ridge", &last).await?;
+        let net: Vec<u32> = lines(atlas, &["diff", "--unified=0", &base, &last, "--", path])?
+            .iter()
+            .filter_map(|line| line.strip_prefix("@@ ")?.split('+').nth(1)?.split([',', ' ']).next()?.parse().ok())
+            .collect();
+        let ordinary = self.ordinary()?;
+
+        self.read_action(Read::Open(Scope::Branch { branch: "survey/ridge".into(), base: Base::Commit(base.clone()) }))?;
+        self.landed("the survey").await?;
+        same("The first file to read", &self.chosen_file()?, &Some(path.to_owned()))?;
+        same("The net file", &self.page_text()?, &atlas.git(&["show", &format!("{last}:{path}")])?)?;
+        same("The first change", &(self.line_read()?, self.steps()?), &(net[0], (Some(0), net.len())))?;
+        let place = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?.map_or(0., |(_, y)| y);
+        if place < 100. {
+            return Err(format!("The first change is {place} pixels from the top, with no lines above it to read").into());
+        }
+
+        let folded = self.top()?.1;
+        self.key("m")?;
+        self.landed("the whole message").await?;
+        let (_, unfolded) = self.top()?;
+        let written = atlas.git(&["log", "-1", "--format=%b", &last])?.trim_end().lines().count();
+        if unfolded - folded < written as f32 * 16. {
+            return Err(format!("A message of {written} lines adds {} pixels to the page", unfolded - folded).into());
+        }
+        same("The line being read while the message unfolds", &self.line_read()?, &net[0])?;
+        self.key("home")?;
+        self.landed("the top of the message").await?;
+        self.key("pagedown")?;
+        self.landed("more of the message").await?;
+        let (top, head) = self.top()?;
+        if top <= 136. || top >= head {
+            return Err(format!("Page Down moved the message to {top} of {head}").into());
+        }
+        self.key("m")?;
+        self.landed("the message folded").await?;
+
+        self.key("alt-down")?;
+        self.key("alt-down")?;
+        self.landed("the last change").await?;
+        same("The last change", &(self.line_read()?, self.steps()?), &(net[1], (Some(1), net.len())))?;
+        let before = self.top()?;
+        self.key("v")?;
+        self.landed("the same change in the diff").await?;
+        let view = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.view())?;
+        same("The change in the diff", &(view, self.line_read()?), &(Some(View::Diff), net[1]))?;
+        self.key("v")?;
+        self.landed("the same change in the file").await?;
+        let view = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.view())?;
+        same("The change back in the file", &(view, self.line_read()?, self.top()?), &(Some(View::File), net[1], before))?;
+
+        self.key("alt-right")?;
+        self.landed("the next file").await?;
+        same("The next file", &self.chosen_file()?, &Some("survey/source.md".to_owned()))?;
+        self.key("alt-right")?;
+        self.landed("the last file still").await?;
+        same("The file after the last", &self.chosen_file()?, &Some("survey/source.md".to_owned()))?;
+        self.key("alt-left")?;
+        self.landed("the file before it").await?;
+        self.read_action(Read::NextChange(true))?;
+        self.landed("the last change again").await?;
+
+        let before = self.top()?;
+        let touches = lines(atlas, &["log", "--format=%H", &format!("{base}..{last}"), "--", path])?;
+        for oid in &touches {
+            self.key("[")?;
+            self.landed("an earlier revision").await?;
+            let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+            same("The earlier revision", &at, &Some(At::Commit(oid.clone())))?;
+            same("The file at an earlier revision", &self.page_text()?, &atlas.git(&["show", &format!("{oid}:{path}")])?)?;
+        }
+        let words = self.seen("the first revision").await?.words;
+        same("The message of the first revision", &words, &("Mark the cairn".to_owned(), "It stands on the path.".to_owned()))?;
+        self.key("]")?;
+        self.landed("the later revision").await?;
+        let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        same("The later revision", &at, &Some(At::Commit(last.clone())))?;
+        self.key("a")?;
+        self.landed("the net result again").await?;
+        let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        same("The net result after the revisions", &(at, self.line_read()?, self.top()?), &(Some(At::Together), net[1], before))?;
+
+        self.copy_while_reading(atlas, &format!("{last}:{path}")).await?;
+        self.read_with_less_around_it().await?;
+
+        self.key("alt-down")?;
+        self.key("alt-down")?;
+        self.landed("the last change once more").await?;
+        let before = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?;
+        let moved = [(10, "a hut"), (60, "a cairn"), (300, "a spring")];
+        let hut = atlas.commit(74, &[&last], &[Edit::write(path, ridge(&moved))], &format!("Mark the hut\n\n{long}"))?;
+        atlas.branch("survey/ridge", &hut)?;
+        self.tip_listed("survey/ridge", &hut).await?;
+        let tip = hut.clone();
+        self.until("the longer survey", move |tab| {
+            tab.ui.reader.settled() && tab.ui.reader.resolved().is_some_and(|found| found.commits.last() == Some(&tip))
+        })
+        .await?;
+        self.landed("the longer survey").await?;
+        same("The file once the branch moved", &self.page_text()?, &atlas.git(&["show", &format!("{hut}:{path}")])?)?;
+        let after = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?;
+        if after != before || before.is_none_or(|(place, _)| place.line != 300) {
+            return Err(format!("Once the branch moved, the place read went from {before:?} to {after:?}").into());
+        }
+        same("The ordinary diff after reading", &self.ordinary()?, &ordinary)?;
+        self.read_closed().await
+    }
+
+    async fn copy_while_reading(&mut self, atlas: &Atlas, file: &str) -> Result<()> {
+        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        self.key("cmd-a")?;
+        self.key("cmd-c")?;
+        self.seen("the file copied").await?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let whole = atlas.git(&["show", file])?;
+        same("The copied file", &copied.map(|text| text + "\n"), &Some(whole.clone()))?;
+        self.copy_two_lines(&whole).await?;
+        self.key("escape")?;
+        self.until("the selection cleared and Reader open", |tab| crate::diff_select::current(&tab.ui).is_none() && tab.ui.reader.open()).await
+    }
+
+    async fn copy_two_lines(&mut self, whole: &str) -> Result<()> {
+        use crate::diff_select::{Action as Text, Column, Edge, Spot};
+        let rows: Vec<&str> = whole.lines().collect();
+        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        self.action(Action::Text(Text::Press { column: Column::Reader, spot: Spot { row: 298, at: 6 }, clicks: 1, extend: false }))?;
+        self.action(Action::Text(Text::DragTo { spot: Spot { row: 299, at: 5 }, edge: Edge::Inside }))?;
+        self.action(Action::Text(Text::Release))?;
+        self.key("cmd-c")?;
+        self.seen("two lines copied").await?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        same("Text dragged over in the file", &copied, &Some(format!("{}\n{}", &rows[298][6..], &rows[299][..5])))
+    }
+
+    async fn read_with_less_around_it(&mut self) -> Result<()> {
+        let look = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.look())?;
+        let line = self.line_read()?;
+        self.key("f")?;
+        self.until("Focus", |tab| tab.ui.reader.quiet() && !tab.ui.reader.listed()).await?;
+        self.landed("the file in Focus").await?;
+        same("The line being read in Focus", &self.line_read()?, &line)?;
+        self.key("escape")?;
+        self.until("Focus left by Escape", |tab| tab.ui.reader.open() && !tab.ui.reader.quiet() && tab.ui.reader.listed()).await?;
+        same("Reader's choices after Focus", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.look())?, &look)?;
+
+        self.key("alt-=")?;
+        self.landed("larger text").await?;
+        let larger = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.look().size)?;
+        same("The larger text", &(larger, self.line_read()?), &(look.size + 1, line))?;
+        self.key("alt--")?;
+        self.read_action(Read::ToggleLook)?;
+        self.until("the Aa menu open", |tab| crate::reader::looking(&tab.ui)).await?;
+        for choice in [Choice::Wrap, Choice::Numbers, Choice::Marks, Choice::Whole, Choice::Column] {
+            self.read_action(Read::Set(choice, !look.on(choice)))?;
+            self.landed("a choice under Aa").await?;
+            same("The line being read after a choice under Aa", &self.line_read()?, &line)?;
+            self.read_action(Read::Set(choice, look.on(choice)))?;
+        }
+        self.key("escape")?;
+        self.until("only the Aa menu closed", |tab| !crate::reader::looking(&tab.ui) && tab.ui.reader.open()).await?;
+        self.action(Action::DiffMode(crate::view::DiffMode::Split))?;
+        let reason = "Reader has its own choices under Aa. Close it to change how diffs are shown";
+        same("The reason the ordinary diff stays as it is", &self.newest_title()?, &Some(reason.to_owned()))?;
+
+        self.cx.update_window(self.tab.into(), |_, window, _| window.resize(gpui::size(gpui::px(760.), gpui::px(640.))))?;
+        self.until("the lists put away in a narrow window", |tab| !tab.ui.reader.listed()).await?;
+        self.key("c")?;
+        self.until("the lists over the text", |tab| tab.ui.reader.listed()).await?;
+        self.key("down")?;
+        self.landed("the file below in the lists").await?;
+        same("The file chosen in the lists", &self.chosen_file()?, &Some("survey/source.md".to_owned()))?;
+        self.key("enter")?;
+        self.until("the lists put away by Return", |tab| !tab.ui.reader.listed() && tab.ui.reader.open()).await?;
+        self.key("left")?;
+        self.landed("the file before by Left").await?;
+        same("Left with no list shown", &self.chosen_file()?, &Some("survey/ridge.txt".to_owned()))?;
+        self.key("c")?;
+        self.until("the lists over the text again", |tab| tab.ui.reader.listed()).await?;
+        self.key("escape")?;
+        self.until("the lists put away by Escape", |tab| !tab.ui.reader.listed() && tab.ui.reader.open()).await?;
+        self.cx.update_window(self.tab.into(), |_, window, _| window.resize(gpui::size(gpui::px(1180.), gpui::px(760.))))?;
+        self.until("the lists beside the text", |tab| tab.ui.reader.listed()).await
     }
 
     async fn read_over(&mut self) -> Result<()> {
@@ -762,7 +1052,7 @@ impl Replay<'_> {
         let blamed = blamed.ok_or("The file has no blame to open")?;
         let views: [(&str, Action, fn(&Tab) -> bool); 4] = [
             ("the file browser", Action::Browse(browse::Action::Open(Rev::WorkingTree)), |tab| tab.ui.browse.open()),
-            ("the history of a file", Action::FileHistory(file_history::Action::Open(history)), |tab| tab.ui.file_history.open() && !tab.ui.file_history.loading()),
+            ("the history of a file", Action::FileHistory(file_history::Action::Open(history.clone())), |tab| tab.ui.file_history.open() && !tab.ui.file_history.loading()),
             ("the blame of a file", Action::Blame(blame::Action::Open(blamed)), |tab| tab.ui.blame.open() && !tab.ui.blame.reading()),
             ("the first change", Action::ViewChanges, |tab| tab.ui.diff_open),
         ];
@@ -775,6 +1065,13 @@ impl Replay<'_> {
             self.action(Action::CloseDiff)?;
             self.until(&format!("{name} closed"), move |tab| !open(tab)).await?;
         }
+        self.action(Action::FileHistory(file_history::Action::Open(history)))?;
+        self.read_action(Read::Open(Scope::Branch { branch: FEATURE.into(), base: Base::Suggested }))?;
+        self.until("the history listed under Reader", |tab| tab.ui.file_history.open() && !tab.ui.file_history.loading() && !tab.ui.loading_diff()).await?;
+        self.seen("Reader over a history that arrived late").await?;
+        self.read_closed().await?;
+        self.action(Action::CloseDiff)?;
+        self.until("the late history closed", |tab| !tab.ui.file_history.open()).await?;
         self.select_commit(&atlas.guide).await?;
         self.read_over().await?;
         self.action(Action::Reveal(reveal::Action::Commit(atlas.guide.clone())))?;
