@@ -408,9 +408,7 @@ impl State {
     }
 
     fn range(&self, kind: Kind) -> Range<usize> {
-        let start = self.items.partition_point(|item| (item.kind as u8) < kind as u8);
-        let end = self.items.partition_point(|item| item.kind as u8 <= kind as u8);
-        start..end
+        range(&self.items, kind)
     }
 
     pub fn current(&self, branch: &str) -> Option<&NamedRef> {
@@ -442,6 +440,16 @@ impl State {
             .find(|item| item.name == *name)
             .and_then(|item| item.oid.as_deref())
     }
+}
+
+fn range(items: &[NamedRef], kind: Kind) -> Range<usize> {
+    let start = items.partition_point(|item| (item.kind as u8) < kind as u8);
+    let end = items.partition_point(|item| item.kind as u8 <= kind as u8);
+    start..end
+}
+
+pub(crate) fn named<'a>(items: &'a [NamedRef], kind: Kind, name: &OsStr) -> Option<&'a NamedRef> {
+    items[range(items, kind)].iter().find(|item| item.name == name)
 }
 
 pub(crate) fn remote_ref(remotes: &[String], label: &str) -> bool {
@@ -657,7 +665,7 @@ pub(crate) fn list(repo: &Repository) -> Result<Vec<NamedRef>, String> {
     Ok(items)
 }
 
-fn remote_names(repo: &Repository) -> Result<Vec<String>, String> {
+pub(crate) fn remote_names(repo: &Repository) -> Result<Vec<String>, String> {
     let names = checked(repo.read_command().arg("remote"))?;
     Ok(String::from_utf8_lossy(&names)
         .lines()

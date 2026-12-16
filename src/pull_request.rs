@@ -3,6 +3,8 @@ use crate::{
     commands::Target,
     notice::{Failure, Outcome},
     push_to,
+    refs::{self, Kind, NamedRef},
+    remotes::Addresses,
     repository::{Repository, checked},
     view::{self, Ui},
 };
@@ -13,6 +15,7 @@ use std::{
 };
 
 pub(crate) const OFFER: &str = "Open pull request";
+const TRUNKS: [&str; 2] = ["main", "master"];
 
 pub(crate) const COMMANDS: &[crate::commands::Command] = {
     use crate::commands::{Availability, Command, Group, networking, operating};
@@ -191,80 +194,114 @@ pub(crate) fn page(base_page: &str, head_page: &str, base: &str, head: &str) -> 
     })
 }
 
+struct Head {
+    tip: String,
+    remote: String,
+    there: String,
+    push: Option<Push>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Known<'a> {
+    pub(crate) items: &'a [NamedRef],
+    pub(crate) remotes: &'a [String],
+    pub(crate) addresses: &'a BTreeMap<String, Addresses>,
+    pub(crate) defaults: &'a BTreeMap<String, String>,
+}
+
+impl<'a> Known<'a> {
+    pub(crate) fn of(ui: &'a Ui) -> Self {
+        let refs = &ui.refs;
+        Self { items: &refs.items, remotes: &refs.remotes, addresses: &refs.addresses, defaults: &refs.defaults }
+    }
+
+    fn web(self, remote: &str) -> Option<String> {
+        let addresses = self.addresses.get(remote)?;
+        let push = addresses.separate_push().ok().flatten();
+        addresses.single().and_then(crate::address::web_address).or_else(|| push.and_then(crate::address::web_address))
+    }
+
+    fn listed(self, remote: &str, branch: &str) -> Option<&'a str> {
+        refs::named(self.items, Kind::Remote, OsStr::new(&format!("{remote}/{branch}")))?.oid.as_deref()
+    }
+
+    fn default_branch(self, remote: &str) -> String {
+        if let Some(found) = self.defaults.get(remote) {
+            return found.clone();
+        }
+        match TRUNKS.into_iter().find(|name| self.listed(remote, name).is_some()) {
+            Some(name) => name.to_owned(),
+            None => "main".to_owned(),
+        }
+    }
+
+    fn tracked(self, item: &NamedRef) -> Option<(&'a str, OsString)> {
+        crate::branch::split_remote(self.remotes, OsStr::new(item.upstream.as_deref()?))
+    }
+
+    fn home(self, tracked: Option<&str>) -> Option<String> {
+        tracked
+            .map(str::to_owned)
+            .or_else(|| self.remotes.iter().find(|remote| *remote == "origin").cloned())
+            .or_else(|| self.remotes.first().cloned())
+    }
+
+    fn forked(self, remote: &str) -> bool {
+        remote != "upstream" && self.remotes.iter().any(|name| name == "upstream")
+    }
+
+    fn parent(self, remote: &str, head_page: &str) -> Option<String> {
+        if !self.forked(remote) {
+            return None;
+        }
+        let page = self.web("upstream")?;
+        let same_host = split(&page).map(|(host, _)| host) == split(head_page).map(|(host, _)| host);
+        (same_host && page != head_page).then(|| "upstream".to_owned())
+    }
+
+    fn head(self, branch: &OsStr) -> Option<Head> {
+        let item = refs::named(self.items, Kind::Branch, branch)?;
+        let tip = item.oid.clone()?;
+        let local = branch.to_str()?;
+        let upstream = self.tracked(item);
+        let tracked = match &upstream {
+            Some((remote, there)) => {
+                let there = there.to_str()?;
+                (there == local || self.default_branch(remote) != there).then(|| (remote.to_string(), there.to_owned()))
+            }
+            None => None,
+        };
+        Some(match tracked {
+            Some((remote, there)) => {
+                let push = (item.gone || item.ahead > 0).then_some(Push { track: false });
+                Head { tip, remote, there, push }
+            }
+            None => {
+                let remote = self.home(upstream.as_ref().map(|(remote, _)| *remote))?;
+                let pushed = self.listed(&remote, local) == Some(tip.as_str());
+                let push = (!pushed).then_some(Push { track: item.upstream.is_none() });
+                Head { tip, remote, there: local.to_owned(), push }
+            }
+        })
+    }
+}
+
 pub(crate) fn web(ui: &Ui, remote: &str) -> Option<String> {
-    let addresses = ui.refs.addresses.get(remote)?;
-    let push = addresses.separate_push().ok().flatten();
-    addresses.single().and_then(crate::address::web_address).or_else(|| push.and_then(crate::address::web_address))
-}
-
-fn listed(ui: &Ui, remote: &str, branch: &str) -> Option<String> {
-    let full = OsString::from(format!("{remote}/{branch}"));
-    ui.refs.oid_of(&Target::RemoteBranch(full)).map(str::to_owned)
-}
-
-pub(crate) fn default_branch(ui: &Ui, remote: &str) -> String {
-    if let Some(found) = ui.refs.defaults.get(remote) {
-        return found.clone();
-    }
-    match ["main", "master"].into_iter().find(|name| listed(ui, remote, name).is_some()) {
-        Some(name) => name.to_owned(),
-        None => "main".to_owned(),
-    }
-}
-
-fn home(ui: &Ui, tracked: Option<&str>) -> Option<String> {
-    let remotes = &ui.refs.remotes;
-    tracked
-        .map(str::to_owned)
-        .or_else(|| remotes.iter().find(|remote| *remote == "origin").cloned())
-        .or_else(|| remotes.first().cloned())
-}
-
-fn parent(ui: &Ui, remote: &str, head_page: &str) -> Option<String> {
-    if remote == "upstream" || !ui.refs.remotes.iter().any(|name| name == "upstream") {
-        return None;
-    }
-    let page = web(ui, "upstream")?;
-    let same_host = split(&page).map(|(host, _)| host) == split(head_page).map(|(host, _)| host);
-    (same_host && page != head_page).then(|| "upstream".to_owned())
+    Known::of(ui).web(remote)
 }
 
 pub(crate) fn resolve(ui: &Ui, branch: &OsStr, onto: Option<&Onto>) -> Option<Request> {
-    let item = ui.refs.local(branch)?;
-    let tip = item.oid.clone()?;
-    let local = branch.to_str()?;
-    let upstream = item
-        .upstream
-        .as_deref()
-        .and_then(|upstream| crate::branch::split_remote(&ui.refs.remotes, OsStr::new(upstream)));
-    let tracked = match &upstream {
-        Some((remote, there)) => {
-            let there = there.to_str()?;
-            (there == local || default_branch(ui, remote) != there).then(|| (remote.to_string(), there.to_owned()))
-        }
-        None => None,
-    };
-    let (remote, there, push) = match tracked {
-        Some((remote, there)) => {
-            let push = (item.gone || item.ahead > 0).then_some(Push { track: false });
-            (remote, there, push)
-        }
-        None => {
-            let remote = home(ui, upstream.as_ref().map(|(remote, _)| *remote))?;
-            let pushed = listed(ui, &remote, local).as_deref() == Some(tip.as_str());
-            let push = (!pushed).then_some(Push { track: item.upstream.is_none() });
-            (remote, local.to_owned(), push)
-        }
-    };
-    let head_page = web(ui, &remote)?;
+    let known = Known::of(ui);
+    let Head { tip, remote, there, push } = known.head(branch)?;
+    let head_page = known.web(&remote)?;
     let (base_page, base) = match onto {
         Some(Onto { remote: into, base }) => {
-            let base = base.clone().unwrap_or_else(|| default_branch(ui, into));
-            (web(ui, into)?, base)
+            let base = base.clone().unwrap_or_else(|| known.default_branch(into));
+            (known.web(into)?, base)
         }
         None => {
-            let into = parent(ui, &remote, &head_page).unwrap_or_else(|| remote.clone());
-            (web(ui, &into)?, default_branch(ui, &into))
+            let into = known.parent(&remote, &head_page).unwrap_or_else(|| remote.clone());
+            (known.web(&into)?, known.default_branch(&into))
         }
     };
     if base_page == head_page && base == there {
