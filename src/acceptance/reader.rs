@@ -1,17 +1,19 @@
 use super::*;
 use gpui::Focusable;
 use crate::{
-    commands::Target,
+    blame, browse,
+    commands::{self, Side, Target},
     compare::{self, Rev},
-    graph_view, navigate, notice,
+    file_history, file_list, graph_view, navigate, notice,
     picked::How,
-    publish, pull_request, push_to,
+    publish, pull_request, push_to, rebase_editor,
     reader::{
         Action as Read, At, Base, Scope,
         atlas::{Atlas, Edit, FEATURE, PAGE, Remote, STAGED, UNSTAGED},
+        commit_offer, picked_offer,
     },
     repository::bundled_command,
-    sync, tabs,
+    reveal, sync, tabs,
 };
 
 const LOCALLY: &str = "Read changes locally";
@@ -131,7 +133,7 @@ impl Replay<'_> {
                 commits: reader.resolved().map(|found| found.commits.clone()).unwrap_or_default(),
                 files: reader.files().iter().map(|file| file.path.to_string_lossy().into_owned()).collect(),
                 notes: reader.notes(),
-                problem: reader.problem().map(|problem| problem.text()),
+                problem: reader.trouble(),
                 blank: reader.blank(),
                 words: reader.words(cx),
             })
@@ -250,6 +252,7 @@ impl Replay<'_> {
         same("The notice when nothing was pushed", &offers, &Vec::new())?;
 
         self.pushes_without_a_web_page(dir).await?;
+        self.push_a_trunk_first(dir).await?;
         self.pass();
         Ok(())
     }
@@ -304,6 +307,26 @@ impl Replay<'_> {
         let seen = self.read_from_notice(&atlas, title).await?;
         same("The commits sent to every remote", &seen.commits, &vec![noted])?;
         self.read_closed().await
+    }
+
+    async fn push_a_trunk_first(&mut self, dir: &Path) -> Result<()> {
+        let atlas = Self::sheet(dir, "trunk", Remote::Absent)?;
+        atlas.git(&["checkout", "-qf", "main"])?;
+        let bare = atlas.root.with_file_name("trunk.git");
+        atlas.git(&["init", "-q", "--bare", utf8(&bare)?])?;
+        atlas.git(&["remote", "add", "origin", utf8(&bare)?])?;
+        self.open(&atlas.root)?;
+        let root = atlas.root.clone();
+        self.until("the atlas open on main", move |tab| {
+            tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.branch == "main" && tab.ui.refs.oid_of(&local("main")).is_some()
+        })
+        .await?;
+        self.action(Action::Publish(publish::Action::PushBranch))?;
+        self.until("the first push of main ready to send", |tab| tab.ui.publish.branch_open() && !tab.ui.publish.working).await?;
+        self.action(Action::Publish(publish::Action::SubmitPush))?;
+        let (_, offers) = self.noticed("main now tracks origin/main.").await?;
+        same("The first push of main", &atlas.git(&["--git-dir", utf8(&bare)?, "rev-parse", "main"])?.trim().to_owned(), &atlas.id("main")?)?;
+        same("The notice after the first push of main", &offers, &Vec::new())
     }
 
     async fn read_one(&mut self, oid: &str) -> Result<Seen> {
@@ -384,9 +407,49 @@ impl Replay<'_> {
         self.nothing_sent_since(mark, pages)?;
         same("The repository after reading", &kept(&atlas)?, &before)?;
 
+        self.buttons_open_what_is_selected(&atlas).await?;
         self.read_picks_a_filter_hides(&atlas).await?;
         self.pass();
         Ok(())
+    }
+
+    async fn pick_changes_too(&mut self, oids: &[&str]) -> Result<()> {
+        let count = oids.len();
+        match oids {
+            [one] => self.select_commit(one).await?,
+            _ => drop(self.pick_each(oids).await?),
+        }
+        self.action(Action::Compare(compare::Action::Pick { rev: Rev::WorkingTree, how: How::Toggle }))?;
+        self.until("the uncommitted changes picked too", move |tab| {
+            tab.ui.compare.count() == count && tab.ui.compare.picks_working_tree() && !tab.ui.loading_diff()
+        })
+        .await
+    }
+
+    fn picked_scope(&mut self) -> Result<Option<(String, std::result::Result<Scope, String>)>> {
+        Ok(self.tab.read_with(self.cx, |tab, _| picked_offer(&tab.ui).map(|offer| (offer.label, offer.scope)))?)
+    }
+
+    async fn buttons_open_what_is_selected(&mut self, atlas: &Atlas) -> Result<()> {
+        self.select_commit(&atlas.labels).await?;
+        let one = self.tab.read_with(self.cx, |tab, _| commit_offer(&tab.ui, &atlas.labels).scope)?;
+        same("The button on one commit", &one, &Ok(Scope::Commit(atlas.labels.clone())))?;
+        same("The button for picks with one commit selected", &self.picked_scope()?, &None)?;
+        let three = [&atlas.labels, &atlas.guide, &atlas.cache];
+        self.pick_each(&three.map(String::as_str)).await?;
+        let picks = Scope::Commits(three.into_iter().cloned().collect());
+        same("The button on three picks", &self.picked_scope()?, &Some((PICKED.to_owned(), Ok(picks))))?;
+
+        let refused = "Your uncommitted changes are part of this selection. Only commits can be read here, so pick commits alone.".to_owned();
+        self.pick_changes_too(&[&atlas.labels]).await?;
+        same("The button on a commit and the changes", &self.picked_scope()?, &Some((PICKED.to_owned(), Err(refused.clone()))))?;
+        self.pick_changes_too(&[&atlas.labels, &atlas.guide]).await?;
+        same("The button on two commits and the changes", &self.picked_scope()?, &Some((PICKED.to_owned(), Err(refused.clone()))))?;
+        let reason = self.tab.read_with(self.cx, |tab, cx| {
+            let target = Target::Commits(compare::picked_commits(&tab.ui).to_vec());
+            commands::menu(&tab.ui, &target, cx).into_iter().find(|entry| entry.id == "commits.read").map(|entry| entry.disabled)
+        })?;
+        same("The command on two commits and the changes", &reason, &Some(Some(refused)))
     }
 
     async fn hide_main(&mut self, atlas: &Atlas) -> Result<()> {
@@ -437,6 +500,22 @@ impl Replay<'_> {
         self.until("the changes selected", |tab| tab.ui.selection == Some(Selection::Changes) && !tab.ui.loading_diff()).await?;
         self.select_commit(&atlas.guide).await?;
         same("The command after the picks were left", &self.picks_row()?, &None)?;
+        self.show_main(atlas).await?;
+
+        let aged = atlas.commit(61, &[&atlas.cache], &[Edit::write("docs/cache.md", "Keep the newest 64 tiles.\n")], "Say which tiles are kept")?;
+        atlas.branch("main", &aged)?;
+        self.tip_listed("main", &aged).await?;
+        self.pick_each(&[&atlas.cache, &aged]).await?;
+        self.hide_main(atlas).await?;
+        self.until("every pick hidden", |tab| tab.ui.compare.count() == 0 && !tab.ui.loading_diff()).await?;
+        let both = Scope::Commits([atlas.cache.clone(), aged.clone()].into());
+        same("The button with every pick hidden", &self.picked_scope()?, &Some(("Read 2 commits, 2 hidden".to_owned(), Ok(both))))?;
+        let hidden = "2 selected commits, 2 hidden by the filter";
+        self.palette_choose("read selected commits", |row| row.title == format!("Read {hidden}")).await?;
+        let seen = self.seen("two picks, both hidden").await?;
+        same("The title with every pick hidden", &seen.title, &hidden.to_owned())?;
+        same("The commits with every pick hidden", &seen.commits, &vec![atlas.cache.clone(), aged])?;
+        self.read_closed().await?;
         self.show_main(atlas).await
     }
 
@@ -505,7 +584,16 @@ impl Replay<'_> {
         let seen = self.seen("a branch with no shared history").await?;
         let unrelated = "imported/survey and origin/main have no commit in common, so there is nowhere to start reading from.";
         same("A branch with no shared history", &seen.problem, &Some(unrelated.to_owned()))?;
-        self.read_action(Read::Base(Base::Commit(imported)))?;
+        self.read_action(Read::Open(Scope::Branch { branch: FEATURE.into(), base: Base::Suggested }))?;
+        let seen = self.seen("the feature branch").await?;
+        same("The title against the usual base", &seen.title, &format!("origin/main ← {FEATURE}"))?;
+        self.read_action(Read::Base(Base::Ref("refs/heads/imported/survey".into())))?;
+        let seen = self.seen("a base with no shared history").await?;
+        same("The title of a base that cannot be used", &seen.title, &format!("imported/survey ← {FEATURE}"))?;
+        let unrelated = format!("{FEATURE} and imported/survey have no commit in common, so there is nowhere to start reading from.");
+        same("A base with no shared history", &seen.problem, &Some(unrelated))?;
+        self.choose_turns(&atlas).await?;
+        self.read_action(Read::Open(Scope::Branch { branch: "imported/survey".into(), base: Base::Commit(imported) }))?;
         let seen = self.seen("a branch compared with its own tip").await?;
         same("Nothing to read", &(seen.problem, seen.blank), &(None, Some("No commits to read".to_owned())))?;
         self.read_closed().await?;
@@ -517,14 +605,78 @@ impl Replay<'_> {
         atlas.lose(&shading)?;
         self.read_action(Read::Open(Scope::Commit(added)))?;
         let seen = self.seen("a commit with a lost file").await?;
-        let missing = format!("{} is not in this repository, so it cannot be read.", notice::short(&shading));
+        let missing = format!("Could not show src/shading.rs. {} is not in this repository, so it cannot be read.", notice::short(&shading));
         same("A lost file", &seen.problem, &Some(missing))?;
         self.read_action(Read::Open(Scope::Commit(atlas.lines.clone())))?;
         let seen = self.seen("a whole commit after a lost file").await?;
         same("Reading goes on after a lost file", &(seen.problem, seen.commits), &(None, vec![atlas.lines.clone()]))?;
         self.read_closed().await?;
+        self.read_a_commit_without_its_files(&atlas).await?;
+        self.read_once_the_refs_are_mended(dir).await?;
         self.pass();
         Ok(())
+    }
+
+    async fn choose_turns(&mut self, atlas: &Atlas) -> Result<()> {
+        self.read_action(Read::Base(Base::Suggested))?;
+        self.seen("the usual base again").await?;
+        self.read_action(Read::Commit(atlas.metres.clone()))?;
+        self.seen("the first commit").await?;
+        self.read_action(Read::File("src/contours.rs".into()))?;
+        self.seen("the file both commits change").await?;
+        self.read_action(Read::Commit(atlas.labels.clone()))?;
+        let stale = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.doc().is_some())?;
+        same("An earlier patch under a commit still being read", &stale, &false)?;
+        self.seen("the second commit").await?;
+        same("The file kept from one commit to the next", &self.chosen_file()?, &Some("src/contours.rs".to_owned()))
+    }
+
+    async fn read_a_commit_without_its_files(&mut self, atlas: &Atlas) -> Result<()> {
+        let tree = atlas.id(&format!("{}^{{tree}}", atlas.labels))?;
+        let whole = atlas.git(&["log", "-1", "--format=%B", &atlas.labels])?;
+        let (subject, body) = whole.split_once("\n\n").ok_or("The fixture's message has no body")?;
+        let words = (subject.to_owned(), body.trim_end().to_owned());
+        atlas.lose(&tree)?;
+        let branch = Scope::Branch { branch: FEATURE.into(), base: Base::Suggested };
+        let missing = format!(
+            "Could not list the files of commit {}. {} is not in this repository, so it cannot be read.",
+            notice::short(&atlas.labels),
+            notice::short(&tree)
+        );
+        self.read_action(Read::Open(branch))?;
+        let together = self.seen("a branch that lost the tree of one commit").await?;
+        self.read_action(Read::Commit(atlas.labels.clone()))?;
+        let seen = self.seen("the commit that lost its tree").await?;
+        same("A commit without its files", &(seen.words, seen.files, seen.problem), &(words.clone(), Vec::new(), Some(missing.clone())))?;
+        self.read_action(Read::Together)?;
+        let seen = self.seen("the branch after the lost tree").await?;
+        same("The branch after a lost tree", &(seen.files, seen.problem), &(together.files, None))?;
+        self.read_action(Read::Open(Scope::Commit(atlas.labels.clone())))?;
+        let seen = self.seen("the same commit alone").await?;
+        same("A commit read alone without its files", &(seen.words, seen.problem), &(words, Some(missing)))?;
+        self.read_closed().await
+    }
+
+    async fn read_once_the_refs_are_mended(&mut self, dir: &Path) -> Result<()> {
+        let atlas = Self::sheet(dir, "broken", Remote::Plain)?;
+        let broken = atlas.root.join(".git/refs/heads/broken");
+        fs::write(&broken, "0123456789abcdef0123456789abcdef01234567\n")?;
+        self.open(&atlas.root)?;
+        let root = atlas.root.clone();
+        self.until("the atlas open with a broken ref", move |tab| {
+            tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.branch == FEATURE && tab.ui.notice_text().contains("missing object")
+        })
+        .await?;
+        self.palette_choose("read changes", |row| row.title == LOCALLY).await?;
+        let seen = self.seen("a branch while the refs cannot be listed").await?;
+        if seen.problem.is_none() || seen.title != FEATURE {
+            return Err(format!("With a broken ref, the branch reads as {seen:?}").into());
+        }
+        fs::remove_file(broken)?;
+        self.read_action(Read::Retry)?;
+        let seen = self.seen("the branch once the refs are listed").await?;
+        same("The commits once the refs are listed", &(seen.problem, seen.commits), &(None, between(&atlas, "origin/main", FEATURE)?))?;
+        self.read_closed().await
     }
 
     async fn read_with_the_keyboard(&mut self, dir: &Path) -> Result<()> {
@@ -542,6 +694,15 @@ impl Replay<'_> {
         self.action(Action::Navigate(navigate::Action::Last))?;
         self.seen("the last file").await?;
         same("The last file", &self.chosen_file()?, &wanted.last().cloned())?;
+        self.read_action(Read::Commit(atlas.metres.clone()))?;
+        self.seen("a commit chosen from the list").await?;
+        self.key("down")?;
+        self.seen("the commit below the chosen one").await?;
+        let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        same("Down after choosing a commit", &at, &Some(At::Commit(atlas.labels.clone())))?;
+        self.read_action(Read::Together)?;
+        self.seen("all changes together").await?;
+        self.key("right")?;
         self.key("left")?;
         self.key("down")?;
         let seen = self.seen("the first commit").await?;
@@ -575,8 +736,91 @@ impl Replay<'_> {
         self.key("cmd-w")?;
         self.until("Reader closed by Command W", |tab| !tab.ui.reader.open() && tab.repo.is_some()).await?;
         same("The tabs after Command W", &self.tab.tabs(self.cx)?, &tabs)?;
+        self.commands_leave_or_refuse(&atlas).await?;
         self.pass();
         Ok(())
+    }
+
+    async fn read_over(&mut self) -> Result<()> {
+        self.read_action(Read::Open(Scope::Branch { branch: FEATURE.into(), base: Base::Suggested }))?;
+        self.seen("the branch over another view").await?;
+        Ok(())
+    }
+
+    fn newest_title(&mut self) -> Result<Option<String>> {
+        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.notices.newest().map(|notice| notice.title.clone()))?)
+    }
+
+    async fn commands_leave_or_refuse(&mut self, atlas: &Atlas) -> Result<()> {
+        self.action(Action::Select(Selection::Changes))?;
+        self.until("the changes selected", |tab| tab.ui.selection == Some(Selection::Changes) && !tab.ui.loading_diff()).await?;
+        let path = Path::new("src/contours.rs");
+        let (history, blamed) = self.tab.read_with(self.cx, |tab, _| {
+            (file_history::request(&tab.ui, path, &Side::Unstaged), blame::request(&tab.ui, path, &Side::Unstaged))
+        })?;
+        let history = history.ok_or("The file has no history to open")?;
+        let blamed = blamed.ok_or("The file has no blame to open")?;
+        let views: [(&str, Action, fn(&Tab) -> bool); 4] = [
+            ("the file browser", Action::Browse(browse::Action::Open(Rev::WorkingTree)), |tab| tab.ui.browse.open()),
+            ("the history of a file", Action::FileHistory(file_history::Action::Open(history)), |tab| tab.ui.file_history.open() && !tab.ui.file_history.loading()),
+            ("the blame of a file", Action::Blame(blame::Action::Open(blamed)), |tab| tab.ui.blame.open() && !tab.ui.blame.reading()),
+            ("the first change", Action::ViewChanges, |tab| tab.ui.diff_open),
+        ];
+        for (name, action, open) in views {
+            self.action(action.clone())?;
+            self.until(name, move |tab| open(tab) && !tab.ui.loading_diff()).await?;
+            self.read_over().await?;
+            self.action(action)?;
+            self.until(&format!("{name} instead of Reader"), move |tab| !tab.ui.reader.open() && open(tab)).await?;
+            self.action(Action::CloseDiff)?;
+            self.until(&format!("{name} closed"), move |tab| !open(tab)).await?;
+        }
+        self.select_commit(&atlas.guide).await?;
+        self.read_over().await?;
+        self.action(Action::Reveal(reveal::Action::Commit(atlas.guide.clone())))?;
+        self.until("the selected commit shown again", |tab| !tab.ui.reader.open()).await?;
+
+        self.action(Action::Select(Selection::Changes))?;
+        self.until("the changes selected again", |tab| tab.ui.selection == Some(Selection::Changes) && !tab.ui.loading_diff()).await?;
+        self.read_over().await?;
+        self.action(Action::Run("repo.focus-summary"))?;
+        self.until("Reader closed for the commit summary", |tab| !tab.ui.reader.open()).await?;
+        if !self.tab.update(self.cx, |tab, window, cx| tab.ui.input.read(cx).focus_handle(cx).is_focused(window))? {
+            return Err("Write the commit summary left the keyboard elsewhere".into());
+        }
+
+        self.tab.update(self.cx, |tab, _, cx| tab.ui.input.update(cx, |field, cx| field.set_text("Hidden draft", cx)))?;
+        self.read_over().await?;
+        let before = kept(atlas)?;
+        let filter = Action::FileList(file_list::Action::Filter(file_list::Panel::Working));
+        for (action, reason) in [
+            (Action::Run("view.filter-sidebar"), "Close Reader to filter the sidebar"),
+            (filter, "Close Reader to filter the list of files"),
+            (Action::Run("repo.commit"), "Close Reader to commit"),
+            (Action::Run("view.sidebar"), "Close Reader to show or hide the side panels"),
+            (Action::Run("repo.commit-all"), "Close Reader to commit"),
+        ] {
+            self.action(action)?;
+            same("The reason a command gives while reading", &self.newest_title()?, &Some(reason.to_owned()))?;
+        }
+        self.seen("the branch after commands it refused").await?;
+        same("The repository after commands Reader refused", &kept(atlas)?, &before)?;
+        let focused = self.tab.update(self.cx, |tab, window, cx| tab.ui.refs.filter.focus_handle(cx).is_focused(window))?;
+        same("The keyboard in a filter Reader hides", &focused, &false)?;
+        self.read_closed().await?;
+
+        self.choose(&local("main"), "branch.interactive-rebase")?;
+        self.until("the rebase editor open", |tab| tab.ui.rebase_editor.open()).await?;
+        let reason = "Finish or cancel the interactive rebase first".to_owned();
+        let offer = self.tab.read_with(self.cx, |tab, _| commit_offer(&tab.ui, &atlas.guide).scope)?;
+        same("The button while a rebase is being arranged", &offer, &Err(reason.clone()))?;
+        self.read_action(Read::Open(Scope::Commit(atlas.guide.clone())))?;
+        same("The reason Reader does not open", &self.newest_title()?, &Some(reason))?;
+        if self.tab.read_with(self.cx, |tab, _| tab.ui.reader.open())? {
+            return Err("Reader opened over the rebase editor".into());
+        }
+        self.action(Action::RebaseEditor(rebase_editor::Action::Cancel))?;
+        self.until("the rebase editor closed", |tab| !tab.ui.rebase_editor.open()).await
     }
 
     async fn read_while_the_branch_moves(&mut self, dir: &Path) -> Result<()> {
