@@ -787,7 +787,8 @@ fn left_behind(repo: &Repository, old: &str) -> usize {
     if validate_oid(old).is_err() {
         return 0;
     }
-    checked(repo.read_command().args(["rev-list", "--count", old, "--not", "--exclude=refs/stash", crate::journal::HIDDEN, "--all", "--"]))
+    let kept = crate::graph_view::GraphView::default().history_args();
+    checked(repo.read_command().args(["rev-list", "--count", old, "--not"]).args(kept).arg("--"))
         .ok()
         .and_then(|count| String::from_utf8_lossy(&count).trim().parse().ok())
         .unwrap_or(0)
@@ -1226,6 +1227,13 @@ mod tests {
         assert_eq!(oid(&f, "HEAD"), main);
         assert_eq!(left_behind(&f.repo, &main), 0);
         assert_eq!(left_behind(&f.repo, "not an id"), 0);
+        f.git(&["update-ref", "refs/tool/checkpoints/1", &made]);
+        assert_eq!(left_behind(&f.repo, &made), 2);
+        f.git(&["tag", "gate", &format!("{made}^")]);
+        assert_eq!(left_behind(&f.repo, &made), 1);
+        let camp = f.dir.join("camp");
+        f.git(&["worktree", "add", "-q", "--detach", camp.to_str().unwrap(), &made]);
+        assert_eq!(left_behind(&f.repo, &made), 0);
     }
 
     #[test]
