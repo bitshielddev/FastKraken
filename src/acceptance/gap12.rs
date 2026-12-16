@@ -916,7 +916,8 @@ impl Replay<'_> {
         let cairn = oid(&root, "spur")?;
         self.action(Action::Refresh)?;
         self.until("spur one commit ahead of origin/spur", |tab| {
-            tab.ui.refs.local(std::ffi::OsStr::new("spur")).is_some_and(|item| item.oid.as_deref() == Some(cairn.as_str()) && item.ahead == 1)
+            tab.ui.head.as_deref() == Some(cairn.as_str())
+                && tab.ui.refs.local(std::ffi::OsStr::new("spur")).is_some_and(|item| item.oid.as_deref() == Some(cairn.as_str()) && item.ahead == 1)
         })
         .await?;
         let row = self.pull_request_row(&Target::Branch("spur".into()))?.map(|row| row.0);
