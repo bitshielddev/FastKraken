@@ -284,6 +284,31 @@ impl<'a> Known<'a> {
             }
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn destination(self, branch: &OsStr) -> Option<OsString> {
+        let item = refs::named(self.items, Kind::Branch, branch)?;
+        let remote = match self.head(branch) {
+            Some(head) => Some(head.remote),
+            None => self.home(self.tracked(item).map(|(remote, _)| remote)),
+        };
+        let parent = remote.as_deref().and_then(|remote| match self.web(remote) {
+            Some(page) => self.parent(remote, &page),
+            None => (self.forked(remote) && self.web("upstream").is_none() && self.addresses.get(remote) != self.addresses.get("upstream"))
+                .then(|| "upstream".to_owned()),
+        });
+        for into in parent.into_iter().chain(remote) {
+            let base = self.default_branch(&into);
+            if self.listed(&into, &base).is_some() {
+                return Some(format!("refs/remotes/{into}/{base}").into());
+            }
+        }
+        TRUNKS
+            .into_iter()
+            .filter(|name| branch != *name)
+            .find(|name| refs::named(self.items, Kind::Branch, OsStr::new(name)).is_some_and(|item| item.oid.is_some()))
+            .map(|name| format!("refs/heads/{name}").into())
+    }
 }
 
 pub(crate) fn web(ui: &Ui, remote: &str) -> Option<String> {

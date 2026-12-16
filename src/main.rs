@@ -94,6 +94,8 @@ mod publish;
 mod pull_request;
 mod pulls;
 mod push_to;
+#[cfg(test)]
+mod reader;
 mod refs;
 mod remotes;
 mod repository;

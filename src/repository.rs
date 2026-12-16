@@ -59,7 +59,32 @@ pub struct Repository {
     common_dir: PathBuf,
     opened_identity: [(u64, u64); 3],
     network_volume: bool,
+    confined: Option<Confined>,
     pub(crate) agent_pins: Option<crate::agent_git::pinned::Pins>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Confined {
+    attributes: Option<String>,
+}
+
+pub(crate) const CONFINED: &str = "This view reads only what is already in this repository.";
+
+impl Confined {
+    fn apply(&self, command: &mut Command) {
+        command
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
+            .env_remove("GIT_ATTR_SOURCE")
+            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "diff.submodule=short"]);
+        if let Some(commit) = &self.attributes {
+            command.env("GIT_ATTR_SOURCE", commit);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -641,7 +666,7 @@ impl Repository {
         let network_volume = network_volume(&root)
             || (git != worktree && network_volume(&git_dir))
             || (common != worktree && common != git && network_volume(&common_dir));
-        Ok(Self { root, engine, git_dir, common_dir, opened_identity, network_volume, agent_pins: None })
+        Ok(Self { root, engine, git_dir, common_dir, opened_identity, network_volume, confined: None, agent_pins: None })
     }
 
     pub(crate) fn opened_identity(&self) -> [(u64, u64); 3] { self.opened_identity }
@@ -659,7 +684,7 @@ impl Repository {
     pub(crate) fn agent_repository(root: PathBuf, git_dir: PathBuf, common_dir: PathBuf) -> Result<Self> {
         let pins = crate::agent_git::pinned::Pins::open([&root, &git_dir, &common_dir]).map_err(|e|e.to_string())?;
         let opened_identity = pins.identity().map_err(|e|e.to_string())?;
-        Ok(Self { root, git_dir, common_dir, engine: Engine::at(&Self::agent_program()?)?, opened_identity, network_volume: false, agent_pins: Some(pins) })
+        Ok(Self { root, git_dir, common_dir, engine: Engine::at(&Self::agent_program()?)?, opened_identity, network_volume: false, confined: None, agent_pins: Some(pins) })
     }
 
     pub(crate) fn agent_program() -> Result<PathBuf> {
@@ -694,11 +719,26 @@ impl Repository {
         self.expect_no_operation()
     }
 
+    #[cfg(test)]
+    pub(crate) fn confined(&self) -> Self {
+        Self { confined: Some(Confined::default()), ..self.clone() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confined_at(&self, commit: &str) -> Result<Self> {
+        validate_oid(commit)?;
+        Ok(Self { confined: Some(Confined { attributes: Some(commit.to_owned()) }), ..self.clone() })
+    }
+
     pub(crate) fn command(&self) -> Command {
         let mut command = match chosen_engine() {
             Some(engine) => engine.command(&self.root),
             None => self.engine.command(&self.root),
         };
+        if let Some(confined) = &self.confined {
+            confined.apply(&mut command);
+            return command;
+        }
         if let Some(link) = crate::jobs::Link::current()
             && let Some(session) = link.session()
         {
@@ -708,6 +748,7 @@ impl Repository {
     }
 
     pub(crate) fn network_command(&self) -> Result<Command> {
+        self.expect_unconfined()?;
         let mut command = self.command();
         timeouts(&mut command, self.read_command());
         crate::auth::configure_transport(self, &mut command)?;
@@ -715,7 +756,12 @@ impl Repository {
         Ok(command)
     }
 
+    fn expect_unconfined(&self) -> Result<()> {
+        if self.confined.is_some() { Err(CONFINED.to_owned()) } else { Ok(()) }
+    }
+
     pub(crate) fn network_command_with(&self, own_ssh: bool) -> Result<Command> {
+        self.expect_unconfined()?;
         let mut command = self.command();
         timeouts_for(&mut command, own_ssh || ssh_from_environment());
         crate::auth::configure_transport(self, &mut command)?;
@@ -924,6 +970,17 @@ impl Repository {
                 .arg(format!("--max-count={limit}"))
                 .args(revisions.args()?),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named_commits(&self, ids: &[String]) -> Result<Vec<Commit>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for id in ids {
+            validate_oid(id)?;
+        }
+        Self::read_log(self.log_command(false).arg("--no-walk=unsorted").args(ids))
     }
 
     pub(crate) fn log_command(&self, bodies: bool) -> Command {
@@ -2321,6 +2378,14 @@ pub(crate) mod tests {
             let before = self.0.take();
             GLOBAL_CONFIG.with(|global| *global.borrow_mut() = before);
         }
+    }
+
+    pub(crate) fn private_command(dir: &Path) -> Result<Command> {
+        Ok(Engine::at(&Repository::agent_program()?)?.command(dir))
+    }
+
+    pub(crate) fn opened(path: &Path) -> Result<Repository> {
+        Repository::with_git(path, &Repository::agent_program()?)
     }
 
     pub(crate) struct Fixture {
