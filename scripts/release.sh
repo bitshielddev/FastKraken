@@ -47,6 +47,7 @@ ditto -c -k --keepParent dist/Git-sources "$out/$sources_zip"
 mkdir "$out/unpacked"
 ditto -x -k "$out/$app_zip" "$out/unpacked"
 codesign --verify --deep --strict "$out/unpacked/FastKraken.app" || fail "The zipped app fails signature checks."
+cmp -s LICENSE "$out/unpacked/FastKraken.app/Contents/Resources/Licenses/FastKraken-LICENSE" || fail "The zipped app lacks FastKraken's licence."
 (cd "$out" && shasum -a 256 "$app_zip" "$sources_zip" > SHA256SUMS)
 
 git_version=$("$app/Contents/Helpers/git/bin/git" --version)
@@ -64,6 +65,10 @@ git_version=$("$app/Contents/Helpers/git/bin/git" --version)
     echo "## Install"
     echo
     echo "Unzip \`$app_zip\` and move FastKraken.app to Applications. The app is not notarised yet, so macOS blocks the first launch: try to open it, then choose **Open Anyway** in **System Settings → Privacy & Security**."
+    echo
+    echo "## Licence"
+    echo
+    echo "FastKraken is free software under the GNU General Public License, version 3 or later. The source of this release is at https://github.com/bitshielddev/FastKraken/tree/$tag, and the licence is in the app at \`Contents/Resources/Licenses/FastKraken-LICENSE\`."
     echo
     echo "## Bundled Git"
     echo

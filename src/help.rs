@@ -52,6 +52,7 @@ pub(crate) enum Action {
     About,
     Shortcuts,
     Close,
+    RevealLicence,
     RevealNotices,
 }
 
@@ -97,17 +98,20 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             window.focus(&tab.ui.help.filter.focus_handle(cx));
         }
         Action::Close => close(tab, window),
-        Action::RevealNotices => match notices() {
-            Some(path) if path.is_file() => cx.reveal_path(&path),
-            path => {
-                let place = path.map_or_else(|| "the app".to_owned(), |path| path.display().to_string());
-                tab.ui
-                    .notices
-                    .show(Notice::new(Tone::Error, "Git notices not found", format!("Expected at {place}")));
-            }
-        },
+        Action::RevealLicence => reveal(tab, licence(), "Licence not found", cx),
+        Action::RevealNotices => reveal(tab, notices(), "Git notices not found", cx),
     }
     cx.notify();
+}
+
+fn reveal(tab: &mut Tab, path: Option<PathBuf>, missing: &'static str, cx: &mut Context<Tab>) {
+    match path {
+        Some(path) if path.is_file() => cx.reveal_path(&path),
+        path => {
+            let place = path.map_or_else(|| "the app".to_owned(), |path| path.display().to_string());
+            tab.ui.notices.show(Notice::new(Tone::Error, missing, format!("Expected at {place}")));
+        }
+    }
 }
 
 fn close(tab: &mut Tab, window: &mut Window) {
@@ -116,13 +120,21 @@ fn close(tab: &mut Tab, window: &mut Window) {
 }
 
 fn notices() -> Option<PathBuf> {
+    legal("git-notices.txt", "packaging/macos/git-notices.txt")
+}
+
+fn licence() -> Option<PathBuf> {
+    legal("FastKraken-LICENSE", "LICENSE")
+}
+
+fn legal(bundled: &str, source: &str) -> Option<PathBuf> {
     let binary = std::env::current_exe().ok()?;
     let macos = binary.parent()?;
     match macos.parent() {
         Some(contents) if macos.ends_with("MacOS") && contents.ends_with("Contents") => {
-            Some(contents.join("Resources/Licenses/git-notices.txt"))
+            Some(contents.join("Resources/Licenses").join(bundled))
         }
-        _ => Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/macos/git-notices.txt")),
+        _ => Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(source)),
     }
 }
 
@@ -229,6 +241,10 @@ pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoE
     Some(kit::modal(surface, Some(close), &ui.modal_focus, cx))
 }
 
+pub(crate) const COPYRIGHT: &str = "Copyright © 2026 Dan Ballance";
+pub(crate) const LICENCE: &str =
+    "FastKraken is free software under the GNU General Public License, version 3 or later. It comes with no warranty.";
+
 fn about<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
     let git = match &ui.help.git {
         None => "Bundled Git: reading its version…".to_owned(),
@@ -256,10 +272,25 @@ fn about<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
         )
         .child(
             div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_size(px(TEXT_SMALL))
+                .text_color(rgb(palette().text_2))
+                .child(COPYRIGHT)
+                .child(LICENCE),
+        )
+        .child(
+            div()
                 .mt_1()
                 .flex()
                 .justify_end()
                 .gap_2()
+                .child(
+                    kit::btn("about-licence", "Show licence")
+                        .icon("folder")
+                        .on(view::Action::Help(Action::RevealLicence), cx),
+                )
                 .child(
                     kit::btn("about-notices", "Show Git notices")
                         .icon("folder")
@@ -395,6 +426,17 @@ mod tests {
         for command in commands::all().filter(|command| command.shortcut.is_some()) {
             assert_ne!(heading_order(heading(command.group)), usize::MAX, "{}", command.id);
         }
+    }
+
+    #[test]
+    fn the_licence_shown_in_the_app_is_the_one_it_is_released_under() {
+        assert_eq!(env!("CARGO_PKG_LICENSE"), "GPL-3.0-or-later");
+        assert!(LICENCE.contains("GNU General Public License, version 3 or later"));
+        assert!(COPYRIGHT.starts_with("Copyright ©"));
+        let path = licence().expect("a place for the licence");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(text.trim_start().starts_with("GNU GENERAL PUBLIC LICENSE"));
+        assert!(text.contains("Version 3, 29 June 2007"));
     }
 
     #[test]

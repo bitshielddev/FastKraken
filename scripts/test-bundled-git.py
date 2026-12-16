@@ -9,6 +9,10 @@ import tempfile
 source = Path(sys.argv[1] if len(sys.argv) > 1 else "dist/FastKraken.app").resolve()
 if not (source / "Contents/Helpers/git/bin/git").is_file():
     raise SystemExit(f"Missing bundled Git under {source}")
+licence = Path(__file__).resolve().parent.parent / "LICENSE"
+bundled_licence = source / "Contents/Resources/Licenses/FastKraken-LICENSE"
+if not bundled_licence.is_file() or bundled_licence.read_bytes() != licence.read_bytes():
+    raise SystemExit(f"Missing FastKraken's licence at {bundled_licence}")
 
 with tempfile.TemporaryDirectory(prefix="fastkraken-package-") as temp_dir:
     root = Path(temp_dir)
@@ -47,4 +51,4 @@ with tempfile.TemporaryDirectory(prefix="fastkraken-package-") as temp_dir:
     capabilities = git("remote-https", "probe", "https://example.invalid", stdin="capabilities\n\n")
     if not {"fetch", "push"}.issubset(capabilities.splitlines()):
         raise SystemExit("The bundled HTTPS helper did not advertise fetch and push")
-    print(f"{git('--version')}: moved bundle, signature, templates, push, clone and HTTPS helper passed.")
+    print(f"{git('--version')}: moved bundle, licence, signature, templates, push, clone and HTTPS helper passed.")
