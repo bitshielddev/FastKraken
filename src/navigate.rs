@@ -185,6 +185,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         crate::refs::switcher_key(tab, action, window, cx);
         return;
     }
+    if crate::reader::showing(ui) {
+        crate::reader::key(tab, action, window, cx);
+        return;
+    }
     let zone = ui.navigate.zone(ui);
     if ui.activity.open() && zone == Zone::Graph {
         let how = match action {
@@ -297,7 +301,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
 }
 
 pub(crate) fn scroll_patch(ui: &view::Ui, action: Action) {
-    let state = ui.diff_scroll.0.borrow();
+    scroll_lines(&ui.diff_scroll, action);
+}
+
+pub(crate) fn scroll_lines(handle: &UniformListScrollHandle, action: Action) {
+    let state = handle.0.borrow();
     let handle = &state.base_handle;
     let height = handle.bounds().size.height;
     let bottom = -handle.max_offset().height;

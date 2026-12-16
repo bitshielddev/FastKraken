@@ -22,6 +22,7 @@ icons!(
     "alert",
     "arrow-down",
     "arrow-up",
+    "book",
     "branch",
     "check",
     "chevron-down",

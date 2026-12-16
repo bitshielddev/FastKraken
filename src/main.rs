@@ -94,7 +94,6 @@ mod publish;
 mod pull_request;
 mod pulls;
 mod push_to;
-#[cfg(test)]
 mod reader;
 mod refs;
 mod remotes;
@@ -758,6 +757,10 @@ impl Tab {
 
     fn choose(&mut self, selection: Selection, cx: &mut Context<Self>) {
         reveal::chose(self, &selection);
+        if self.ui.selection.as_ref() != Some(&selection) {
+            self.ui.compare.release();
+        }
+        reader::leave(&mut self.ui);
         self.ui.picked = None;
         if self.ui.selection.as_ref() != Some(&selection) {
             self.ui.text.unfocus();
@@ -1650,6 +1653,7 @@ impl Desk for Tab {
             self.ui.activity.close();
             cx.notify();
         }
+        reader::settle(&mut self.ui);
     }
 }
 
@@ -1803,6 +1807,11 @@ impl Tab {
         ) {
             self.ui.search.hide(cx);
         }
+        if reader::showing(&self.ui) && matches!(action, Action::ToggleSidebar | Action::TogglePanel) {
+            self.ui.notices.show(notice::Notice::new(Tone::Info, "Close Reader to show or hide the side panels", ""));
+            cx.notify();
+            return;
+        }
         if self.ui.preferences.open()
             && matches!(action, Action::Search(search::Action::Open) | Action::Refs(refs::Action::ToggleList))
         {
@@ -1863,6 +1872,7 @@ impl Tab {
             Action::FileView(action) => file_view::dispatch(self, action, window, cx),
             Action::FileHistory(action) => file_history::dispatch(self, action, window, cx),
             Action::Blame(action) => blame::dispatch(self, action, window, cx),
+            Action::Reader(action) => reader::dispatch(self, action, window, cx),
             Action::Browse(action) => browse::dispatch(self, action, window, cx),
             Action::Patch(action) => patch::dispatch(self, action, window, cx),
             Action::Recover(action) => recover::dispatch(self, action, window, cx),
@@ -1985,6 +1995,9 @@ impl Tab {
                 }
                 if self.ui.author_picker.open() {
                     graph_view::dispatch(self, graph_view::Action::CloseAuthors, window, cx);
+                }
+                if reader::choosing(&self.ui) {
+                    reader::dispatch(self, reader::Action::ToggleBases, window, cx);
                 }
                 view::focus(&self.ui, window);
                 cx.notify();

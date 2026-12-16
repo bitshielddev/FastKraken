@@ -11,7 +11,7 @@ pub(crate) use diff_view::{
     Change as DiffChange, Columns as DiffColumns, Layout as DiffLayout, Marks as DiffMarks, Mode as DiffMode,
     WHITESPACE_HIDDEN, Wrapped as DiffWrapped, bar_texts as diff_bar_texts, changes as diff_changes,
     clipped as diff_clipped, doc_row as diff_doc_row, drawn as diff_drawn, highlights as diff_highlights,
-    part as diff_part, part_at as diff_part_at, piece as diff_piece, placeholder_text as diff_placeholder,
+    part as diff_part, part_at as diff_part_at, piece as diff_piece, placeholder_text as diff_placeholder, plain_row, state_text,
     rows as diff_rows, shaped as diff_shaped, visual_of as diff_visual_of, width_in_cells as diff_cells,
 };
 use crate::diff_doc::{DiffDoc, PatchState};
@@ -183,6 +183,7 @@ pub(crate) enum Surface {
     StashOptions,
     Coauthors,
     Authors,
+    ReaderBases,
 }
 
 impl Surface {
@@ -201,7 +202,8 @@ impl Surface {
             | (Self::PushBranch, Action::Publish(crate::publish::Action::PushBranch))
             | (Self::StashOptions, Action::Stash(crate::stash::Action::ToggleOptions))
             | (Self::Coauthors, Action::CommitOptions(crate::commit_options::Action::OpenCoauthors))
-            | (Self::Authors, Action::GraphView(crate::graph_view::Action::OpenAuthors)) => true,
+            | (Self::Authors, Action::GraphView(crate::graph_view::Action::OpenAuthors))
+            | (Self::ReaderBases, Action::Reader(crate::reader::Action::ToggleBases)) => true,
             _ => false,
         }
     }
@@ -621,6 +623,7 @@ pub enum Action {
     Images(crate::image_diff::Action),
     FileView(crate::file_view::Action),
     FileHistory(crate::file_history::Action),
+    Reader(crate::reader::Action),
     Blame(crate::blame::Action),
     Browse(crate::browse::Action),
     Patch(crate::patch::Action),
@@ -749,6 +752,7 @@ pub struct Ui {
     pub(crate) file_history: crate::file_history::State,
     pub(crate) blame: crate::blame::State,
     pub(crate) browse: crate::browse::State,
+    pub(crate) reader: crate::reader::State,
     pub(crate) patch: crate::patch::State,
     pub(crate) lines: crate::lines::State,
     pub(crate) text: crate::diff_select::State,
@@ -875,6 +879,7 @@ impl Ui {
             file_history: Default::default(),
             blame: Default::default(),
             browse: crate::browse::State::new(cx),
+            reader: crate::reader::State::new(cx),
             patch: crate::patch::State::default(),
             lines: Default::default(),
             text: Default::default(),
@@ -1201,6 +1206,8 @@ impl Ui {
             Some(Surface::Coauthors)
         } else if self.author_picker.open() {
             Some(Surface::Authors)
+        } else if crate::reader::choosing(self) {
+            Some(Surface::ReaderBases)
         } else {
             None
         }
@@ -1214,6 +1221,7 @@ impl Ui {
             || self.stash.options_open()
             || self.commit_options.picking()
             || self.author_picker.open()
+            || crate::reader::choosing(self)
     }
 
     pub(crate) fn file_ranges(&self) -> (Range<usize>, Range<usize>) {
@@ -1337,6 +1345,9 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("up", MoveUp, Some("AuthorPicker > CommitField")),
         KeyBinding::new("down", MoveDown, Some("AuthorPicker > CommitField")),
         KeyBinding::new("enter", ChooseRow, Some("AuthorPicker > CommitField")),
+        KeyBinding::new("up", MoveUp, Some("ReaderBases > CommitField")),
+        KeyBinding::new("down", MoveDown, Some("ReaderBases > CommitField")),
+        KeyBinding::new("enter", ChooseRow, Some("ReaderBases > CommitField")),
         KeyBinding::new("up", MoveUp, Some("CommandPalette > CommitField")),
         KeyBinding::new("down", MoveDown, Some("CommandPalette > CommitField")),
         KeyBinding::new("pageup", MovePageUp, Some("CommandPalette > CommitField")),
@@ -1698,6 +1709,9 @@ fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
     }
     if !open {
         return bar;
+    }
+    if crate::reader::showing(ui) {
+        return crate::reader::toolbar(bar, app, cx);
     }
     let repo_menu = matches!(ui.menu, Some(Menu::Repo));
     bar.child(
@@ -3081,6 +3095,7 @@ fn detached_note<T: Desk>(app: &T, warning: &'static str, cx: &mut Context<T>) -
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Centre {
     Activity,
+    Reader,
     Resolver,
     Chooser,
     Diff,
@@ -3111,6 +3126,8 @@ pub(crate) fn centre(ui: &Ui) -> Centre {
     let browsing = !crate::operation::owns_panel(ui);
     if ui.activity.open() {
         Centre::Activity
+    } else if ui.reader.open() {
+        Centre::Reader
     } else if ui.blame.open() {
         Centre::Blame
     } else if ui.file_history.open() {
@@ -3275,6 +3292,7 @@ pub fn render<T: Desk>(
         app.ui_mut().modal_drawn = modal;
     }
     crate::refs::rebuild_rows(app.ui_mut(), cx);
+    crate::reader::settle(app.ui_mut());
     crate::find::settle(app.ui_mut());
     {
         let viewport = unzoomed(window.viewport_size().width);
@@ -3310,6 +3328,7 @@ pub fn render<T: Desk>(
             || crate::identity::panel_field_focused(ui, window, cx)
             || crate::commit_options::field_focused(ui, window, cx)
             || crate::graph_view::field_focused(ui, window, cx)
+            || crate::reader::field_focused(ui, window, cx)
             || (ui.message.focused(window, cx)
                 && (ui.panel_hidden || !matches!(ui.selection, Some(Selection::Commit(_))) || crate::operation::owns_panel(ui)));
         if gone {
@@ -3479,6 +3498,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Preferences(crate::preferences::Action::Close), w, cx);
             } else if ui.activity.open() {
                 app.dispatch(Action::Activity(crate::activity::Action::Close), w, cx);
+            } else if crate::reader::showing(ui) {
+                app.dispatch(Action::Reader(crate::reader::Action::Back), w, cx);
             } else if crate::find::shown(ui).is_some() {
                 app.dispatch(Action::Find(crate::find::Action::Close), w, cx);
             } else if diff_shown(ui) && crate::lines::current(ui).is_some() {
@@ -3565,7 +3586,8 @@ pub fn render<T: Desk>(
     } else {
         let viewport = unzoomed(window.viewport_size().width);
         let widths = ui.columns.fit(viewport);
-        let shown = ui.shown();
+        let reading = crate::reader::showing(ui);
+        let shown = if reading { Shown { sidebar: false, panel: false } } else { ui.shown() };
         let sidebar = div()
             .w(px(widths.sidebar))
             .flex_shrink_0()
@@ -3578,6 +3600,7 @@ pub fn render<T: Desk>(
             .child(kit::scrollbar("sidebar-scrollbar", &ui.refs.scroll));
         let centre = match centre(ui) {
             Centre::Activity => crate::activity::render(app, cx),
+            Centre::Reader => crate::reader::render(app, window, cx),
             Centre::Resolver => crate::merge::resolver(app, cx),
             Centre::Chooser => crate::conflict::chooser(app, cx),
             Centre::Diff => diff_view::render(app, window, cx),
@@ -3614,8 +3637,7 @@ pub fn render<T: Desk>(
                 .flex()
                 .flex_col()
                 .when(ui.operation.kind().is_some(), |d| d.child(crate::operation::banner(app, cx)))
-                .children(crate::submodule::strip(app, cx))
-                .children(crate::lfs::strip(app, cx))
+                .when(!reading, |d| d.children(crate::submodule::strip(app, cx)).children(crate::lfs::strip(app, cx)))
                 .child(columns),
         )
     };

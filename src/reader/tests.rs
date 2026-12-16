@@ -1,5 +1,8 @@
 use super::{
     atlas::{self, Atlas, Edit, Remote},
+    local::Found,
+    push::after_push,
+    scope::Net,
     *,
 };
 use crate::{
@@ -7,7 +10,8 @@ use crate::{
     graph_view::GraphView,
     picked::{How, ListId, Picked},
     pull_request::{self, Known},
-    refs, remotes,
+    refs,
+    remotes::{self, Went},
     repository::{
         ChangedFile, Commit, DiffOptions, Repository,
         tests::{opened, private_command},
@@ -337,6 +341,75 @@ fn main_reads_what_it_has_not_pushed_and_then_what_one_push_sent() {
     assert_eq!(Scope::pushed("origin/main", &"0".repeat(40), &noted), None);
     assert_eq!(Scope::pushed("origin/main", &noted, &noted), None);
     assert_eq!(Scope::pushed("origin/main", &noted[..7], &capped), None);
+}
+
+fn went(place: &str, old: &str, new: &str) -> Went {
+    Went { place: place.to_owned(), moved: Some((old.to_owned(), new.to_owned())) }
+}
+
+fn created(place: &str) -> Went {
+    Went { place: place.to_owned(), moved: None }
+}
+
+#[test]
+fn a_push_offers_the_branch_while_it_has_its_own_commits_and_the_pushed_ones_otherwise() {
+    for remote in [Remote::Hosted, Remote::Plain] {
+        let sheet = Sheet::new(remote);
+        let atlas = &sheet.atlas;
+        let offered = |name: &str, sent: &[Went]| after_push(&sheet.repo, OsStr::new(name), sent);
+        assert_eq!(offered(atlas::FEATURE, &[]), None);
+        sheet.git(&["push", "-q", "origin", atlas::FEATURE]);
+        assert_eq!(offered(atlas::FEATURE, &[created("origin/feature/contours")]), Some(branch(atlas::FEATURE)));
+        assert_eq!(offered(atlas::FEATURE, &[went("origin/feature/contours", &atlas.labels, &atlas.guide)]), Some(branch(atlas::FEATURE)));
+
+        let [capped, noted] = atlas.pushed_to_main().unwrap();
+        let pushed = Scope::pushed("origin/main", &atlas.cache, &noted).unwrap();
+        let sent = went("origin/main", &atlas.cache, &noted);
+        assert_eq!(offered("main", std::slice::from_ref(&sent)), Some(pushed.clone()));
+        assert_eq!(sheet.read(&pushed).commits, [capped.as_str(), noted.as_str()]);
+        let sends = [created("archive/main"), went("backup/main", &capped, &noted), sent];
+        assert_eq!(offered("main", &sends), Some(pushed));
+        assert_eq!(offered("main", &[created("archive/main")]), Some(branch("main")));
+        assert_eq!(offered("main", &[went("origin/main", &noted, &capped)]), None);
+    }
+}
+
+#[test]
+fn a_forced_push_offers_what_the_branch_holds_now() {
+    let sheet = Sheet::new(Remote::Plain);
+    let atlas = &sheet.atlas;
+    let [kept, draft, shorter, steep] = atlas.force_pushed().unwrap();
+    let sent = [went("origin/feature/hachures", &draft, &steep)];
+    assert_eq!(after_push(&sheet.repo, OsStr::new("feature/hachures"), &sent), Some(branch("feature/hachures")));
+    assert_eq!(sheet.read(&branch("feature/hachures")).commits, [kept.as_str(), shorter.as_str(), steep.as_str()]);
+    let sent = [went("origin/main", &draft, &atlas.cache)];
+    assert_eq!(after_push(&sheet.repo, OsStr::new("main"), &sent), Scope::pushed("origin/main", &draft, &atlas.cache));
+}
+
+#[test]
+fn a_push_is_still_offered_when_the_destination_cannot_be_read() {
+    let sheet = Sheet::new(Remote::Plain);
+    let atlas = &sheet.atlas;
+    sheet.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    sheet.git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+    sheet.git(&["update-ref", "-d", "refs/heads/main"]);
+    let sent = [went("origin/feature/contours", &atlas.metres, &atlas.guide)];
+    let offered = after_push(&sheet.repo, OsStr::new(atlas::FEATURE), &sent);
+    assert_eq!(offered, Scope::pushed("origin/feature/contours", &atlas.metres, &atlas.guide));
+    let fresh = [created("origin/feature/contours")];
+    assert_eq!(after_push(&sheet.repo, OsStr::new(atlas::FEATURE), &fresh), Some(branch(atlas::FEATURE)));
+}
+
+#[test]
+fn a_stopped_read_gives_up_on_putting_picks_in_order() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let apart = picks(&[&atlas.cache, &atlas.guide, &atlas.metres]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let local = Local::of(&sheet.repo).stopped_by(stop.clone());
+    assert_eq!(local.resolve(&apart, None).unwrap().commits.len(), 3);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(local.resolve(&apart, None).is_err());
 }
 
 #[test]

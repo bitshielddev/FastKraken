@@ -274,7 +274,6 @@ impl Diff {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn first_file(self) -> Self {
         let bytes = if self.truncated { self.text.as_bytes() } else { &self.bytes };
         let (mut first, mut end) = (None, 0);
@@ -733,12 +732,10 @@ impl Repository {
         self.expect_no_operation()
     }
 
-    #[cfg(test)]
     pub(crate) fn confined(&self) -> Self {
         Self { confined: Some(Confined::default()), ..self.clone() }
     }
 
-    #[cfg(test)]
     pub(crate) fn confined_at(&self, commit: &str) -> Result<Self> {
         validate_oid(commit)?;
         Ok(Self { confined: Some(Confined { attributes: Some(commit.to_owned()) }), ..self.clone() })
@@ -1006,7 +1003,6 @@ impl Repository {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn named_commits(&self, ids: &[String]) -> Result<Vec<Commit>> {
         if ids.is_empty() {
             return Ok(Vec::new());

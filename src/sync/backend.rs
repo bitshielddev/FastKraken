@@ -4,7 +4,7 @@ use crate::{
     guard::display,
     merge::Merged,
     notice::{self, Failure},
-    remotes::{self, Flag, Lease, PushError, PushReport, PushRequest, Said, Upstream, checked_branch, push_branch},
+    remotes::{self, Flag, Lease, PushError, PushReport, PushRequest, Said, Upstream, Went, checked_branch, push_branch},
     repository::{Repository, Revisions, checked, validate_oid},
 };
 use crate::repository::Run;
@@ -117,7 +117,7 @@ pub(super) fn fetched(output: &[u8]) -> String {
     }
 }
 
-pub(super) fn push(repo: &Repository, branch: &str, head: &str) -> Result<(String, Said), PushError> {
+pub(super) fn push(repo: &Repository, branch: &str, head: &str) -> Result<(String, Said, Option<Went>), PushError> {
     let target = upstream(repo, branch, head)?;
     let report = push_branch(
         repo,
@@ -128,13 +128,15 @@ pub(super) fn push(repo: &Repository, branch: &str, head: &str) -> Result<(Strin
         false,
         true,
     )?;
-    Ok((pushed(repo, &report, &target), report.said()))
+    let went = report.went(repo, &target.remote_ref, &display(&target.tracking_ref));
+    Ok((pushed(repo, &report, &target), report.said(), went))
 }
 
-pub(super) fn push_named(repo: &Repository, branch: &str, head: &str) -> Result<(String, Said), PushError> {
+pub(super) fn push_named(repo: &Repository, branch: &str, head: &str) -> Result<(String, Said, Option<Went>), PushError> {
     let target = upstream_of(repo, branch, head)?;
     let report = push_branch(repo, branch, head, &target.remote, &target.remote_ref, false, false)?;
-    Ok((pushed(repo, &report, &target), report.said()))
+    let went = report.went(repo, &target.remote_ref, &display(&target.tracking_ref));
+    Ok((pushed(repo, &report, &target), report.said(), went))
 }
 
 #[derive(Clone, Debug)]
@@ -285,9 +287,7 @@ fn pushed(repo: &Repository, report: &PushReport, target: &Upstream) -> String {
         Flag::Created => format!("Created {name}."),
         Flag::FastForward | Flag::Forced => {
             let count = pushed
-                .summary
-                .split_once("...")
-                .or_else(|| pushed.summary.split_once(".."))
+                .tips()
                 .and_then(|(old, new)| repo.count(&Revisions::reachable(new).not(old)).ok());
             match count {
                 Some(count) => format!("{} to {name}.", notice::commits(count)),
@@ -350,7 +350,7 @@ pub(super) fn force_preview(repo: &Repository, branch: &str, head: &str, current
     })
 }
 
-pub(super) fn force_push(repo: &Repository, forced: &Forced) -> Result<(String, bool, Said), PushError> {
+pub(super) fn force_push(repo: &Repository, forced: &Forced) -> Result<(String, bool, Said, Option<Went>), PushError> {
     validate_oid(&forced.expect)?;
     let target = Upstream {
         remote: forced.remote.clone().into(),
@@ -379,13 +379,14 @@ pub(super) fn force_push(repo: &Repository, forced: &Forced) -> Result<(String, 
     })?;
     let name = display(&forced.tracking_ref);
     let said = report.said();
+    let went = report.went(repo, &forced.remote_ref, &name);
     let Some(pushed) = report.refs.iter().find(|r| r.destination == forced.remote_ref) else {
-        return Ok((format!("Pushed to {name}."), false, said));
+        return Ok((format!("Pushed to {name}."), false, said, went));
     };
     if pushed.flag != Flag::Forced {
-        return Ok((self::pushed(repo, &report, &target), false, said));
+        return Ok((self::pushed(repo, &report, &target), false, said, went));
     }
-    let counted = pushed.summary.split_once("...").and_then(|(old, new)| {
+    let counted = pushed.tips().and_then(|(old, new)| {
         let replaced = repo.count(&Revisions::reachable(old).not(new)).ok()?;
         Some((replaced, repo.count(&Revisions::reachable(new).not(old)).ok()?))
     });
@@ -396,7 +397,7 @@ pub(super) fn force_push(repo: &Repository, forced: &Forced) -> Result<(String, 
         }
         None => format!("Replaced {name}."),
     };
-    Ok((detail, true, said))
+    Ok((detail, true, said, went))
 }
 
 pub(super) fn put_back(
@@ -1219,7 +1220,8 @@ fi
         work_on_side(&n);
         let tip = loose_commit(&n, &base, "Publish from the side");
         f.git(&["update-ref", "refs/heads/main", &tip]);
-        assert_eq!(push_named(&f.repo, "main", &tip).unwrap(), ("1 commit to review/published.".to_owned(), Said::default()));
+        let went = Went { place: "review/published".to_owned(), moved: Some((base.clone(), tip.clone())) };
+        assert_eq!(push_named(&f.repo, "main", &tip).unwrap(), ("1 commit to review/published.".to_owned(), Said::default(), Some(went)));
         assert_eq!(n.at(&n.bare, &["for-each-ref", "--format=%(refname) %(objectname)"]), format!("refs/heads/published {tip}"));
         assert_eq!(n.at(&f.dir, &["rev-parse", "refs/remotes/review/published"]), tip);
         assert_eq!(n.at(&f.dir, &["symbolic-ref", "HEAD"]), "refs/heads/side");
@@ -1279,7 +1281,8 @@ fi
         f.git(&["config", "--unset", "remote.team.fetch", "refs/heads/copy"]);
         assert_eq!(published(&n), pushed);
 
-        let (detail, replaced, _) = force_push(&f.repo, &forced).unwrap();
+        let (detail, replaced, _, went) = force_push(&f.repo, &forced).unwrap();
+        assert_eq!(went, Some(Went { place: "review/published".to_owned(), moved: Some((pushed.clone(), amended.clone())) }));
         assert_eq!(detail, "Replaced 1 commit on review/published with 1 from main.");
         assert!(replaced);
         assert_eq!(published(&n), amended);
@@ -1287,7 +1290,7 @@ fi
         assert_eq!(n.head(), amended);
         assert_eq!(n.at(&f.dir, &["status", "--porcelain"]), "");
         let again = Forced { expect: amended.clone(), ..forced.clone() };
-        assert_eq!(force_push(&f.repo, &again).unwrap(), ("review/published is already up to date.".to_owned(), false, Said::default()));
+        assert_eq!(force_push(&f.repo, &again).unwrap(), ("review/published is already up to date.".to_owned(), false, Said::default(), None));
 
         let (remote_ref, tracking_ref) = (OsStr::new("refs/heads/published"), OsStr::new("refs/remotes/review/published"));
         let err = String::from(put_back(&f.repo, "team", remote_ref, tracking_ref, &pushed, &pushed).unwrap_err());

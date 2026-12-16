@@ -79,9 +79,19 @@ pub(crate) struct State {
     opening: Option<PathBuf>,
     ticket: u64,
     pub(crate) scroll: gpui::UniformListScrollHandle,
+    held: Option<Held>,
+}
+
+struct Held {
+    picked: Picked<Rev>,
+    beside: Option<Selection>,
 }
 
 impl State {
+    pub(crate) fn release(&mut self) {
+        self.held = None;
+    }
+
     pub(crate) fn picks(&self, oid: &str) -> bool {
         !self.commits.is_empty() && self.commits.contains(oid)
     }
@@ -180,6 +190,21 @@ pub(crate) fn how(modifiers: gpui::Modifiers) -> Option<How> {
 
 pub(crate) fn rows(history: &[HistoryRow]) -> Vec<Rev> {
     std::iter::once(Rev::WorkingTree).chain(history.iter().map(|row| Rev::Commit(row.oid.clone()))).collect()
+}
+
+pub(crate) fn held(ui: &Ui) -> Option<&Picked<Rev>> {
+    ui.compare.held.as_ref().filter(|held| held.beside == ui.selection).map(|held| &held.picked)
+}
+
+pub(crate) fn out_of_sight<'a>(ui: &Ui, oids: impl IntoIterator<Item = &'a str>) -> usize {
+    if !crate::graph_view::query(ui).active() {
+        return 0;
+    }
+    let mut wanted: HashSet<&str> = oids.into_iter().collect();
+    for row in &ui.history {
+        wanted.remove(row.oid.as_str());
+    }
+    wanted.len()
 }
 
 pub(crate) fn picked_commits(ui: &Ui) -> &[String] {
@@ -385,6 +410,7 @@ fn picked_order(history: &[HistoryRow], picked: &Picked<Rev>) -> Vec<Rev> {
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
     match action {
         Action::Pick { rev, how } => {
+            tab.ui.compare.release();
             let listed = rows(&tab.ui.history);
             let primary = primary_of(&tab.ui);
             let current = tab.ui.compare.picked.clone().filter(|_| {
@@ -399,6 +425,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Show { from, to, since_fork, names } => {
             tab.ui.compare.clear_pick();
+            tab.ui.compare.release();
             let selection = Selection::Compare { from, to, since_fork };
             select(tab, selection.clone(), window, cx);
             if tab.ui.selection.as_ref() == Some(&selection) {
@@ -516,7 +543,16 @@ pub(crate) fn status_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 pub(crate) fn history_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
-    let Some(mut picked) = tab.ui.compare.picked.clone() else { return };
+    let Some(picked) = tab.ui.compare.picked.clone() else { return };
+    let whole = held(&tab.ui).cloned().unwrap_or_else(|| picked.clone());
+    cut(tab, picked.clone(), cx);
+    if tab.ui.compare.picked.as_ref() != Some(&picked) {
+        let filtered = crate::graph_view::query(&tab.ui).active();
+        tab.ui.compare.held = filtered.then(|| Held { picked: whole, beside: tab.ui.selection.clone() });
+    }
+}
+
+fn cut(tab: &mut Tab, mut picked: Picked<Rev>, cx: &mut Context<Tab>) {
     let listed = rows(&tab.ui.history);
     let before = picked.len();
     if !picked.retain(&listed) {
@@ -724,6 +760,9 @@ pub(crate) fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .when(state.names.is_some() && comparing.as_ref().is_some_and(|(_, to, _)| *to != Rev::WorkingTree), |d| {
             d.child(fork_switch(comparing.as_ref().is_some_and(|(_, _, since)| *since), cx))
         })
+        .when(state.count() == 1 && state.picks_working_tree(), |d| {
+            d.children(crate::reader::picked_button(ui, cx).map(|button| div().pt(px(2.)).flex().child(button)))
+        })
         .when(state.count() > 1, |d| {
             let oids = picked_commits(ui);
             let merges = state.merges();
@@ -734,6 +773,7 @@ pub(crate) fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                     .flex()
                     .flex_wrap()
                     .gap(px(6.))
+                    .children(crate::reader::picked_button(ui, cx))
                     .when_some(pick, |d, entry| {
                         let button = kit::btn("cherry-pick-picked", "Cherry-pick…")
                             .small()

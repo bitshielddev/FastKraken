@@ -270,6 +270,9 @@ pub(crate) fn reloaded(ui: &mut Ui) {
 }
 
 pub(crate) fn settle(ui: &mut Ui) {
+    if crate::reader::showing(ui) {
+        return;
+    }
     let Some(surface) = ui.find.surface else { return };
     if here(ui) != Some(surface) {
         ui.find.close();
@@ -383,6 +386,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if let Some(filter) = front_filter(&tab.ui).cloned() {
                 field(&filter, window, cx);
             }
+        }
+        Action::Front if crate::reader::showing(&tab.ui) => {
+            tab.ui.notices.show(crate::notice::Notice::new(view::Tone::Info, "Close Reader to find commits", ""));
+            cx.notify();
         }
         Action::Front => match here(&tab.ui) {
             Some(surface) => open(tab, surface, window, cx),

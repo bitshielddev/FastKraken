@@ -17,15 +17,17 @@ use std::{
 pub(crate) const OFFER: &str = "Open pull request";
 const TRUNKS: [&str; 2] = ["main", "master"];
 
+pub(crate) fn branch_of<'a>(ui: &'a Ui, target: &'a crate::commands::Target) -> Option<&'a OsStr> {
+    use crate::commands::Target;
+    match target {
+        Target::Branch(name) => Some(name),
+        Target::Repo if !ui.detached && ui.head.is_some() && !ui.branch.is_empty() => Some(OsStr::new(&ui.branch)),
+        _ => None,
+    }
+}
+
 pub(crate) const COMMANDS: &[crate::commands::Command] = {
     use crate::commands::{Availability, Command, Group, networking, operating};
-    fn branch_of<'a>(ui: &'a Ui, target: &'a Target) -> Option<&'a OsStr> {
-        match target {
-            Target::Branch(name) => Some(name),
-            Target::Repo if !ui.detached && ui.head.is_some() && !ui.branch.is_empty() => Some(OsStr::new(&ui.branch)),
-            _ => None,
-        }
-    }
     fn dropped(ui: &Ui, target: &Target) -> Option<(OsString, Onto, String)> {
         let Target::Pair { dragged, onto } = target else { return None };
         let Target::Branch(name) = dragged.as_ref() else { return None };
@@ -209,6 +211,28 @@ pub(crate) struct Known<'a> {
     pub(crate) defaults: &'a BTreeMap<String, String>,
 }
 
+pub(crate) struct Landscape {
+    items: Vec<NamedRef>,
+    remotes: Vec<String>,
+    addresses: BTreeMap<String, Addresses>,
+    defaults: BTreeMap<String, String>,
+}
+
+impl Landscape {
+    pub(crate) fn read(repo: &Repository) -> Result<Self, String> {
+        Ok(Self {
+            items: refs::list(repo)?,
+            remotes: refs::remote_names(repo)?,
+            addresses: crate::remotes::addresses(repo).unwrap_or_default(),
+            defaults: defaults(repo).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn known(&self) -> Known<'_> {
+        Known { items: &self.items, remotes: &self.remotes, addresses: &self.addresses, defaults: &self.defaults }
+    }
+}
+
 impl<'a> Known<'a> {
     pub(crate) fn of(ui: &'a Ui) -> Self {
         let refs = &ui.refs;
@@ -285,7 +309,6 @@ impl<'a> Known<'a> {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn destination(self, branch: &OsStr) -> Option<OsString> {
         let item = refs::named(self.items, Kind::Branch, branch)?;
         let remote = match self.head(branch) {
@@ -311,7 +334,6 @@ impl<'a> Known<'a> {
             .or_else(|| self.followed(item))
     }
 
-    #[cfg(test)]
     fn followed(self, item: &NamedRef) -> Option<OsString> {
         let (remote, there) = self.tracked(item)?;
         let there = there.to_str()?;
@@ -430,7 +452,9 @@ fn start(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
         move |repo| {
             let destination = OsString::from(&there);
             push_to::send_tracked(&repo, &branch, &tip, &remote, &destination, push.track)
-                .map(|sent| sent.outcome(&branch, &remote, &destination))
+                .map(|(sent, went)| {
+                    crate::reader::told(sent.outcome(&branch, &remote, &destination), &repo, &branch, went.as_slice())
+                })
                 .map_err(|why| Failure::from(format!("Push Failed — {why}")))
         },
         move |_, cx| crate::handoff::open_url(cx, &page),
@@ -528,7 +552,7 @@ mod tests {
         f.git(&["commit", "-qm", "Climb the ridge"]);
         let tip = String::from_utf8(f.git(&["rev-parse", "ridge"])).unwrap().trim().to_owned();
         let index = f.git(&["ls-files", "--stage"]);
-        let sent = push_to::send_tracked(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("ridge"), true).unwrap();
+        let sent = push_to::send_tracked(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("ridge"), true).unwrap().0;
         assert_eq!(sent, push_to::Sent::Created);
         assert_eq!(published(&f, &bare), tip);
         assert_eq!(f.git(&["config", "branch.ridge.remote"]), b"origin\n");
@@ -542,7 +566,7 @@ mod tests {
         f.git(&["config", "branch.spur.remote", "origin"]);
         f.git(&["config", "branch.spur.merge", "refs/heads/main"]);
         let main = String::from_utf8(f.git(&["rev-parse", "main"])).unwrap().trim().to_owned();
-        assert_eq!(push_to::send_tracked(&f.repo, OsStr::new("spur"), &main, "origin", OsStr::new("spur"), false).unwrap(), push_to::Sent::Created);
+        assert_eq!(push_to::send_tracked(&f.repo, OsStr::new("spur"), &main, "origin", OsStr::new("spur"), false).unwrap().0, push_to::Sent::Created);
         assert_eq!(f.git(&["config", "branch.spur.merge"]), b"refs/heads/main\n");
     }
 

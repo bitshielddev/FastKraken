@@ -328,6 +328,7 @@ fn capture_tab(tab: &Tab) -> CapturedView {
     } else {
         match centre {
             Centre::Activity => "activity",
+            Centre::Reader => "reader",
             Centre::Blame => "blame",
             Centre::Browse => "file_browser",
             Centre::FileHistory => "file_history",

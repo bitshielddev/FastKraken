@@ -68,6 +68,7 @@ pub(crate) const COMMANDS: &[Command] = {
                     _ if crate::repos::peek::showing(ui) => "Close the open file",
                     _ if ui.repo.is_empty() => "Close tab",
                     Centre::Activity => "Close the activity log",
+                    Centre::Reader => "Close Reader",
                     Centre::Diff | Centre::Resolver | Centre::Chooser => "Close the open file",
                     Centre::FileHistory => "Close file history",
                     Centre::Blame => "Close blame",
@@ -84,6 +85,7 @@ pub(crate) const COMMANDS: &[Command] = {
                     _ if crate::repos::peek::showing(ui) => view::Action::CloseDiff,
                     _ if ui.repo.is_empty() => view::Action::Tabs(Action::Close(None)),
                     Centre::Activity => view::Action::Activity(crate::activity::Action::Close),
+                    Centre::Reader => view::Action::Reader(crate::reader::Action::Close),
                     Centre::Resolver => view::Action::Merge(crate::merge::Action::Close),
                     Centre::Chooser => view::Action::Conflict(crate::conflict::Action::Close),
                     Centre::Diff => view::Action::CloseDiff,
@@ -206,7 +208,7 @@ fn movable(_: &Ui, target: &Target, cx: &App, by: isize) -> Availability {
 }
 
 fn covered(ui: &Ui) -> bool {
-    matches!(view::centre(ui), Centre::Activity | Centre::Diff | Centre::FileHistory | Centre::Blame | Centre::Browse | Centre::Resolver | Centre::Chooser)
+    matches!(view::centre(ui), Centre::Activity | Centre::Reader | Centre::Diff | Centre::FileHistory | Centre::Blame | Centre::Browse | Centre::Resolver | Centre::Chooser)
 }
 
 pub(crate) fn refusal(ui: &Ui) -> Option<String> {

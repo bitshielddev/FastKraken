@@ -426,6 +426,7 @@ impl Atlas {
         Ok(oid)
     }
 
+    #[cfg(test)]
     pub(crate) fn crossed(&self) -> Result<[String; 6]> {
         let (one, two) = (Edit::write("src/north.rs", "pub const NORTH: f32 = 0.0;\n"), Edit::write("src/south.rs", "pub const SOUTH: f32 = 180.0;\n"));
         let north = self.commit(30, &[&self.lines], std::slice::from_ref(&one), "Mark north")?;
@@ -439,6 +440,7 @@ impl Atlas {
         Ok([north, south, north_merge, south_merge, north_tip, south_tip])
     }
 
+    #[cfg(test)]
     pub(crate) fn pushed_to_main(&self) -> Result<[String; 2]> {
         let cap = CACHE.replace("pub type", "pub const KEPT: usize = 64;\n\npub type");
         let capped = self.commit(40, &[&self.cache], &[Edit::write("src/cache.rs", cap)], "Keep 64 tiles at most")?;
@@ -448,6 +450,7 @@ impl Atlas {
         Ok([capped, noted])
     }
 
+    #[cfg(test)]
     pub(crate) fn force_pushed(&self) -> Result<[String; 4]> {
         let first = "pub fn hachure(slope: f32) -> f32 {\n    slope\n}\n";
         let kept = self.commit(42, &[&self.lines], &[Edit::write("src/hachures.rs", first)], "Draw hachures")?;

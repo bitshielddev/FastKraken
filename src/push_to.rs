@@ -3,7 +3,7 @@ use crate::{
     commands::Target,
     notice::{self, Failure, Outcome},
     prompt::{self, Answer, Field, Spec},
-    remotes::{self, Flag, PushError, PushRequest, Rejection},
+    remotes::{self, Flag, PushError, PushRequest, Rejection, Went},
     repository::{Repository, Revisions, checked, validate_oid},
     view::{self, Ui},
 };
@@ -163,7 +163,10 @@ fn push(tab: &mut Tab, branch: OsString, tip: String, remote: String, destinatio
         false,
         move |repo| {
             send(&repo, &branch, &tip, &remote, &destination)
-                .map(|sent| crate::pull_request::offered(sent.outcome(&branch, &remote, &destination), offer))
+                .map(|(sent, went)| {
+                    let outcome = crate::pull_request::offered(sent.outcome(&branch, &remote, &destination), offer);
+                    crate::reader::told(outcome, &repo, &branch, went.as_slice())
+                })
                 .map_err(|why| Failure::from(format!("Push Failed — {why}")))
         },
         |_, _| {},
@@ -242,7 +245,9 @@ fn expect_remote(repo: &Repository, remote: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn send(repo: &Repository, branch: &OsStr, tip: &str, remote: &str, destination: &OsStr) -> Result<Sent, String> {
+pub(crate) type Delivery = (Sent, Option<Went>);
+
+pub(crate) fn send(repo: &Repository, branch: &OsStr, tip: &str, remote: &str, destination: &OsStr) -> Result<Delivery, String> {
     send_tracked(repo, branch, tip, remote, destination, false)
 }
 
@@ -253,7 +258,7 @@ pub(crate) fn send_tracked(
     remote: &str,
     destination: &OsStr,
     set_upstream: bool,
-) -> Result<Sent, String> {
+) -> Result<Delivery, String> {
     plain(branch)?;
     validate_oid(tip)?;
     remotes::validate_name(remote)?;
@@ -292,15 +297,16 @@ pub(crate) fn send_tracked(
         }
         Err(PushError::Failed(message)) => return Err(message),
     };
+    let went = report.went(repo, &target, &format!("{remote}/{there}"));
     match report.refs.iter().find(|pushed| pushed.destination == target).map(|pushed| pushed.flag) {
-        Some(Flag::UpToDate) => Ok(Sent::Already),
-        Some(Flag::Created) => Ok(Sent::Created),
+        Some(Flag::UpToDate) => Ok((Sent::Already, went)),
+        Some(Flag::Created) => Ok((Sent::Created, went)),
         Some(_) => {
             let count = match &before {
                 Some(old) => repo.count(&Revisions::reachable(tip).not(old.as_str())).unwrap_or(0),
                 None => 0,
             };
-            Ok(Sent::Moved(count))
+            Ok((Sent::Moved(count), went))
         }
         None => Err(format!("Git did not say whether {remote} took {shown}.")),
     }
@@ -310,8 +316,13 @@ pub(crate) fn everywhere(repo: &Repository, branch: &OsStr, tip: &str, remotes: 
     let shown = branch.to_string_lossy().into_owned();
     let there = |remote: &str| format!("{remote}/{shown}");
     let (mut created, mut moved, mut already, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut sent = Vec::new();
     for remote in remotes {
-        match send(repo, branch, tip, remote, branch) {
+        let delivered = send(repo, branch, tip, remote, branch).map(|(result, went)| {
+            sent.extend(went);
+            result
+        });
+        match delivered {
             Ok(Sent::Created) => created.push(there(remote)),
             Ok(Sent::Moved(count)) => moved.push(format!("{} to {}", notice::commits(count), there(remote))),
             Ok(Sent::Already) => already.push(there(remote)),
@@ -331,13 +342,18 @@ pub(crate) fn everywhere(repo: &Repository, branch: &OsStr, tip: &str, remotes: 
         _ => said.push(format!("{} were already up to date.", sentence_list(&already))),
     }
     if failed.is_empty() {
-        return Ok(Outcome::titled(format!("Pushed {shown} to all remotes"), said.join(" ")));
+        let outcome = Outcome::titled(format!("Pushed {shown} to all remotes"), said.join(" "));
+        return Ok(crate::reader::told(outcome, repo, branch, &sent));
     }
     let mut text = failed.join("\n");
     if !said.is_empty() {
         text = format!("{text}\n{}", said.join(" "));
     }
-    Err(Failure::from(format!("Push Failed — {text}")).worded())
+    let failure = Failure::from(format!("Push Failed — {text}")).worded();
+    Err(match crate::reader::offer(repo, branch, &sent) {
+        Some((label, action)) => failure.offer(label, action),
+        None => failure,
+    })
 }
 
 #[cfg(test)]
@@ -381,15 +397,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (f, origin, _, tip) = two_remotes(dir.path());
         let index = f.git(&["ls-files", "--stage"]);
-        let sent = send(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("review/ridge")).unwrap();
+        let sent = send(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("review/ridge")).unwrap().0;
         assert_eq!(sent, Sent::Created);
         assert_eq!(remote_tip(&f, &origin, "refs/heads/review/ridge").as_deref(), Some(tip.as_str()));
         assert_eq!(rev(&f, "refs/remotes/origin/review/ridge"), tip);
         assert_eq!(sent.outcome(OsStr::new("ridge"), "origin", OsStr::new("review/ridge")).detail, "Created origin/review/ridge.");
-        let again = send(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("review/ridge")).unwrap();
+        let again = send(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("review/ridge")).unwrap().0;
         assert_eq!(again, Sent::Already);
         let main = rev(&f, "main");
-        let moved = send(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("main")).unwrap();
+        let moved = send(&f.repo, OsStr::new("ridge"), &tip, "origin", OsStr::new("main")).unwrap().0;
         assert_eq!(moved, Sent::Moved(1));
         assert_eq!(remote_tip(&f, &origin, "refs/heads/main").as_deref(), Some(tip.as_str()));
         assert_eq!(rev(&f, "main"), main);

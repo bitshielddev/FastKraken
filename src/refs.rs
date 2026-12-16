@@ -702,13 +702,17 @@ pub fn refresh(tab: &mut Tab, cx: &mut Context<Tab>) {
                     tab.ui.refs.addresses = addresses;
                     tab.ui.refs.defaults = defaults;
                     crate::pin::refs_loaded(&mut tab.ui);
+                    crate::reader::refs_loaded(tab, cx);
                     crate::graph_view::follow_upstream(tab, cx);
                     crate::forecast::refs_loaded(tab, cx);
                     crate::pulls::refs_loaded(tab, cx);
                     crate::photos::repository_shown(tab, cx);
                     crate::guide::offer(tab, cx);
                 }
-                Err(error) => tab.error(error, cx),
+                Err(error) => {
+                    crate::reader::refs_failed(tab, &error, cx);
+                    tab.error(error, cx);
+                }
             }
             cx.notify();
         },

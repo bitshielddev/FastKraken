@@ -51,6 +51,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    pub(crate) fn widest(&self) -> Option<usize> {
+        self.widest_unified
+    }
+
     pub(crate) fn new(doc: &DiffDoc, tab: usize) -> Self {
         let widest_unified = doc
             .lines
@@ -789,7 +793,11 @@ pub(crate) fn placeholder_text(ui: &Ui, renamed: bool) -> Option<String> {
     if let Some(text) = crate::file_view::placeholder(ui) {
         return Some(text);
     }
-    Some(match &ui.diff.state {
+    state_text(&ui.diff, whole, renamed)
+}
+
+pub(crate) fn state_text(doc: &DiffDoc, whole: Option<&str>, renamed: bool) -> Option<String> {
+    Some(match &doc.state {
         PatchState::Loading => "Loading diff…".to_owned(),
         PatchState::Text | PatchState::Truncated => return None,
         PatchState::Binary { old, new } => diff_doc::binary_text(*old, *new),
@@ -799,7 +807,7 @@ pub(crate) fn placeholder_text(ui: &Ui, renamed: bool) -> Option<String> {
         PatchState::Empty(Blank::EmptyFile) => diff_doc::EMPTY_FILE.to_owned(),
         PatchState::Empty(Blank::EmptyDeleted) => diff_doc::EMPTY_DELETED.to_owned(),
         PatchState::Empty(Blank::Renamed) => RENAMED_ONLY.to_owned(),
-        PatchState::Empty(Blank::Nothing) if ui.diff.options.ignore_whitespace => diff_doc::WHITESPACE_ONLY.to_owned(),
+        PatchState::Empty(Blank::Nothing) if doc.options.ignore_whitespace => diff_doc::WHITESPACE_ONLY.to_owned(),
         PatchState::Empty(Blank::Nothing) => match whole {
             Some(what) => format!("This {what} changes no files."),
             None if renamed => RENAMED_ONLY.to_owned(),
@@ -1218,6 +1226,36 @@ pub(crate) fn drawn(face: &Face, text: &str, highlights: Vec<(Range<usize>, High
         .text_size(face.text())
         .text_color(rgb(palette().text))
         .child(StyledText::new(text).with_highlights(highlights))
+}
+
+pub(crate) fn plain_row(face: &Face, doc: &DiffDoc, index: usize) -> Option<Div> {
+    let row = doc.lines.get(index)?;
+    let text = doc.text(row);
+    Some(match row.kind {
+        Kind::Hunk => base_row(face)
+            .pl_3()
+            .bg(rgb(palette().hunk))
+            .font_family(face.family.clone())
+            .text_size(face.small())
+            .text_color(rgb(palette().text_3))
+            .whitespace_nowrap()
+            .child(text.to_owned()),
+        Kind::File | Kind::Note | Kind::NoNewline => base_row(face).pl(px(face.unified_gutter())).child(note(text)),
+        Kind::Context | Kind::Added | Kind::Deleted => {
+            let changed = if row.kind == Kind::Added { palette().added_hi } else { palette().deleted_hi };
+            let marks = Marks { chosen: &[], found: &[], focus: &[], words: &row.words, changed, syntax: &row.syntax };
+            base_row(face)
+                .when_some(line_background(row.kind), |d, bg| d.bg(rgb(bg)))
+                .child(
+                    gutter_cells()
+                        .when(face.numbers, |d| {
+                            d.child(number(face, row.old, face.number(false))).child(number(face, row.new, face.number(false)))
+                        })
+                        .child(marker(face, row.kind)),
+                )
+                .child(drawn(face, doc.code(row), marks.runs()))
+        }
+    })
 }
 
 fn note(text: &str) -> impl IntoElement {

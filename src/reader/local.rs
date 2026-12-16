@@ -13,13 +13,13 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 const PAGE: usize = 200;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Local(Repository);
+pub(crate) struct Local(Repository, Arc<AtomicBool>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Change {
@@ -71,7 +71,11 @@ fn named_ids(text: &str) -> impl Iterator<Item = &str> {
 
 impl Local {
     pub(crate) fn of(repo: &Repository) -> Self {
-        Self(repo.confined())
+        Self(repo.confined(), Arc::default())
+    }
+
+    pub(crate) fn stopped_by(self, stop: Arc<AtomicBool>) -> Self {
+        Self(self.0, stop)
     }
 
     pub(crate) fn repository(&self) -> &Repository {
@@ -179,7 +183,7 @@ impl Local {
         let wanted: HashSet<String> = picks.iter().cloned().collect();
         let mut command = self.0.read_command();
         command.args(["rev-list", "--topo-order", "--stdin"]);
-        let at = Repository::places(command, (picks.join("\n") + "\n").into_bytes(), &wanted, &AtomicBool::new(false))
+        let at = Repository::places(command, (picks.join("\n") + "\n").into_bytes(), &wanted, &self.1)
             .map_err(|error| self.explain(error))?;
         let mut ordered = picks.to_vec();
         ordered.sort_by_key(|oid| std::cmp::Reverse(at.get(oid).copied()));
@@ -260,6 +264,7 @@ impl Local {
         }
     }
 
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn file(&self, at: &str, path: &Path) -> Result<Found, Problem> {
         validate_oid(at).and_then(|()| validate_path(path)).map_err(Problem::Git)?;
         let nothing = || Problem::NoFile { path: path.to_path_buf(), at: at.to_owned() };

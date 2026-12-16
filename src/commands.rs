@@ -335,6 +335,7 @@ pub(crate) fn all() -> impl Iterator<Item = &'static Command> {
         crate::cleanup::COMMANDS,
         crate::push_to::COMMANDS,
         crate::pull_request::COMMANDS,
+        crate::reader::COMMANDS,
         crate::pulls::COMMANDS,
         crate::forks::COMMANDS,
         crate::drag::COMMANDS,
@@ -897,6 +898,9 @@ fn run_on<T: Desk>(app: &mut T, id: &str, targets: &[Target], window: &mut Windo
 }
 
 pub(crate) fn targets(ui: &Ui) -> Vec<Target> {
+    if crate::reader::showing(ui) {
+        return vec![Target::Repo];
+    }
     let current = Target::current(ui);
     let mut targets = Vec::new();
     targets.extend(crate::lines::target(ui));
@@ -921,6 +925,9 @@ pub(crate) fn targets(ui: &Ui) -> Vec<Target> {
 pub(crate) fn not_about(ui: &Ui, id: &str) -> String {
     if ui.repo.is_empty() {
         return "Open a repository first".to_owned();
+    }
+    if crate::reader::showing(ui) {
+        return "Close Reader to use that command".to_owned();
     }
     if let Target::File { path, side } = Target::current(ui) {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();

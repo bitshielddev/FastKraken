@@ -241,7 +241,7 @@ fn token(client: &Client, account: u64) -> Result<Tokens, String> {
 }
 
 enum ResultPage {
-    Published(String),
+    Published(String, Read),
     Saved(String),
     Confirm(CreatedRepo),
     Forgotten,
@@ -278,7 +278,7 @@ fn modify(
             state.confirmation = None;
             state.confirm_forget = false;
             match outcome {
-                Ok(ResultPage::Published(notice)) => completed(tab, notice),
+                Ok(ResultPage::Published(notice, read)) => completed(tab, notice, read),
                 Ok(ResultPage::Saved(notice)) => info(tab, notice, cx),
                 Ok(ResultPage::Confirm(found)) => state.confirmation = Some(found),
                 Ok(ResultPage::Forgotten) => enter(tab, Page::GitHub, cx),
@@ -310,8 +310,9 @@ fn finish(
         return Ok(ResultPage::Published(format!(
             "Connected {} as {}.",
             remote.full_name, receipt.remote
-        )));
+        ), None));
     };
+    let mut went = Some(remotes::Went { place: format!("{}/{branch}", receipt.remote), moved: None });
     if receipt.tracking_only {
         remotes::repair_tracking(
             repo,
@@ -321,23 +322,22 @@ fn finish(
             &remote.clone_url,
             branch,
         )?;
-    } else if let PushOutcome::PublishedWithoutTracking(reason) = remotes::first_push(
-        repo,
-        branch,
-        head,
-        &receipt.remote,
-        &remote.clone_url,
-        branch,
-    )? {
-        receipt.tracking_only = true;
-        receipt.save(repo, false)?;
-        return Ok(ResultPage::Saved(reason));
+    } else {
+        match remotes::first_push(repo, branch, head, &receipt.remote, &remote.clone_url, branch)? {
+            PushOutcome::Tracking(_, pushed) => went = pushed,
+            PushOutcome::PublishedWithoutTracking(reason) => {
+                receipt.tracking_only = true;
+                receipt.save(repo, false)?;
+                return Ok(ResultPage::Saved(reason));
+            }
+        }
     }
+    let read = crate::reader::offer(repo, std::ffi::OsStr::new(branch), went.as_slice());
     Receipt::clear(repo)?;
     Ok(ResultPage::Published(format!(
         "Published {branch} to {}. Tracking {}/{branch}.",
         remote.full_name, receipt.remote
-    )))
+    ), read))
 }
 
 fn create(tab: &mut Tab, push: bool, cx: &mut Context<Tab>) {

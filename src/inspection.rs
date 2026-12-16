@@ -558,7 +558,10 @@ pub fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             div()
                 .pt(px(2.))
                 .flex()
+                .flex_wrap()
                 .gap(px(6.))
+                .child(crate::reader::commit_button(ui, oid, cx))
+                .children(crate::reader::picked_button(ui, cx))
                 .child(
                     kit::btn("new-branch", "Branch…")
                         .small()

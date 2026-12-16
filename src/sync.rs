@@ -526,10 +526,14 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
                 "Force pushed",
                 false,
                 move |repo| {
-                    let (detail, replaced, said) = backend::force_push(&repo, &forced).map_err(|err| force_refused(err, &forced))?;
+                    let (detail, replaced, said, went) = backend::force_push(&repo, &forced).map_err(|err| force_refused(err, &forced))?;
+                    let finish = |outcome| {
+                        let outcome = crate::pull_request::offered(outcome, offer);
+                        crate::reader::told(outcome, &repo, OsStr::new(&forced.branch), went.as_slice())
+                    };
                     if !replaced {
                         let outcome = told(Outcome::titled(format!("Pushed {}", forced.branch), detail), said);
-                        return Ok(crate::pull_request::offered(outcome, offer));
+                        return Ok(finish(outcome));
                     }
                     let restore = Action::RestoreForced {
                         remote: forced.remote.clone(),
@@ -544,7 +548,7 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, answer: Answer, cx: &mut Context<
                             .sticky(),
                         said,
                     );
-                    Ok::<_, Failure>(crate::pull_request::offered(outcome, offer))
+                    Ok::<_, Failure>(finish(outcome))
                 },
                 |_, _| {},
             );
@@ -623,8 +627,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 false,
                 move |repo| {
                     backend::push_named(&repo, &branch, &tip)
-                        .map(|(detail, said)| told(crate::notice::Outcome::titled(format!("Pushed {branch}"), detail), said))
-                        .map(|outcome| crate::pull_request::offered(outcome, offer))
+                        .map(|(detail, said, went)| {
+                            let outcome = told(crate::notice::Outcome::titled(format!("Pushed {branch}"), detail), said);
+                            let outcome = crate::pull_request::offered(outcome, offer);
+                            crate::reader::told(outcome, &repo, &name, went.as_slice())
+                        })
                         .map_err(|err| refused_push(&repo, &branch, &tip, false, err))
                 },
                 |_, _| {},
@@ -784,7 +791,7 @@ pub(crate) fn fast_forward_checked_out(repo: &Repository, branch: &str, head: &s
 }
 
 pub(crate) fn push_checked_out(repo: &Repository, branch: &str, head: &str) -> Result<String, String> {
-    backend::push(repo, branch, head).map(|(said, _)| said).map_err(String::from)
+    backend::push(repo, branch, head).map(|(detail, ..)| detail).map_err(String::from)
 }
 
 pub(crate) fn fetch_remote(tab: &mut Tab, name: String, cx: &mut Context<Tab>) {
@@ -966,8 +973,10 @@ pub(crate) fn push_tip(tab: &mut Tab, branch: String, head: String, cx: &mut Con
         false,
         move |repo| {
             backend::push(&repo, &branch, &head)
-                .map(|(detail, said)| told(crate::notice::Outcome::detail(detail), said))
-                .map(|outcome| crate::pull_request::offered(outcome, offer))
+                .map(|(detail, said, went)| {
+                    let outcome = crate::pull_request::offered(told(crate::notice::Outcome::detail(detail), said), offer);
+                    crate::reader::told(outcome, &repo, OsStr::new(&branch), went.as_slice())
+                })
                 .map_err(|err| refused_push(&repo, &branch, &head, true, err))
         },
         |_, _| {},

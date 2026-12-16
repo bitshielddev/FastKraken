@@ -490,6 +490,7 @@ impl Replay<'_> {
         .await?;
         let rows = self.menu_rows(&main)?;
         let expected = [
+            ("branch.read", "Read changes locally".to_owned(), None),
             ("ref.branch", "Create branch here…".to_owned(), None),
             ("worktree.new", "New worktree from main…".to_owned(), None),
             ("branch.switch", "Switch to main".to_owned(), Some("main is already checked out".to_owned())),
@@ -509,6 +510,7 @@ impl Replay<'_> {
         self.action(Action::Menu(Some(view::Menu::Object { target: feature.clone(), at: Point::default() })))?;
         let rows = self.menu_rows(&feature)?;
         let expected = [
+            ("branch.read", "Read changes locally".to_owned(), None),
             ("ref.branch", "Create branch here…".to_owned(), None),
             ("worktree.new", "New worktree from feature/map…".to_owned(), None),
             ("branch.switch", "Switch to feature/map".to_owned(), None),
@@ -546,6 +548,7 @@ impl Replay<'_> {
         let reason = Some("Finish or abort the merge first".to_owned());
         let rows = self.menu_rows(&feature)?;
         let expected = [
+            ("branch.read", "Read changes locally".to_owned(), None),
             ("ref.branch", "Create branch here…".to_owned(), reason.clone()),
             ("worktree.new", "New worktree from feature/map…".to_owned(), None),
             ("branch.switch", "Switch to feature/map".to_owned(), reason.clone()),
@@ -715,6 +718,7 @@ impl Replay<'_> {
                 "commit.drop",
                 "commit.compare-working",
                 "commit.browse-files",
+                "commit.read",
                 "commit.copy-sha",
                 "commit.copy-message",
                 "commit.save-patch",
@@ -741,6 +745,7 @@ impl Replay<'_> {
             ("branch.push", format!("Push {first}")),
             ("branch.pull", format!("Pull {first}")),
             ("branch.push-to", format!("Push {first} to…")),
+            ("branch.read", "Read changes locally".to_owned()),
             ("ref.branch", "Create branch here…".to_owned()),
             ("worktree.new", format!("New worktree from {first}…")),
             ("branch.switch", format!("Switch to {first}")),

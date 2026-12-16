@@ -483,17 +483,23 @@ fn close(tab: &mut Tab) {
     state.message.clear();
 }
 
-fn completed(tab: &mut Tab, notice: impl Into<String>) {
+type Read = Option<(gpui::SharedString, view::Action)>;
+
+fn completed(tab: &mut Tab, notice: impl Into<String>, read: Read) {
     close(tab);
-    let shown = crate::notice::Notice::from_text(view::Tone::Success, &notice.into()).logged(tab.trail.entry(false));
+    let mut shown = crate::notice::Notice::from_text(view::Tone::Success, &notice.into()).logged(tab.trail.entry(false));
+    if let Some((label, action)) = read {
+        shown = shown.offer(label, action);
+    }
     tab.ui.notices.show(shown);
 }
 
-fn pushed(tab: &mut Tab, target: &FirstPush, notice: String, said: remotes::Said) {
+fn pushed(tab: &mut Tab, target: &FirstPush, notice: String, said: remotes::Said, read: Read) {
     close(tab);
     let (branch, destination) = (std::ffi::OsStr::new(&target.branch), std::ffi::OsStr::new(&target.destination));
     let offer = crate::pull_request::offer(&tab.ui, branch, &target.remote, destination);
     let outcome = crate::pull_request::offered(crate::sync::told(crate::notice::Outcome::titled(notice, ""), said), offer);
+    let outcome = crate::pull_request::offered(outcome, read);
     tab.ui.notices.show(outcome.notice().logged(tab.trail.entry(false)));
 }
 
@@ -698,7 +704,7 @@ fn save_remote_edit(tab: &mut Tab, cx: &mut Context<Tab>) {
                 close(tab);
                 tab.ui.say(view::Tone::Error, format!("{notice} — {warning}"));
             } else {
-                completed(tab, notice);
+                completed(tab, notice, None);
             }
         },
     );
@@ -752,14 +758,18 @@ fn first_push(tab: &mut Tab, cx: &mut Context<Tab>) {
             } = &target;
             let outcome = if repairing {
                 remotes::repair_tracking(&repo, branch, head, remote, url, destination)?;
-                PushOutcome::Tracking(remotes::Said::default())
+                PushOutcome::Tracking(remotes::Said::default(), Some(remotes::Went { place: format!("{remote}/{destination}"), moved: None }))
             } else {
                 remotes::first_push(&repo, branch, head, remote, url, destination)?
             };
-            Ok((target, outcome))
+            let read = match &outcome {
+                PushOutcome::Tracking(_, went) => crate::reader::offer(&repo, std::ffi::OsStr::new(branch), went.as_slice()),
+                PushOutcome::PublishedWithoutTracking(_) => None,
+            };
+            Ok((target, outcome, read))
         },
-        |tab, (target, outcome), cx| match outcome {
-            PushOutcome::Tracking(said) => pushed(
+        |tab, (target, outcome, read), cx| match outcome {
+            PushOutcome::Tracking(said, _) => pushed(
                 tab,
                 &target,
                 format!(
@@ -767,6 +777,7 @@ fn first_push(tab: &mut Tab, cx: &mut Context<Tab>) {
                     target.branch, target.remote, target.destination
                 ),
                 said,
+                read,
             ),
             PushOutcome::PublishedWithoutTracking(reason) => {
                 tab.ui.publish.repair = Some(target);

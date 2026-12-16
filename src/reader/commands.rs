@@ -1,0 +1,123 @@
+use super::{Action, Base, Problem, Scope, push::LOCALLY, refusal};
+use crate::{
+    commands::{Availability, Command, Group, Target},
+    compare, kit,
+    pull_request::branch_of,
+    repository::validate_oid,
+    view::{self, Desk, Selection, Ui},
+};
+use gpui::{Context, Div, Stateful};
+
+fn picks(ui: &Ui, target: &Target) -> Option<(Result<Scope, Problem>, usize)> {
+    if let Some(held) = compare::held(ui) {
+        let about = match target {
+            Target::Commit(oid) => {
+                held.keys.iter().any(|rev| rev.oid() == Some(oid)) || ui.selection == Some(Selection::Commit(oid.clone()))
+            }
+            Target::Commits(oids) => oids == compare::picked_commits(ui),
+            Target::Repo => ui.selection == Some(Selection::Changes),
+            _ => false,
+        };
+        let oids: Vec<String> = held.keys.iter().filter_map(|rev| rev.oid().map(str::to_owned)).collect();
+        let hidden = compare::out_of_sight(ui, oids.iter().map(String::as_str));
+        return about.then(|| (Scope::picked(held, &oids), hidden));
+    }
+    let picked = ui.compare.picked.as_ref().filter(|picked| picked.len() > 1)?;
+    match target {
+        Target::Commits(oids) if oids == compare::picked_commits(ui) => Some((Scope::picked(picked, oids), 0)),
+        _ => None,
+    }
+}
+
+fn name(ui: &Ui, target: &Target) -> String {
+    match picks(ui, target) {
+        Some((Ok(Scope::Commits(oids)), hidden)) if hidden > 0 => {
+            format!("Read {}", super::screen::selected(oids.len(), hidden))
+        }
+        _ => "Read selected commits".to_owned(),
+    }
+}
+
+fn readable(ui: &Ui, scope: &Result<Scope, Problem>) -> Availability {
+    Availability::unless(scope.as_ref().err().map(Problem::text).or_else(|| refusal(ui)))
+}
+
+pub(crate) const COMMANDS: &[Command] = &[
+    Command::new(
+        "branch.read",
+        Group::Sync,
+        |_, _| LOCALLY.into(),
+        |ui, target, _| match branch_of(ui, target).and_then(|branch| ui.refs.local(branch)) {
+            Some(item) if item.oid.is_some() => Availability::unless(refusal(ui)),
+            _ => Availability::Hidden,
+        },
+        |ui, target| {
+            let branch = branch_of(ui, target)?.to_owned();
+            Some(view::Action::Reader(Action::Open(Scope::Branch { branch, base: Base::Suggested })))
+        },
+    )
+    .words(&["reader", "read changes", "read branch", "review changes", "unpushed commits"])
+    .icon("book"),
+    Command::new(
+        "commit.read",
+        Group::View,
+        |_, _| "Read commit".into(),
+        |ui, target, _| match target {
+            Target::Commit(oid) if validate_oid(oid).is_ok() => Availability::unless(refusal(ui)),
+            _ => Availability::Hidden,
+        },
+        |_, target| match target {
+            Target::Commit(oid) => Some(view::Action::Reader(Action::Open(Scope::Commit(oid.clone())))),
+            _ => None,
+        },
+    )
+    .words(&["reader", "read changes", "read message", "review commit"])
+    .icon("book"),
+    Command::new(
+        "commits.read",
+        Group::View,
+        name,
+        |ui, target, _| match picks(ui, target) {
+            Some((scope, _)) => readable(ui, &scope),
+            None => Availability::Hidden,
+        },
+        |ui, target| Some(view::Action::Reader(Action::Open(picks(ui, target)?.0.ok()?))),
+    )
+    .words(&["reader", "read changes", "review commits"])
+    .icon("book"),
+];
+
+pub(crate) fn commit_button<T: Desk>(ui: &Ui, oid: &str, cx: &Context<T>) -> Stateful<Div> {
+    let refused = refusal(ui);
+    kit::btn("read-commit", "Read commit")
+        .small()
+        .icon("book")
+        .enabled(refused.is_none())
+        .tip(refused.unwrap_or_else(|| "Read this commit's message and changes in Reader".to_owned()))
+        .on(view::Action::Reader(Action::Open(Scope::Commit(oid.to_owned()))), cx)
+}
+
+pub(crate) fn picked_button<T: Desk>(ui: &Ui, cx: &Context<T>) -> Option<Stateful<Div>> {
+    let target = match &ui.selection {
+        Some(Selection::Commit(oid)) => Target::Commit(oid.clone()),
+        Some(Selection::Compare { .. } | Selection::Commits) => Target::Commits(compare::picked_commits(ui).to_vec()),
+        _ => return None,
+    };
+    let (scope, hidden) = picks(ui, &target)?;
+    let full = name(ui, &target);
+    let shown = match &scope {
+        Ok(Scope::Commits(oids)) if hidden > 0 => format!("Read {} commits, {hidden} hidden", oids.len()),
+        _ => full.clone(),
+    };
+    let refused = scope.as_ref().err().map(Problem::text).or_else(|| refusal(ui));
+    let button = kit::btn("read-picked", shown)
+        .small()
+        .icon("book")
+        .enabled(refused.is_none())
+        .tip(refused.unwrap_or_else(|| match hidden {
+            0 => "Read the messages and changes of these commits in Reader".to_owned(),
+            _ => full,
+        }));
+    let action = scope.map_or(view::Action::Dismiss, |scope| view::Action::Reader(Action::Open(scope)));
+    Some(button.on(action, cx))
+}

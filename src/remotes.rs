@@ -14,7 +14,7 @@ pub(crate) struct Remote {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PushOutcome {
-    Tracking(Said),
+    Tracking(Said, Option<Went>),
     PublishedWithoutTracking(String),
 }
 
@@ -444,7 +444,17 @@ pub(crate) enum Rejection {
     Other(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Went {
+    pub place: String,
+    pub moved: Option<(String, String)>,
+}
+
 impl PushedRef {
+    pub(crate) fn tips(&self) -> Option<(&str, &str)> {
+        self.summary.split_once("...").or_else(|| self.summary.split_once(".."))
+    }
+
     pub(crate) fn rejection(&self) -> Option<Rejection> {
         if self.flag != Flag::Rejected {
             return None;
@@ -503,6 +513,17 @@ impl PushReport {
             refs,
             output: String::from_utf8_lossy(stderr).trim().to_owned(),
         }
+    }
+
+    pub(crate) fn went(&self, repo: &Repository, destination: &OsStr, place: &str) -> Option<Went> {
+        let pushed = self.refs.iter().find(|pushed| pushed.destination == destination);
+        if pushed.is_some_and(|pushed| matches!(pushed.flag, Flag::UpToDate | Flag::Deleted | Flag::Rejected)) {
+            return None;
+        }
+        let tips = pushed.filter(|pushed| pushed.flag != Flag::Created).and_then(PushedRef::tips);
+        let full = |short: &str| repo.resolve(OsStr::new(short)).ok();
+        let moved = tips.and_then(|(old, new)| Some((full(old)?, full(new)?)));
+        Some(Went { place: place.to_owned(), moved })
     }
 
     pub(crate) fn said(&self) -> Said {
@@ -858,7 +879,10 @@ pub(crate) fn first_push(
     )?;
     Ok(
         match verify_tracking(repo, branch, head, remote, &dest_ref) {
-            Ok(()) => PushOutcome::Tracking(report.said()),
+            Ok(()) => {
+                let went = report.went(repo, OsStr::new(&dest_ref), &format!("{remote}/{destination_branch}"));
+                PushOutcome::Tracking(report.said(), went)
+            },
             Err(reason) => PushOutcome::PublishedWithoutTracking(reason),
         },
     )
@@ -1336,7 +1360,7 @@ mod tests {
         let status = f.git(&["status", "--porcelain=v1"]);
         assert_eq!(
             first_push(&f.repo, "topic/first", &tip, "company", &url, "release").unwrap(),
-            PushOutcome::Tracking(Said::default())
+            PushOutcome::Tracking(Said::default(), Some(Went { place: "company/release".into(), moved: None }))
         );
         assert_eq!(status, f.git(&["status", "--porcelain=v1"]));
         assert_eq!(
@@ -1354,7 +1378,7 @@ mod tests {
         );
         assert_eq!(
             first_push(&f.repo, "topic/first", &tip, "company", &url, "release").unwrap(),
-            PushOutcome::Tracking(Said::default())
+            PushOutcome::Tracking(Said::default(), None)
         );
         f.git(&["switch", "--detach", "-q"]);
         assert!(first_push(&f.repo, "topic/first", &tip, "company", &url, "release").is_err());

@@ -608,7 +608,7 @@ pub(super) fn execute(
     }
     repo.expect_ref(OsStr::new(&plan.reference), &plan.tip)?;
     let detail = if let Some(push) = &plan.push {
-        let sent = crate::push_to::send_tracked(
+        let (sent, _) = crate::push_to::send_tracked(
             repo,
             branch,
             &plan.tip,

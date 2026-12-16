@@ -14,7 +14,7 @@ type Shown = (String, Vec<String>, bool);
 
 type Said = (Tone, String, String, Vec<String>);
 
-const CMD_RETURN: &str = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
+pub(super) const CMD_RETURN: &str = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" };
 
 impl Replay<'_> {
@@ -1788,7 +1788,7 @@ impl Replay<'_> {
         tab.ui.refs.current(&tab.ui.branch).filter(|item| item.upstream.is_some()).map(|item| (item.ahead, item.behind))
     }
 
-    async fn push_and_force(&mut self, branch: &str, upstream: &str) -> Result<Shown> {
+    pub(super) async fn push_and_force(&mut self, branch: &str, upstream: &str) -> Result<Shown> {
         self.action(Action::Sync(sync::Action::Push))?;
         self.asked(&format!("{branch} is behind {upstream}")).await?;
         self.action(Action::Prompt(prompt::Action::Choose(0)))?;
@@ -1880,7 +1880,7 @@ impl Replay<'_> {
             Tone::Success,
             "Force pushed main".to_owned(),
             "Replaced 1 commit on origin/main with 1 from main.".to_owned(),
-            vec!["Restore origin/main".to_owned()],
+            vec!["Restore origin/main".to_owned(), "Read changes locally".to_owned()],
         );
         if said.as_ref() != Some(&expected) {
             return Err(format!("The force push said {said:?}").into());
