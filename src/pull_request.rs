@@ -308,6 +308,18 @@ impl<'a> Known<'a> {
             .filter(|name| branch != *name)
             .find(|name| refs::named(self.items, Kind::Branch, OsStr::new(name)).is_some_and(|item| item.oid.is_some()))
             .map(|name| format!("refs/heads/{name}").into())
+            .or_else(|| self.followed(item))
+    }
+
+    #[cfg(test)]
+    fn followed(self, item: &NamedRef) -> Option<OsString> {
+        let (remote, there) = self.tracked(item)?;
+        let there = there.to_str()?;
+        self.listed(remote, there)?;
+        let mut branches = self.items.iter().filter(|other| {
+            other.kind == Kind::Remote && crate::branch::split_remote(self.remotes, &other.name).is_some_and(|(at, _)| at == remote)
+        });
+        (item.name != *there || branches.nth(1).is_none()).then(|| format!("refs/remotes/{remote}/{there}").into())
     }
 }
 

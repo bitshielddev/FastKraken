@@ -3,12 +3,12 @@ use crate::{
     compare::Rev,
     file_view::{Contents, FILE_LIMIT},
     repository::{
-        ChangedFile, Commit, Diff, DiffOptions, Repository, Run, checked, git_error, parse_changed_files, raw_path, validate_oid,
-        validate_path,
+        ChangedFile, Commit, Diff, DiffOptions, Repository, Run, checked, git_error, parse_changed_files, patch_options, raw_path,
+        read_diff, validate_oid, validate_path,
     },
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -95,7 +95,7 @@ impl Local {
     }
 
     fn lacks(&self, oid: &str) -> bool {
-        self.0.read_command().args(["cat-file", "-e", oid]).run().is_ok_and(|output| !output.status.success())
+        self.0.read_command().args(["cat-file", "-e", oid]).run().is_ok_and(|output| output.status.code() == Some(1))
     }
 
     pub(super) fn missing(&self, oid: &str) -> Problem {
@@ -118,10 +118,11 @@ impl Local {
             return Err(Problem::Git("Select a branch or tag by its full ref name.".to_owned()));
         }
         let named = ask(self.0.read_command().args(["rev-parse", "--verify", "--quiet", "--end-of-options"]).arg(name))?;
-        if !named.status.success() {
-            return Ok(None);
+        match named.status.code() {
+            Some(0) => self.commit_id(&line(&named.stdout)).map(Some),
+            Some(1) => Ok(None),
+            _ => Err(self.explain(git_error(&named.stderr, named.status))),
         }
-        self.commit_id(&line(&named.stdout)).map(Some)
     }
 
     pub(super) fn commit_id(&self, oid: &str) -> Result<String, Problem> {
@@ -149,10 +150,37 @@ impl Local {
         Ok(String::from_utf8_lossy(&output).lines().map(str::to_owned).collect())
     }
 
+    pub(super) fn cut_short(&self, to: &str, from: &str) -> Result<bool, Problem> {
+        let shallow = self.shallow();
+        if shallow.is_empty() {
+            return Ok(false);
+        }
+        let output = self.read(self.0.read_command().args(["rev-list", "--parents", to, "--not", from, "--"]))?;
+        let output = String::from_utf8_lossy(&output);
+        let family: HashMap<&str, Vec<&str>> = output
+            .lines()
+            .filter_map(|line| {
+                let mut ids = line.split(' ');
+                Some((ids.next()?, ids.collect()))
+            })
+            .collect();
+        if family.keys().any(|oid| shallow.contains(*oid)) {
+            return Ok(true);
+        }
+        for (oldest, _) in family.iter().filter(|(_, parents)| !parents.iter().any(|parent| family.contains_key(parent))) {
+            if self.listed(from, oldest)?.iter().any(|oid| shallow.contains(oid)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn in_order(&self, picks: &[String]) -> Result<Vec<String>, Problem> {
-        let revisions: Vec<OsString> = picks.iter().map(OsString::from).collect();
         let wanted: HashSet<String> = picks.iter().cloned().collect();
-        let at = self.0.positions(&revisions, &wanted, &AtomicBool::new(false)).map_err(|error| self.explain(error))?;
+        let mut command = self.0.read_command();
+        command.args(["rev-list", "--topo-order", "--stdin"]);
+        let at = Repository::places(command, (picks.join("\n") + "\n").into_bytes(), &wanted, &AtomicBool::new(false))
+            .map_err(|error| self.explain(error))?;
         let mut ordered = picks.to_vec();
         ordered.sort_by_key(|oid| std::cmp::Reverse(at.get(oid).copied()));
         Ok(ordered)
@@ -184,7 +212,7 @@ impl Local {
         let listed = self.read(
             self.0
                 .read_command()
-                .args(["diff-tree", "-r", "--name-status", "--find-renames=100%", "--no-ext-diff", "-z"])
+                .args(["diff-tree", "-r", "--name-status", "--find-renames=100%", "--ignore-submodules=none", "--no-ext-diff", "-z"])
                 .args([&change.from, &change.to])
                 .arg("--"),
         )
@@ -204,14 +232,39 @@ impl Local {
 
     pub(crate) fn patch(&self, change: &Change, file: Option<&ChangedFile>, options: DiffOptions) -> Result<Diff, Problem> {
         let (from, to) = (Rev::Commit(change.from.clone()), Rev::Commit(change.to.clone()));
-        let (path, old) = (file.map(|file| file.path.as_path()), file.and_then(|file| file.from.as_deref()));
-        self.at(&change.to, |repo| repo.compared_patch((&from, &to, false), path, old, options))
+        let Some(file) = file else {
+            return self.at(&change.to, |repo| repo.compared_patch((&from, &to, false), None, None, options));
+        };
+        let mut first = OsString::from("--skip-to=");
+        first.push(&file.path);
+        self.at(&change.to, |repo| {
+            for path in std::iter::once(&file.path).chain(&file.from) {
+                validate_path(path)?;
+            }
+            repo.compared_ends(&from, &to, false)?;
+            let mut command = repo.diff_command();
+            command.args(patch_options(file.from.is_some(), options)).arg(first).args([&change.from, &change.to]).arg("--");
+            command.args(&file.from).arg(&file.path);
+            Ok(read_diff(command, None, false)?.shown_with(options).first_file())
+        })
+    }
+
+    fn unlisted(&self, at: &str, error: String) -> Problem {
+        let commit = match self.commit_id(at) {
+            Ok(commit) => commit,
+            Err(problem) => return problem,
+        };
+        match self.read(self.0.read_command().args(["log", "--no-walk=unsorted", "--no-patch", "--format=%T", &commit, "--"])) {
+            Ok(tree) if self.lacks(&line(&tree)) => self.missing(&line(&tree)),
+            _ => self.explain(error),
+        }
     }
 
     pub(crate) fn file(&self, at: &str, path: &Path) -> Result<Found, Problem> {
         validate_oid(at).and_then(|()| validate_path(path)).map_err(Problem::Git)?;
         let nothing = || Problem::NoFile { path: path.to_path_buf(), at: at.to_owned() };
-        let listed = self.read(self.0.read_command().args(["ls-tree", "--full-tree", "-z", at, "--"]).arg(path))?;
+        let listed = checked(self.0.read_command().args(["ls-tree", "--full-tree", "-z", at, "--"]).arg(path));
+        let listed = listed.map_err(|error| self.unlisted(at, error))?;
         let (mode, id) = entry(&listed, path).ok_or_else(nothing)?;
         if mode == b"160000" {
             return Ok(Found::Module(id));

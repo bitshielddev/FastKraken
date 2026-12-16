@@ -64,6 +64,7 @@ pub(crate) enum Note {
     FirstParent(String),
     NotOneLine,
     EarlierMissing(String),
+    HistoryCut(String),
     RenamesUnseen,
 }
 
@@ -78,6 +79,9 @@ impl Note {
             Self::NotOneLine => NO_COMBINED_CHANGE.to_owned(),
             Self::EarlierMissing(oid) => {
                 format!("This clone holds no history before {}, so every file there is listed as added.", short(oid))
+            }
+            Self::HistoryCut(base) => {
+                format!("This clone holds only part of the history, so the commits listed or counted here may be wrong. Some may be missing, and some may already be in {base}.")
             }
             Self::RenamesUnseen => {
                 "Some contents are not downloaded, so a file that was renamed and edited is listed as deleted and added.".to_owned()
@@ -112,12 +116,12 @@ impl Problem {
                 "Your uncommitted changes are part of this selection. Only commits can be read here, so pick commits alone.".to_owned()
             }
             Self::PicksLoading => {
-                "Some of the commits you picked are not listed in the graph yet. Wait for it to load them, or pick them again.".to_owned()
+                "Some of the commits you picked are not shown in the graph. They may still be loading, or a filter may be hiding them. Show them, or pick the commits you want again.".to_owned()
             }
             Self::BranchGone(name) => format!("The branch {name} no longer exists."),
             Self::BaseGone(name) => format!("{name} no longer exists. Choose another branch to compare with."),
             Self::NoBase(name) => {
-                format!("There is no branch here to compare {name} with. Choose a local branch or a commit.")
+                format!("FastKraken cannot tell which branch {name} would merge into. Choose a branch or a commit to compare it with.")
             }
             Self::Unrelated { source, base, shallow } => {
                 let why = if *shallow { " This clone holds only recent history, so an earlier commit may be missing." } else { "" };
@@ -227,6 +231,10 @@ impl Local {
         let mut between = self.between((&old, short(&old)), (&new, short(&new)))?;
         if between.net.change.from != old {
             between.notes.insert(0, Note::Replaced(self.listed(&old, &new)?.len()));
+            let cut = Note::HistoryCut(short(&old).to_owned());
+            if !between.notes.contains(&cut) && self.cut_short(&old, &new)? {
+                between.notes.push(cut);
+            }
         }
         Ok(Resolved { title: format!("Pushed to {place}"), commits: between.commits, net: Some(between.net), notes: between.notes })
     }
@@ -241,6 +249,9 @@ impl Local {
         let mut notes = Vec::new();
         if bases.len() > 1 {
             notes.push(Note::SeveralBases);
+        }
+        if self.cut_short(to, from)? {
+            notes.push(Note::HistoryCut(base.to_owned()));
         }
         let net = self.net(Change { from: start.clone(), to: to.to_owned() }, &mut notes)?;
         Ok(Between { commits, net, notes })

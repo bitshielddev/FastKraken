@@ -80,7 +80,8 @@ impl Confined {
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS")
             .env_remove("GIT_ATTR_SOURCE")
-            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "diff.submodule=short"]);
+            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "diff.submodule=short"])
+            .args(["-c", "i18n.logOutputEncoding=UTF-8"]);
         if let Some(commit) = &self.attributes {
             command.env("GIT_ATTR_SOURCE", commit);
         }
@@ -270,6 +271,19 @@ impl Diff {
 
     pub(crate) fn shown_with(mut self, options: DiffOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_file(self) -> Self {
+        let bytes = if self.truncated { self.text.as_bytes() } else { &self.bytes };
+        let (mut first, mut end) = (None, 0);
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if line.starts_with(b"diff --git ") && *first.get_or_insert(line) != line {
+                return parse_diff(bytes[..end].to_vec(), self.source).shown_with(self.options);
+            }
+            end += line.len();
+        }
         self
     }
 
@@ -747,6 +761,15 @@ impl Repository {
         command
     }
 
+    pub(crate) fn diff_command(&self) -> Command {
+        let mut command = self.read_command();
+        command.arg("diff");
+        if self.confined.is_some() {
+            command.arg("--ignore-submodules=none");
+        }
+        command
+    }
+
     pub(crate) fn network_command(&self) -> Result<Command> {
         self.expect_unconfined()?;
         let mut command = self.command();
@@ -799,19 +822,29 @@ impl Repository {
         wanted: &HashSet<String>,
         stop: &AtomicBool,
     ) -> Result<HashMap<String, usize>> {
-        let mut found = HashMap::new();
         if wanted.is_empty() {
-            return Ok(found);
+            return Ok(HashMap::new());
         }
         let mut command = self.read_command();
         command.args(["rev-list", "--topo-order"]).args(revisions).arg("--");
+        Self::places(command, Vec::new(), wanted, stop)
+    }
+
+    pub(crate) fn places(
+        mut command: Command,
+        input: Vec<u8>,
+        wanted: &HashSet<String>,
+        stop: &AtomicBool,
+    ) -> Result<HashMap<String, usize>> {
+        let mut found = HashMap::new();
         let (started, at) = (std::time::Instant::now(), std::time::SystemTime::now());
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Run bundled Git: {e}"))?;
+        let writer = child.stdin.take().map(|mut stdin| thread::spawn(move || stdin.write_all(&input)));
         let mut read = Ok(());
         let mut whole = true;
         if let Some(stdout) = child.stdout.take() {
@@ -845,6 +878,7 @@ impl Repository {
             let _ = stderr.read_to_end(&mut errors);
         }
         let status = child.wait().map_err(|e| e.to_string())?;
+        drop(writer.map(thread::JoinHandle::join));
         crate::activity::record(&command, started, at, &Ok(Output { status, stdout: Vec::new(), stderr: errors.clone() }));
         read?;
         if stop.load(Ordering::Relaxed) {

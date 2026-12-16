@@ -21,6 +21,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const CONTOUR_LIST: &str = "20\n40\n60\n80\n100\n120\n140\n160\n180\n200\n";
+const SPOT_LIST: &str = "20\n40\n60\n80\n100\n120\n140\n160\n180\n210\n";
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 struct Sheet {
@@ -257,7 +259,53 @@ fn the_destination_is_found_from_local_refs_alone() {
     assert_eq!(alone.suggestion(&branch(atlas::FEATURE)).as_deref(), Some(OsStr::new("refs/heads/main")));
     assert_eq!(alone.read(&branch(atlas::FEATURE)).title, "main ← feature/contours");
     assert_eq!(alone.refuse(&branch("main")), Problem::NoBase("main".into()));
-    assert_eq!(branch("main").remedy(&Problem::NoBase("main".into())), Some(Remedy::ChooseBase));
+    let unknown = Problem::NoBase("main".into());
+    assert_eq!(branch("main").remedy(&unknown), Some(Remedy::ChooseBase));
+    assert!(unknown.text().contains("cannot tell which branch main would merge into"), "{}", unknown.text());
+}
+
+#[test]
+fn a_trunk_by_another_name_is_compared_with_the_branch_it_follows() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let bare = atlas.bare.to_str().unwrap();
+    sheet.git(&["init", "-q", "--bare", "-b", "trunk", "--object-format=sha1", bare]);
+    sheet.git(&["remote", "add", "origin", bare]);
+    sheet.git(&["branch", "-m", "main", "trunk"]);
+    sheet.git(&["push", "-q", "-u", "origin", "trunk"]);
+    let suggested = |name: &str| sheet.suggestion(&branch(name)).map(|name| name.into_string().unwrap());
+    assert_eq!(sheet.lines(&["for-each-ref", "--format=%(refname)", "refs/remotes"]), ["refs/remotes/origin/trunk"]);
+    assert_eq!(suggested("trunk").as_deref(), Some("refs/remotes/origin/trunk"));
+    let ahead = atlas.commit(39, &[&atlas.cache], &[Edit::write("notes.txt", "Later\n")], "Note a later idea").unwrap();
+    atlas.branch("trunk", &ahead).unwrap();
+    let read = sheet.read(&branch("trunk"));
+    assert_eq!((&*read.title, read.commits), ("origin/trunk ← trunk", vec![ahead]));
+
+    assert_eq!(suggested(atlas::FEATURE), None);
+    sheet.git(&["branch", "-q", "--set-upstream-to=origin/trunk", atlas::FEATURE]);
+    assert_eq!(suggested(atlas::FEATURE).as_deref(), Some("refs/remotes/origin/trunk"));
+    sheet.git(&["push", "-q", "-u", "origin", atlas::FEATURE]);
+    assert_eq!((suggested(atlas::FEATURE), suggested("trunk")), (None, None));
+    sheet.git(&["remote", "set-head", "origin", "trunk"]);
+    assert_eq!(suggested(atlas::FEATURE).as_deref(), Some("refs/remotes/origin/trunk"));
+    assert_eq!(suggested("trunk").as_deref(), Some("refs/remotes/origin/trunk"));
+}
+
+#[test]
+fn a_git_failure_is_not_taken_for_a_missing_branch_or_commit() {
+    let sheet = Sheet::new(Remote::Hosted);
+    let atlas = &sheet.atlas;
+    let config = atlas.root.join(".git/config");
+    let sound = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{sound}\n[broken\n")).unwrap();
+    for scope in [against(atlas::FEATURE, "refs/remotes/origin/main"), Scope::Commit(atlas.guide.clone()), picks(&[&atlas.guide, &atlas.metres])] {
+        let refused = sheet.local.resolve(&scope, None).unwrap_err();
+        assert!(matches!(&refused, Problem::Git(said) if said.contains("bad config")), "{refused:?}");
+    }
+    let refused = sheet.local.file(&atlas.guide, Path::new("docs/guide.md")).unwrap_err();
+    assert!(matches!(&refused, Problem::Git(said) if said.contains("bad config")), "{refused:?}");
+    fs::write(&config, sound).unwrap();
+    assert_eq!(sheet.read(&branch(atlas::FEATURE)).commits.len(), 3);
 }
 
 #[test]
@@ -356,6 +404,18 @@ fn a_message_keeps_the_author_s_words_and_layout() {
     assert_eq!(message.body, "    indented example\n\tand a tab\n\nLast words.");
     let bare = atlas.commit(61, &[&atlas.guide], &[], "Only a subject").unwrap();
     assert_eq!(sheet.local.message(&bare).unwrap(), Message { subject: "Only a subject".into(), body: String::new() });
+
+    let written = sheet.dir.path().join("message");
+    fs::write(&written, b"Caf\xe9 heights\n\nMeasured \xe0 pied.\n").unwrap();
+    sheet.git(&["config", "--local", "i18n.commitEncoding", "ISO-8859-1"]);
+    let tree = format!("{}^{{tree}}", atlas.guide);
+    let latin = sheet.git(&["commit-tree", &tree, "-p", &atlas.guide, "-F", written.to_str().unwrap()]).trim_end().to_owned();
+    assert!(sheet.git(&["cat-file", "commit", &latin]).contains("\nencoding ISO-8859-1\n"));
+    for output in ["ISO-8859-1", "UTF-16"] {
+        sheet.git(&["config", "--local", "i18n.logOutputEncoding", output]);
+        assert_eq!(sheet.local.message(&latin).unwrap(), Message { subject: "Café heights".into(), body: "Measured à pied.".into() });
+        assert_eq!(sheet.local.commits(std::slice::from_ref(&latin)).unwrap()[0].subject, "Café heights");
+    }
 }
 
 #[test]
@@ -420,7 +480,7 @@ fn picks_with_a_gap_stay_apart_and_keep_every_repeated_path() {
 }
 
 #[test]
-fn a_filtered_graph_neither_loses_a_pick_nor_adds_one() {
+fn a_filtered_graph_adds_no_pick_and_a_hidden_one_is_refused_while_it_is_still_picked() {
     let sheet = Sheet::new(Remote::Hosted);
     let atlas = &sheet.atlas;
     let solo = |name: &str| GraphView { solo: BTreeSet::from([format!("refs/heads/{name}")]), ..GraphView::default() };
@@ -456,6 +516,13 @@ fn a_filtered_graph_neither_loses_a_pick_nor_adds_one() {
     assert!(elsewhere.iter().all(|row| !picked.contains(&Rev::Commit(row.oid.clone()))));
     assert_eq!(Scope::picked(&picked, &listed(&elsewhere, &picked)), Err(Problem::PicksLoading));
     assert_eq!(Scope::picked(&picked, &[atlas.guide.clone(), atlas.metres.clone()]), Err(Problem::PicksLoading));
+
+    let keys = [&atlas.guide, &atlas.cache, &atlas.metres].map(|oid| Rev::Commit(oid.clone()));
+    let mut spread = Picked { list: ListId::History, anchor: keys[0].clone(), keys: keys.into() };
+    assert_eq!(Scope::picked(&spread, &listed(&filtered, &spread)), Err(Problem::PicksLoading));
+    assert!(spread.retain(&compare::rows(&filtered)));
+    let left = Scope::Commits([atlas.guide.clone(), atlas.metres.clone()].into());
+    assert_eq!(Scope::picked(&spread, &listed(&filtered, &spread)), Ok(left));
 }
 
 #[test]
@@ -474,6 +541,17 @@ fn uncommitted_changes_and_unlisted_picks_are_refused_with_a_reason() {
         assert_eq!(both.remedy(&problem), Some(Remedy::ChooseCommits));
         assert!(problem.text().contains("pick"), "{}", problem.text());
     }
+    assert!(Problem::PicksLoading.text().contains("a filter may be hiding them"));
+}
+
+#[test]
+fn a_very_large_selection_is_put_in_order() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let mut ids = vec![atlas.guide.clone(); 30_000];
+    ids.push(atlas.metres.clone());
+    let ordered = sheet.local.in_order(&ids).unwrap();
+    assert_eq!((ordered.len(), &ordered[0], &ordered[1]), (ids.len(), &atlas.metres, &atlas.guide));
 }
 
 #[test]
@@ -825,7 +903,15 @@ fn a_partial_clone_reads_what_it_holds_without_its_attributes_or_trees() {
     assert_eq!(text, git_patch(&sheet, &assets, &shorter, &[]));
     assert!(read.notes.is_empty());
 
+    let guide = Path::new("docs/guide.md");
+    let absent = |name: &str| Err(Problem::Missing { oid: atlas.id(&format!("{shorter}{name}")).unwrap(), partial: true });
+    let rooted = Local::of(&opened(&clone("rooted", "--filter=tree:1")).unwrap());
+    assert_eq!(rooted.file(&shorter, guide), absent(":docs"));
     let bare_history = Local::of(&opened(&clone("treeless", "--filter=tree:0")).unwrap());
+    assert_eq!(bare_history.file(&shorter, guide), absent("^{tree}"));
+    let unknown = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(bare_history.file(unknown, guide), Err(Problem::Missing { oid: unknown.into(), partial: true }));
+    assert_eq!(sheet.local.file(unknown, guide), Err(Problem::Missing { oid: unknown.into(), partial: false }));
     assert_eq!(bare_history.message(&shorter).unwrap().subject, "Shorten the guide");
     let refused = bare_history.resolve(&Scope::Commit(shorter), None).unwrap_err();
     assert!(matches!(refused, Problem::Missing { partial: true, .. }), "{refused:?}");
@@ -846,4 +932,161 @@ fn a_shallow_clone_says_where_its_history_stops() {
     let apart = local.resolve(&branch(atlas::FEATURE), Some(OsStr::new("refs/remotes/origin/main"))).unwrap_err();
     assert!(matches!(apart, Problem::Unrelated { shallow: true, .. }));
     assert!(apart.text().contains("only recent history"), "{}", apart.text());
+}
+
+#[test]
+fn a_shallow_clone_says_when_a_list_may_be_wrong() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let step = |parents: &[&str], name: &str| atlas.commit(70, parents, &[Edit::write(name, "kept\n")], &format!("Keep {name}")).unwrap();
+    let mut line = vec![step(&[], "m0")];
+    for at in 1..10 {
+        line.push(step(&[&line[at - 1]], &format!("m{at}")));
+    }
+    let chain = |from: &str, names: &[&str]| names.iter().fold(vec![from.to_owned()], |mut made, name| {
+        made.push(step(&[&made[made.len() - 1]], name));
+        made
+    });
+    let mut scenes = Vec::new();
+
+    let early = chain(&line[0], &["f0", "f1", "f2"]);
+    let merge = step(&[&early[3], &line[1]], "f2");
+    let tip = step(&[&merge], "f9");
+    scenes.push(("missing", 3, &line[1], tip.clone(), vec![early[3].clone(), merge, tip], true));
+
+    let one = step(&[&line[1]], "f1");
+    let merge = step(&[&one, &line[5]], "f1");
+    let tip = step(&[&merge], "f2");
+    scenes.push(("extra", 4, &line[5], tip.clone(), vec![line[1].clone(), one.clone(), merge, tip], true));
+
+    let merge = step(&[&one, &line[9]], "f1");
+    scenes.push(("unseen", 5, &line[9], merge.clone(), vec![line[0].clone(), line[1].clone(), one, merge], true));
+
+    let plain = chain(&line[8], &["p1", "p2"]);
+    scenes.push(("sound", 4, &line[9], plain[2].clone(), plain[1..].to_vec(), false));
+
+    let source = format!("file://{}", atlas.root.display());
+    for (name, depth, base, tip, shown, cut) in scenes {
+        atlas.branch("shallow/base", base).unwrap();
+        atlas.branch("shallow/topic", &tip).unwrap();
+        let truth = sheet.lines(&["rev-list", &tip, "--not", base]);
+        assert_eq!(truth.iter().collect::<BTreeSet<_>>() != shown.iter().collect(), cut, "{name}");
+        let root = sheet.dir.path().join(name);
+        sheet.git(&["clone", "-q", "--no-checkout", "--no-single-branch", &format!("--depth={depth}"), &source, root.to_str().unwrap()]);
+        let edges = fs::read_to_string(root.join(".git/shallow")).unwrap();
+        if name == "unseen" {
+            assert!(shown.iter().all(|oid| !edges.contains(oid.as_str())));
+        }
+        let local = Local::of(&opened(&root).unwrap());
+        let read = local.resolve(&Scope::pushed("origin/topic", base, &tip).unwrap(), None).unwrap();
+        assert_eq!(read.commits.iter().collect::<BTreeSet<_>>(), shown.iter().collect(), "{name}");
+        let noted = read.notes.iter().filter(|note| matches!(note, Note::HistoryCut(_))).count();
+        assert_eq!(noted, usize::from(cut), "{name}: {:?}", read.notes);
+        private_command(&root).unwrap().args(["branch", "-q", "topic", &tip]).status().unwrap();
+        let read = local.resolve(&against("topic", "refs/remotes/origin/shallow/base"), None).unwrap();
+        assert_eq!(read.notes.contains(&Note::HistoryCut("origin/shallow/base".into())), cut, "{name}: {:?}", read.notes);
+    }
+
+    let side = chain(&line[7], &["s1", "s2", "s3", "s4", "s5"]);
+    let old = step(&[&side[5], &line[8]], "s5");
+    atlas.branch("shallow/base", &line[8]).unwrap();
+    atlas.branch("shallow/topic", &old).unwrap();
+    let root = sheet.dir.path().join("count");
+    sheet.git(&["clone", "-q", "--no-checkout", "--no-single-branch", "--depth=4", &source, root.to_str().unwrap()]);
+    let pushed = Scope::pushed("origin/topic", &old, &line[8]).unwrap();
+    assert_eq!(sheet.read(&pushed).notes, [Note::Replaced(6)]);
+    let read = Local::of(&opened(&root).unwrap()).resolve(&pushed, None).unwrap();
+    let cut = Note::HistoryCut(old[..7].to_owned());
+    assert!(cut.text().contains("only part of the history"), "{}", cut.text());
+    assert_eq!((read.empty(), read.notes), (Some(Empty::Commits), vec![Note::Replaced(4), cut]));
+}
+
+#[test]
+fn a_moved_submodule_is_listed_whatever_the_disk_or_settings_say() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let assets = atlas.assets().unwrap();
+    let moved = atlas.commit(66, &[&assets], &[Edit::module("vendor/projection", &atlas.lines)], "Move the projection").unwrap();
+    let fuller = format!("{}\nFold the sheet along the marked edge.\n", atlas::GUIDE_LABELLED);
+    let edits = [Edit::module("vendor/projection", &atlas.lines), Edit::remove("docs/guide.md"), Edit::write("docs/sheet.md", &fuller)];
+    let both = atlas.commit(67, &[&assets], &edits, "Move the projection and the guide").unwrap();
+    atlas.lose(&atlas.id(&format!("{both}:docs/sheet.md")).unwrap()).unwrap();
+    let check = || {
+        let read = sheet.read(&Scope::Commit(moved.clone()));
+        assert_eq!(shown(&net(&read).files), [("Modified".into(), "vendor/projection".into(), None)]);
+        assert_eq!(read.empty(), None);
+        for file in [None, net(&read).files.first()] {
+            assert!(patch(&sheet, &net(&read).change, file).contains(&format!("+Subproject commit {}", atlas.lines)));
+        }
+        let read = sheet.read(&Scope::Commit(both.clone()));
+        assert_eq!(paths(&net(&read).files), ["docs/guide.md", "docs/sheet.md", "vendor/projection"]);
+        assert_eq!(read.notes, [Note::RenamesUnseen]);
+    };
+    check();
+    let (from, to) = (Rev::Commit(assets.clone()), Rev::Commit(moved.clone()));
+    let compared = || sheet.repo.compared_files(&from, &to, false).unwrap().1.len();
+    assert_eq!(compared(), 1);
+    let entry = "[submodule \"projection\"]\n\tpath = vendor/projection\n\turl = ../projection\n\tignore = all\n";
+    fs::write(atlas.root.join(".gitmodules"), entry).unwrap();
+    assert_eq!(compared(), 0);
+    check();
+    fs::remove_file(atlas.root.join(".gitmodules")).unwrap();
+    sheet.git(&["config", "--local", "diff.ignoreSubmodules", "all"]);
+    assert_eq!(compared(), 0);
+    check();
+}
+
+#[test]
+fn the_patch_of_one_file_holds_no_other_when_a_file_and_a_folder_swap() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let long = "a line of the long survey\n".repeat(60_000);
+    let kept = [
+        Edit::write("layers", "roads\n"),
+        Edit::write("legend/key", "key\n"),
+        Edit::link("latest", "legend"),
+        Edit::write("plan", CONTOUR_LIST),
+        Edit::write("old", SPOT_LIST),
+    ];
+    let before = atlas.commit(68, &[&atlas.guide], &kept, "Keep layers").unwrap();
+    let edits = [
+        Edit::remove("layers"),
+        Edit::write("layers/rivers", "rivers\n"),
+        Edit::write("layers/survey", &long),
+        Edit::remove("legend/key"),
+        Edit::write("legend", "all keys\n"),
+        Edit::write("latest", "plain\n"),
+        Edit::remove("plan"),
+        Edit::write("plan/first", CONTOUR_LIST),
+        Edit::write("plan/second", "second\n"),
+    ];
+    let after = atlas.commit(69, &[&before], &edits, "Swap files and folders").unwrap();
+    let read = sheet.read(&Scope::Commit(after.clone()));
+    let files = &net(&read).files;
+    assert_eq!(shown(files), sheet.listed(&before, &after));
+    assert_eq!(paths(files), ["latest", "layers", "layers/rivers", "layers/survey", "legend", "legend/key", "plan/first", "plan/second"]);
+    let whole = git_patch(&sheet, &before, &after, &[]);
+    let mut sections: Vec<String> = Vec::new();
+    for line in whole.split_inclusive('\n') {
+        match sections.last_mut() {
+            Some(last) if !line.starts_with("diff --git ") || last.starts_with(line) => last.push_str(line),
+            _ => sections.push(line.to_owned()),
+        }
+    }
+    assert_eq!(sections.len(), files.len());
+    assert_eq!(sections[0].matches("diff --git ").count(), 2);
+    for (file, section) in files.iter().zip(&sections) {
+        let alone = sheet.local.patch(&net(&read).change, Some(file), DiffOptions::default()).unwrap();
+        assert_eq!(alone.truncated, file.path == Path::new("layers/survey"), "{}", file.path.display());
+        assert!(if alone.truncated { section.starts_with(&alone.text) } else { *section == alone.text }, "{}", alone.text);
+        assert_eq!(alone.hunks.len(), if alone.truncated { 0 } else { section.matches("\n@@ ").count() });
+    }
+
+    let mixed = [Edit::remove("plan"), Edit::remove("old"), Edit::write("plan/spots", SPOT_LIST)];
+    let after = atlas.commit(70, &[&before], &mixed, "Put the old list in place of the plan").unwrap();
+    let read = sheet.read(&Scope::Commit(after));
+    let gone = &net(&read).files[0];
+    assert_eq!(shown(&net(&read).files), [("Deleted".into(), "plan".into(), None), ("Renamed".into(), "plan/spots".into(), Some("old".into()))]);
+    let text = patch(&sheet, &net(&read).change, Some(gone));
+    assert!(text.contains("deleted file mode") && text.matches("diff --git ").count() == 1, "{text}");
 }

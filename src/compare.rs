@@ -300,9 +300,8 @@ impl Repository {
     ) -> Result<(String, Vec<ChangedFile>), String> {
         let (from, to) = self.compared_ends(from, to, since_fork)?;
         let output = checked(
-            self.read_command()
+            self.diff_command()
                 .args([
-                    "diff",
                     "--name-status",
                     "--find-renames",
                     "--no-color",
@@ -329,9 +328,8 @@ impl Repository {
             validate_path(path)?;
         }
         let (from, to) = self.compared_ends(from, to, since_fork)?;
-        let mut command = self.read_command();
+        let mut command = self.diff_command();
         command
-            .arg("diff")
             .args(patch_options(true, options))
             .arg(&from)
             .args(to.as_ref())

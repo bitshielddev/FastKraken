@@ -201,15 +201,15 @@ impl Edit {
         Self { path: path.into(), to: Entry::Program(contents.into()) }
     }
 
-    fn link(path: &str, target: &str) -> Self {
+    pub(crate) fn link(path: &str, target: &str) -> Self {
         Self { path: path.into(), to: Entry::Link(target.into()) }
     }
 
-    fn module(path: &str, commit: &str) -> Self {
+    pub(crate) fn module(path: &str, commit: &str) -> Self {
         Self { path: path.into(), to: Entry::Module(commit.to_owned()) }
     }
 
-    fn remove(path: &str) -> Self {
+    pub(crate) fn remove(path: &str) -> Self {
         Self { path: path.into(), to: Entry::Gone }
     }
 }
