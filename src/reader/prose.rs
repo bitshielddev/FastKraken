@@ -645,6 +645,20 @@ pub(crate) fn press<T: Desk>(app: &mut T, event: &MouseDownEvent, window: &mut W
     app.dispatch(view::Action::Text(press), window, cx);
 }
 
+pub(crate) fn overrun(ui: &Ui, window: &Window) -> Option<String> {
+    let open = ui.reader.open.as_ref()?;
+    let (prose, galley) = (open.prose()?, &open.text.galley);
+    let press = Press::new(window, &super::face(ui), galley.scale());
+    let units = prose.units.iter().enumerate().filter(|(_, unit)| !matches!(unit.role, Role::Code | Role::Raw));
+    let columns = units.filter_map(|(index, unit)| Some((unit, galley.laid(unit.piece)?.columns.get(index - prose.pieces[unit.piece].units.start)?)));
+    let mut rows = columns.flat_map(|(unit, column)| (0..column.rows()).map(move |row| (unit, column, column.range(&unit.words.text, row))));
+    rows.find_map(|(unit, column, range)| {
+        let range = range.start..range.start + unit.words.text[range].trim_end().len();
+        let width = f32::from(press.line(&unit.words, unit.role, range.clone(), None).width);
+        (width > column.width + 2.).then(|| format!("{:?} is {width} wide in a column of {}", &unit.words.text[range], column.width))
+    })
+}
+
 pub(crate) fn point_of(ui: &Ui, window: &Window, unit: usize, at: usize) -> Option<Point<Pixels>> {
     let open = ui.reader.open.as_ref()?;
     let (prose, galley) = (open.prose()?, &open.text.galley);

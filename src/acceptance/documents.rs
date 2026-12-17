@@ -9,6 +9,9 @@ use crate::{
 use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point};
 
 const BOOK: &str = "docs/handbook.md";
+const SCRIPTS: &str = "docs/scripts.md";
+const HEBREW: &str = "הקו מחבר מקומות באותו גובה ואינו חוצה קו אחר";
+const FOLDER: &str = "This link leads to a folder";
 const PLACE: &str = "The file this link leads to is not in this revision";
 const REFUSED: &str = "This link cannot be followed";
 const WEB: &str = "This link leads to a web page";
@@ -33,6 +36,25 @@ fn handbook(said: &[(usize, &str)]) -> String {
         text += &format!("\n## Section {section}\n\nLeg {section} of the walk is {words}. Keep to the path, watch the weather, and count every gate you pass on the way up.\n");
     }
     text
+}
+
+fn hebrew() -> String {
+    format!("{0}, {0} MAP_STEP {0}. {0}; {0} 412 {0}, {0}.", HEBREW)
+}
+
+fn scripts() -> String {
+    let cells = |cell: &dyn Fn(usize) -> String| (1..=14).map(|column| format!("| {} ", cell(column))).collect::<String>() + "|\n";
+    let mut text = format!("# Scripts\n\n{}\n\n- {}\n\n", hebrew(), hebrew());
+    text += "So they\u{2019}re \u{201c}level\u{201d}; (as drawn); and \u{201c}closed\u{201d}! ".repeat(12).trim_end();
+    text += &format!("\n\n{}{}{}", cells(&|column| format!("Column {column}")), cells(&|_| "---".into()), cells(&|column| format!("TILE_SETTING_{column}")));
+    text += "\n| Row | Note |\n| --- | --- |\n";
+    text += &(1..=300).map(|row| format!("| r{row} | stone {row} |\n")).collect::<String>();
+    text
+}
+
+fn notes() -> String {
+    let legs: String = (1..=60).map(|leg| format!("Old leg {leg}.\n\n")).collect();
+    format!("# Old notes\n\n{legs}## Last words\n\n{legs}")
 }
 
 fn gates() -> String {
@@ -100,10 +122,10 @@ impl Replay<'_> {
         self.start("RDR06");
         let atlas = self.atlas(dir, "documents", Remote::Plain).await?;
         let legend = "# Legend\n\nEvery symbol.\n\n## Water\n\nBlue is water. Back to the [handbook](handbook.md).\n";
-        let first = [Edit::write(BOOK, handbook(&[])), Edit::write("docs/legend.md", legend), Edit::write("docs/old.md", "# Old notes\n\nKept for later.\n")];
+        let first = [Edit::write(BOOK, handbook(&[])), Edit::write("docs/legend.md", legend), Edit::write("docs/old.md", notes())];
         let base = atlas.commit(70, &[&atlas.lines], &first, "Write the handbook")?;
         let edited = handbook(&[(5, "steeper than it looks"), (45, "closed in winter")]);
-        let tip = atlas.commit(71, &[&base], &[Edit::write(BOOK, &edited), Edit::remove("docs/old.md")], "Correct two legs")?;
+        let tip = atlas.commit(71, &[&base], &[Edit::write(BOOK, &edited), Edit::write(SCRIPTS, scripts()), Edit::remove("docs/old.md")], "Correct two legs")?;
         atlas.branch("docs/handbook", &tip)?;
         self.tip_listed("docs/handbook", &tip).await?;
         fs::write(atlas.root.join("docs/legend.md"), "# On disk only\n")?;
@@ -123,6 +145,7 @@ impl Replay<'_> {
         self.find_in_the_preview().await?;
         self.follow_links(&atlas, &tip, &base).await?;
         self.resize_the_preview().await?;
+        self.read_other_scripts_and_tables(&tip).await?;
         self.nothing_sent_since(mark, pages + 1)?;
         same("The repository after reading a document", &kept(&atlas)?, &before)?;
         self.keep_the_passage(&atlas, &tip, &edited).await?;
@@ -267,6 +290,7 @@ impl Replay<'_> {
         self.landed("the top before following links").await?;
         self.link_says("old.md", "The file this link leads to is deleted here", &["Read it as it was"]).await?;
         self.link_says("gone.md", PLACE, &[]).await?;
+        self.link_says("../docs", FOLDER, &[]).await?;
         self.link_says("pictures", PLACE, &[]).await?;
         self.link_says("../../outside.md", REFUSED, &[]).await?;
         self.link_says("file:///etc/hosts", REFUSED, &[]).await?;
@@ -291,6 +315,7 @@ impl Replay<'_> {
         self.until("the link let go", |tab| tab.ui.reader.link().is_none() && tab.ui.reader.open()).await?;
         self.key("home")?;
         self.landed("the top before choosing a link").await?;
+        self.key("left")?;
         self.key("n")?;
         let link = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.link())?;
         same("The first link", &link, &Some("legend.md#water".to_owned()))?;
@@ -343,8 +368,76 @@ impl Replay<'_> {
         self.take_notice("The file this link leads to is deleted here", "Read it as it was")?;
         self.landed("the deleted notes").await?;
         same("The deleted notes", &(self.view_read()?, self.page_text()?), &(Some(View::Preview), atlas.git(&["show", &format!("{base}:docs/old.md")])?))?;
+        let held = |line: usize| notes().lines().nth(line - 1).unwrap_or_default().to_owned();
+        for (link, text) in [("#L41", held(41)), ("#last-words", "Last words".to_owned())] {
+            self.read_action(Read::Follow(link.into()))?;
+            self.landed("a place in the deleted notes").await?;
+            let unit = self.unit(&text)?;
+            let seen = self.tab.read_with(self.cx, |tab, _| crate::reader::in_view(&tab.ui, unit, 0))?;
+            same(&format!("Whether {link} shows {text:?}"), &seen, &true)?;
+        }
+        self.read_action(Read::Follow("#last-words".into()))?;
+        self.key("p")?;
+        self.landed("the source of the deleted notes").await?;
+        let row = notes().lines().position(|line| line == "## Last words").ok_or("The notes have no last words")?;
+        let seen = self.tab.read_with(self.cx, |tab, _| crate::reader::in_view(&tab.ui, row, 0))?;
+        same("The heading in the source of the deleted notes", &(self.view_read()?, seen), &(Some(View::File), true))?;
+        self.read_action(Read::File(SCRIPTS.into()))?;
+        self.landed("another document opened from the source").await?;
+        same("The view of the next document after Source", &(self.chosen_file()?, self.view_read()?), &(Some(SCRIPTS.to_owned()), Some(View::File)))?;
+        self.key("p")?;
         self.read_action(Read::File(BOOK.into()))?;
-        self.landed("the handbook chosen again").await
+        self.landed("the handbook chosen again").await?;
+        same("The view of the next document after Preview", &self.view_read()?, &Some(View::Preview))
+    }
+
+    fn overrun(&mut self) -> Result<Option<String>> {
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        Ok(self.tab.update(self.cx, |tab, window, _| crate::reader::overrun(&tab.ui, window))?)
+    }
+
+    async fn read_other_scripts_and_tables(&mut self, tip: &str) -> Result<()> {
+        self.read_action(Read::File(SCRIPTS.into()))?;
+        self.landed("the page of other scripts").await?;
+        self.key("home")?;
+        self.landed("the top of the page of other scripts").await?;
+        same("A line wider than its column", &self.overrun()?, &None)?;
+        let text = hebrew();
+        let unit = self.unit(HEBREW)?;
+        let letter = |nth: usize| text.char_indices().nth(nth).map_or(text.len(), |(at, _)| at);
+        for (from, to) in [(letter(3), letter(130)), (0, text.len()), (letter(130), letter(137)), (letter(48), letter(100))] {
+            let (start, end) = (self.point(unit, from)?, self.point(unit, to)?);
+            self.press_prose(start, 1)?;
+            self.drag(end)?;
+            self.action(Action::Text(diff_select::Action::Release))?;
+            same("Hebrew text dragged over", &self.copied_by("the Hebrew text dragged over", "cmd-c").await?, &text[from..to].to_owned())?;
+        }
+
+        let (unit, width) = (self.unit("TILE_SETTING_14")?, 1180.);
+        self.tab.update(self.cx, |tab, _, _| crate::reader::reveal(&mut tab.ui, unit, 0..4))?;
+        self.landed("the last column of a wide table").await?;
+        let at = self.point(unit, 6)?;
+        if !(0. ..width).contains(&f32::from(at.x)) {
+            return Err(format!("The last column of a wide table is drawn at {}", at.x).into());
+        }
+        self.press_prose(at, 2)?;
+        self.action(Action::Text(diff_select::Action::Release))?;
+        same("A name in the last column", &self.copied_by("a name in the last column", "cmd-c").await?, &"TILE_SETTING_14".to_owned())?;
+
+        self.read_action(Read::Follow("#L250".into()))?;
+        self.landed("a row of a long table").await?;
+        let before = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?.ok_or("No row is being read")?;
+        self.read_action(Read::Commit(tip.to_owned()))?;
+        self.landed("a commit chosen while a table is read").await?;
+        self.read_action(Read::Together)?;
+        self.landed("the table after that commit").await?;
+        let after = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?.ok_or("The row was lost")?;
+        same("The row read after a commit", &after.0, &before.0)?;
+        if (after.1 - before.1).abs() > 1. {
+            return Err(format!("The row moved from {} to {} down the window", before.1, after.1).into());
+        }
+        self.read_action(Read::File(BOOK.into()))?;
+        self.landed("the handbook after the tables").await
     }
 
     async fn resize_the_preview(&mut self) -> Result<()> {

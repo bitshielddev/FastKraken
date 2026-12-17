@@ -31,7 +31,7 @@ pub(crate) use commands::{COMMANDS, commit_button, commit_offer, picked_button, 
 pub(crate) use local::{Change, Group, Local, Message};
 pub(crate) use look::{Choice, Look};
 pub(crate) use page::View;
-pub(crate) use prose::{dragged, point_of, press, rolled};
+pub(crate) use prose::{dragged, overrun, point_of, press, rolled};
 pub(crate) use push::{offer, told};
 pub(crate) use scope::{Base, Empty, Note, Problem, Remedy, Resolved, Scope};
 pub(crate) use screen::{render, toolbar};
