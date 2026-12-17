@@ -2111,7 +2111,9 @@ impl Render for Tab {
         perf::schedule(self, window, cx);
         notice::schedule(self, cx);
         image_diff::settle(self, window, cx);
-        view::render(self, window, cx)
+        let drawn = view::render(self, window, cx).into_any_element();
+        reader::watch(self, cx);
+        drawn
     }
 }
 

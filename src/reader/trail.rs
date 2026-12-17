@@ -62,7 +62,7 @@ impl Kept {
 }
 
 pub(super) fn aim(reader: &State) -> Aim {
-    Aim { link: reader.open.as_ref().and_then(|open| open.text.link), ..steer::kept(reader).into() }
+    Aim { link: reader.open.as_ref().and_then(|open| open.text.link), ..steer::promised(reader).into() }
 }
 
 pub(super) fn kept(reader: &State) -> Option<Kept> {

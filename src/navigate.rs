@@ -163,7 +163,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         return;
     }
     let ui = &tab.ui;
-    if ui.dialog_open() || ui.help.open() {
+    if ui.dialog_open() {
+        return;
+    }
+    if ui.help.open() {
+        crate::help::key(tab, action, cx);
         return;
     }
     if ui.preferences.open() {

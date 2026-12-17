@@ -1,12 +1,13 @@
 use crate::{
     Tab, kit,
     commands::{self, Group},
+    navigate::Action as Key,
     notice::Notice,
     theme::*,
     view::{self, CommitInput, Desk, Tone, Ui},
 };
 use gpui::{
-    Context, Entity, Focusable, FontWeight, ScrollHandle, UniformListScrollHandle, Window, div, prelude::*, rgb,
+    Context, Entity, Focusable, FontWeight, Pixels, ScrollHandle, UniformListScrollHandle, Window, div, point, prelude::*, rgb,
     uniform_list,
 };
 use crate::theme::px;
@@ -89,6 +90,10 @@ impl State {
 
     pub(crate) fn sheet(&self) -> Option<Sheet> {
         self.sheet
+    }
+
+    pub(crate) fn place(&self) -> (f32, f32) {
+        (-f32::from(self.page.offset().y), f32::from(self.page.max_offset().height))
     }
 }
 
@@ -323,9 +328,53 @@ fn about<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
 const LIST_HEIGHT: f32 = 380.;
 const READER_HEIGHT: f32 = 460.;
 
+const READER_STEP: f32 = 48.;
+
+const READER_COMMANDS: &[(&str, &str)] = &[
+    ("view.previous-change", "Previous change in the file"),
+    ("view.next-change", "Next change in the file"),
+    ("repo.find", "Find words on the page"),
+    ("view.find-next", "Next match"),
+    ("view.find-previous", "Previous match"),
+];
+
+const READER_MOVES: &[(&str, &str)] = &[
+    ("enter", "Follow the chosen link, show or hide a file's changes in a chapter, or go from a list to the text"),
+    ("up", "Up a few lines, or to the row above in a list"),
+    ("down", "Down a few lines, or to the row below in a list"),
+    ("left", "From the text to the lists, or the previous file or chapter when no list is shown"),
+    ("right", "From the lists to the text, or the next file or chapter when no list is shown"),
+    ("space", "Down a page"),
+    ("shift-space", "Up a page"),
+    ("home", "The top of the page"),
+    ("end", "The end of the page"),
+    ("escape", "Close what is open, go back after a link or leave Focus, and then close Reader"),
+];
+
 pub(crate) fn reader_keys(ui: &Ui) -> Vec<Listed> {
-    let listed = listing(ui).into_iter();
-    listed.filter(|item| item.section == heading(Group::Reader) || (item.title.contains("in Reader") && item.section != "Text fields")).collect()
+    let section = heading(Group::Reader);
+    let named = |(keys, title): (&str, &str)| Listed { section, keys: commands::keys(keys), title: title.to_owned() };
+    let elsewhere = READER_COMMANDS.iter().filter_map(|(id, title)| Some((commands::find(id)?.shortcut?, *title)));
+    let own = listing(ui).into_iter().filter(|item| item.section == section);
+    own.chain(elsewhere.chain(READER_MOVES.iter().copied()).map(named)).collect()
+}
+
+pub(crate) fn key(tab: &mut Tab, action: Key, cx: &mut Context<Tab>) {
+    if tab.ui.help.sheet != Some(Sheet::Reader) {
+        return;
+    }
+    let page = &tab.ui.help.page;
+    let (offset, most) = (page.offset(), page.max_offset().height);
+    let screen = page.bounds().size.height - px(READER_STEP);
+    let y = match action {
+        Key::Step(by) => offset.y - px(READER_STEP) * by as f32,
+        Key::Page(by) => offset.y - screen * by as f32,
+        Key::Home | Key::First => Pixels::ZERO,
+        Key::End | Key::Last => -most,
+        _ => return,
+    };
+    page.set_offset(point(offset.x, y.clamp(-most, Pixels::ZERO)));
+    cx.notify();
 }
 
 fn reader<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {

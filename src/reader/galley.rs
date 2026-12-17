@@ -1,5 +1,5 @@
 use super::{
-    article::{Align, Words},
+    article::{Align, Passage, Words},
     flow::hung,
     pieces::{Form, Inset, Piece, Prose, Role},
 };
@@ -30,9 +30,14 @@ pub(super) struct Scale {
     pub(super) measure: f32,
     pub(super) wide: f32,
     pub(super) zoom: f32,
+    pub(super) numbers: bool,
 }
 
 impl Scale {
+    pub(super) fn digits(&self, passage: &Passage) -> usize {
+        if self.numbers { passage.digits() } else { 0 }
+    }
+
     pub(super) fn size(&self, role: Role) -> f32 {
         self.body
             * match role {
@@ -344,7 +349,7 @@ impl Galley {
             (Form::Code, Some(unit)) => verbatim(&unit.words, unit.role, (left, 0., scale.pad()), &scale),
             (Form::Fixed, Some(unit)) => verbatim(&unit.words, unit.role, (left, 0., 0.), &scale),
             (Form::Excerpt, Some(unit)) => {
-                let digits = prose.passages.get(&piece.units.start).map_or(1, |passage| passage.digits());
+                let digits = prose.passages.get(&piece.units.start).map_or(1, |passage| scale.digits(passage));
                 verbatim(&unit.words, unit.role, (left, (digits + SIGN + 1) as f32 * scale.cell, scale.pad()), &scale)
             }
             (Form::Text | Form::Lines, Some(unit)) => {

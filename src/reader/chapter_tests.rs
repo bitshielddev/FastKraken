@@ -9,7 +9,7 @@ use super::{
     places::{self, Place, Side},
     progress::{self, Progress},
     scope::Net,
-    state::{List, Open},
+    state::{Leaf, List, Open},
     steer::Landing,
     trail::{Aim, Kept, LONGEST, Mode, Stop},
     *,
@@ -132,6 +132,37 @@ fn a_message_keeps_its_lines_indents_and_blanks_and_is_never_read_as_markdown() 
     assert_eq!((message(&bare.prose), texts(&bare.prose, Role::Heading(1))), (String::new(), vec!["Only a subject"]));
     assert_eq!(bare.prose.units.len(), 3);
     assert_eq!(texts(&bare.prose, Role::Label), ["This commit changes no files"]);
+}
+
+#[test]
+fn lines_straight_after_the_first_one_stay_lines() {
+    let book = Book::new();
+    let body = "- store metres\n- keep the old field:\n\n    height: 12\n\nLast.";
+    let chapter = book.said(&format!("Convert the heights\n{body}"));
+    assert_eq!(texts(&chapter.prose, Role::Heading(1)), ["Convert the heights"]);
+    assert_eq!(message(&chapter.prose), body);
+    assert_eq!(chapter.whole(), format!("Convert the heights\n{body}"));
+}
+
+#[test]
+fn code_and_columns_in_a_message_keep_their_alignment() {
+    let table = "  state      before   after\n  contours   off      100 m";
+    let list = "-  one thing\n-  another thing\n2.  a third.  And more.\n3.  a fourth.  And more.";
+    let body = format!(
+        "{table}\n\nTyped like this.  Two spaces follow.\nAnd here.  Again.\n\n{list}\n\nAs in:\n```rust\nlet step = 10;\n\nlet wide = 20;\n```\nand so on.\n\n~~~ never closed\nstill words"
+    );
+    let found = chapter::paragraphs(&body);
+    let fixed: Vec<&str> = found.iter().filter(|part| part.fixed).map(|part| part.text.as_str()).collect();
+    assert_eq!(fixed, [table, "```rust\nlet step = 10;", "let wide = 20;\n```"]);
+    let mut joined = String::new();
+    for part in &found {
+        joined += &"\n".repeat(if joined.is_empty() { 0 } else { part.blanks as usize + 1 });
+        joined += &part.text;
+        assert_eq!(body.split('\n').nth(part.line as usize), part.text.split('\n').next());
+    }
+    assert_eq!(joined, body);
+    let book = Book::new();
+    assert_eq!(message(&book.said(&format!("Add a table\n\n{body}")).prose), body);
 }
 
 #[test]
@@ -368,6 +399,31 @@ fn places_saved_by_two_windows_are_joined() {
     let both = progress::merged(&ours, &theirs);
     let named: Vec<(String, i64)> = both.as_array().unwrap().iter().map(|held| (text_of(&held["worktree"]), held["noted"].as_i64().unwrap())).collect();
     assert_eq!(named, [("/maps/two".to_owned(), 8), ("/maps/one".to_owned(), 7), ("/maps/three".to_owned(), 6)]);
+}
+
+#[test]
+fn a_place_dated_ahead_of_the_clock_gives_way_to_the_next_one() {
+    let now = crate::view::now();
+    let ahead = now + 30 * 24 * 60 * 60;
+    let read = kept(vec![saved("/maps/one", 1, ahead)]);
+    assert!((now..=now + 60).contains(&read[0]["noted"].as_i64().unwrap()));
+    let mut ours = saved("/maps/one", 1, now - 30);
+    ours["chapter"] = json!("cd34");
+    let both = progress::merged(&json!([ours.clone()]), &json!([saved("/maps/one", 1, ahead), saved("/maps/two", 1, ahead)]));
+    assert_eq!(both.as_array().unwrap().iter().map(|held| text_of(&held["worktree"])).collect::<Vec<_>>(), ["/maps/one", "/maps/two"]);
+    assert_eq!((&both[0]["chapter"], &both[0]["noted"]), (&json!("cd34"), &ours["noted"]));
+}
+
+#[test]
+fn files_whose_names_differ_in_any_byte_are_ticked_apart() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let mut open = open(&["one"]);
+    let named = |name: &[u8]| ChangedFile { path: OsStr::from_bytes(name).into(), status: "Modified", from: None, submodule: None };
+    let files = vec![named(b"caf\xe8.txt"), named(b"caf\xe9.txt")];
+    (open.at, open.file) = (At::Commit("one".into()), Some(files[0].path.clone()));
+    open.leaf = Some(Leaf { change: Change { from: "a".into(), to: "b".into() }, files, notes: Vec::new() });
+    open.note_file();
+    assert_eq!([0, 1].map(|index| open.seen_file(index)), [true, false]);
 }
 
 fn text_of(bytes: &Value) -> String {

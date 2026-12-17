@@ -164,7 +164,7 @@ pub(super) fn chosen_link(open: &Open) -> Option<To> {
 pub(super) fn copy_section(tab: &mut Tab, piece: Option<usize>, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_ref() else { return };
     if let Some(chapter) = open.chapter() {
-        view::copy(chapter.whole(), cx);
+        view::copy(chapter.whole().to_owned(), cx);
         tab.ui.notices.show(Notice::copied("message"));
         return;
     }

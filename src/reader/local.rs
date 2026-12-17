@@ -39,6 +39,7 @@ pub(crate) struct Group {
 pub(crate) struct Message {
     pub(crate) subject: String,
     pub(crate) body: String,
+    pub(crate) raw: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,9 +52,9 @@ pub(crate) enum Found {
 impl Message {
     fn parse(raw: &str) -> Self {
         let mut lines = raw.lines().skip_while(|line| line.trim().is_empty());
-        let subject = lines.by_ref().take_while(|line| !line.trim().is_empty()).map(str::trim).collect::<Vec<_>>().join(" ");
+        let subject = lines.next().unwrap_or_default().trim().to_owned();
         let body = lines.skip_while(|line| line.trim().is_empty()).collect::<Vec<_>>().join("\n");
-        Self { subject, body: body.trim_end().to_owned() }
+        Self { subject, body: body.trim_end().to_owned(), raw: raw.trim_end().to_owned() }
     }
 }
 

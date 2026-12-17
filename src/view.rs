@@ -1335,6 +1335,8 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("pagedown", MovePageDown, lists),
         KeyBinding::new("space", MovePageDown, Some("Reader && !CommitField")),
         KeyBinding::new("shift-space", MovePageUp, Some("Reader && !CommitField")),
+        KeyBinding::new("space", MovePageDown, Some("ReaderHelp")),
+        KeyBinding::new("shift-space", MovePageUp, Some("ReaderHelp")),
         KeyBinding::new("home", MoveHome, lists),
         KeyBinding::new("end", MoveEnd, lists),
         KeyBinding::new("cmd-up", MoveFirst, lists),
@@ -3353,6 +3355,8 @@ pub fn render<T: Desk>(
         .track_focus(&ui.focus)
         .key_context(if crate::reader::showing(ui) {
             if crate::reader::text_shown(ui) { "Desk Reader DiffText" } else { "Desk Reader" }
+        } else if ui.help.sheet() == Some(crate::help::Sheet::Reader) {
+            "Desk ReaderHelp"
         } else if crate::diff_select::focused(ui) {
             "Desk DiffText"
         } else if crate::rebase_editor::keyed(ui) {

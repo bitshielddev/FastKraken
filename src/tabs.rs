@@ -424,7 +424,11 @@ pub(crate) fn strip(cx: &App) -> Option<&Strip> {
 
 pub(crate) fn remember_reading(cx: &mut App) {
     let Some(desk) = strip(cx).and_then(|strip| strip.desk.as_ref()).and_then(|(_, desk)| desk.upgrade()) else { return };
-    for tab in desk.read(cx).tabs.clone() {
+    keep_places(&desk.read(cx).tabs.clone(), cx);
+}
+
+fn keep_places(tabs: &[Entity<Tab>], cx: &mut App) {
+    for tab in tabs {
         tab.update(cx, crate::reader::remember);
     }
 }
@@ -758,6 +762,7 @@ impl Workspace {
         cx.observe_window_appearance(window, |_, window, cx| crate::appearance::system_changed(window.appearance(), cx))
             .detach();
         cx.observe_window_activation(window, |_, window, cx| activation_changed(window.is_window_active(), cx)).detach();
+        cx.on_release(|desk, cx| keep_places(&desk.tabs, cx)).detach();
         if bench.is_none() {
             crate::updates::arm(cx);
         }

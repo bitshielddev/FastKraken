@@ -100,12 +100,57 @@ pub(super) struct Written {
     pub(super) text: String,
 }
 
+fn spread(line: &str) -> bool {
+    let text = line.trim();
+    let text = match text.split_once(' ') {
+        Some(("-" | "*" | "+" | "•", rest)) => rest.trim_start(),
+        Some((first, rest)) if first.strip_suffix(['.', ')']).is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit())) => rest.trim_start(),
+        _ => text,
+    };
+    let after_a_sentence = |at: usize| text[..at].ends_with(['.', '!', '?', ':', ';', ',']) && !text[at..].starts_with("   ");
+    text.match_indices("  ").any(|(at, _)| !after_a_sentence(at))
+}
+
 fn columned(lines: &[&str]) -> bool {
-    lines.iter().all(|line| line.starts_with("    ") || line.starts_with('\t')) || lines.iter().any(|line| line.contains('\t'))
+    let indented = lines.iter().all(|line| line.starts_with("    ") || line.starts_with('\t'));
+    indented || lines.iter().any(|line| line.contains('\t')) || lines.iter().filter(|line| spread(line)).nth(1).is_some()
+}
+
+fn rail(line: &str) -> Option<(char, usize, &str)> {
+    let text = line.trim();
+    let mark = text.chars().next().filter(|mark| ['`', '~'].contains(mark))?;
+    let rest = text.trim_start_matches(mark);
+    let length = text.len() - rest.len();
+    (length >= 3 && (mark == '~' || !rest.contains(mark))).then_some((mark, length, rest))
+}
+
+fn fenced(lines: &[&str]) -> Vec<bool> {
+    let (mut held, mut at) = (vec![false; lines.len()], 0);
+    let mut unclosed = HashMap::new();
+    while at < lines.len() {
+        let (start, opening) = (at, rail(lines[at]));
+        at += 1;
+        let Some((mark, length, _)) = opening else { continue };
+        if unclosed.get(&mark).is_some_and(|known| length >= *known) {
+            continue;
+        }
+        let closing = |line: &&str| rail(line).is_some_and(|(held, count, rest)| held == mark && count >= length && rest.is_empty());
+        match lines[at..].iter().position(closing) {
+            Some(end) => {
+                at += end + 1;
+                held[start..at].fill(true);
+            }
+            None => {
+                unclosed.insert(mark, length);
+            }
+        }
+    }
+    held
 }
 
 pub(super) fn paragraphs(body: &str) -> Vec<Written> {
     let lines: Vec<&str> = body.split('\n').collect();
+    let fences = fenced(&lines);
     let (mut found, mut at, mut blanks) = (Vec::new(), 0, 1);
     while at < lines.len() {
         let length = lines[at..].iter().take_while(|line| !line.trim().is_empty()).count();
@@ -114,16 +159,20 @@ pub(super) fn paragraphs(body: &str) -> Vec<Written> {
             at += 1;
             continue;
         }
-        let (fixed, end) = (columned(&lines[at..at + length]), at + length);
-        while at < end {
-            let mut size = 0;
-            let fits = lines[at..end].iter().take_while(|line| {
-                size += line.len() + 1;
-                size <= CHUNK
-            });
-            let taken = fits.count().max(1);
-            found.push(Written { line: at as u32, blanks, fixed, text: lines[at..at + taken].join("\n") });
-            (at, blanks) = (at + taken, 0);
+        let last = at + length;
+        while at < last {
+            let end = at + fences[at..last].iter().take_while(|held| **held == fences[at]).count();
+            let fixed = fences[at] || columned(&lines[at..end]);
+            while at < end {
+                let mut size = 0;
+                let fits = lines[at..end].iter().take_while(|line| {
+                    size += line.len() + 1;
+                    size <= CHUNK
+                });
+                let taken = fits.count().max(1);
+                found.push(Written { line: at as u32, blanks, fixed, text: lines[at..at + taken].join("\n") });
+                (at, blanks) = (at + taken, 0);
+            }
         }
     }
     found
@@ -180,9 +229,8 @@ impl Chapter {
         self.group.as_ref().map_or(&[], |group| group.files.as_slice())
     }
 
-    pub(super) fn whole(&self) -> String {
-        let written = [self.message.subject.as_str(), self.message.body.as_str()];
-        written.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
+    pub(super) fn whole(&self) -> &str {
+        &self.message.raw
     }
 
     pub(super) fn fold_tip(&self, file: usize) -> String {
@@ -261,7 +309,7 @@ impl Chapter {
             let start = at + LISTED as u32 * ROOM;
             blocks.push(Block::new(start..start + 1, Kind::Aside(Words::plain(&format!("{past} more are listed in Files.")))));
         }
-        self.prose = Prose::compose(&Article::new(blocks, false), &self.whole(), &[]);
+        self.prose = Prose::compose(&Article::new(blocks, false), self.whole(), &[]);
         self.paint();
     }
 

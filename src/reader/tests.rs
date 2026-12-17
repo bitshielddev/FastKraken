@@ -478,11 +478,11 @@ fn a_message_keeps_the_author_s_words_and_layout() {
     let odd = "First half of a subject\nsecond half\n\n\n    indented example\n\tand a tab\n\nLast words.";
     let oid = atlas.commit(60, &[&atlas.guide], &[], odd).unwrap();
     let message = sheet.local.message(&oid).unwrap();
-    assert_eq!(message.subject, sheet.git(&["show", "-s", "--format=%s", &oid]).trim_end());
-    assert_eq!(message.subject, "First half of a subject second half");
-    assert_eq!(message.body, "    indented example\n\tand a tab\n\nLast words.");
+    assert_eq!(message.subject, "First half of a subject");
+    assert_eq!(message.body, "second half\n\n\n    indented example\n\tand a tab\n\nLast words.");
+    assert_eq!(message.raw, sheet.git(&["show", "-s", "--format=%B", &oid]).trim_end());
     let bare = atlas.commit(61, &[&atlas.guide], &[], "Only a subject").unwrap();
-    assert_eq!(sheet.local.message(&bare).unwrap(), Message { subject: "Only a subject".into(), body: String::new() });
+    assert_eq!(sheet.local.message(&bare).unwrap(), Message { subject: "Only a subject".into(), body: String::new(), raw: "Only a subject".into() });
 
     let written = sheet.dir.path().join("message");
     fs::write(&written, b"Caf\xe9 heights\n\nMeasured \xe0 pied.\n").unwrap();
@@ -492,7 +492,8 @@ fn a_message_keeps_the_author_s_words_and_layout() {
     assert!(sheet.git(&["cat-file", "commit", &latin]).contains("\nencoding ISO-8859-1\n"));
     for output in ["ISO-8859-1", "UTF-16"] {
         sheet.git(&["config", "--local", "i18n.logOutputEncoding", output]);
-        assert_eq!(sheet.local.message(&latin).unwrap(), Message { subject: "Café heights".into(), body: "Measured à pied.".into() });
+        let raw = "Café heights\n\nMeasured à pied.".to_owned();
+        assert_eq!(sheet.local.message(&latin).unwrap(), Message { subject: "Café heights".into(), body: "Measured à pied.".into(), raw });
         assert_eq!(sheet.local.commits(std::slice::from_ref(&latin)).unwrap()[0].subject, "Café heights");
     }
 }

@@ -23,12 +23,14 @@ use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const PLACES: usize = 64;
 const HERE: usize = 12;
 const SEEN: usize = 500;
 const FARTHEST: f32 = 20_000.;
+const PAUSE: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Passage {
@@ -98,13 +100,16 @@ impl Passage {
     }
 }
 
+fn hex(name: &OsStr) -> String {
+    name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn aimed(passage: Option<&Passage>) -> Aim {
     passage.map_or(Landing::Top, Passage::landing).into()
 }
 
 impl Scope {
     fn named(&self) -> u64 {
-        let hex = |name: &OsStr| name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         print(&match self {
             Self::Branch { branch, base } => {
                 let base = match base {
@@ -131,7 +136,7 @@ impl Open {
                 ("all", &last.clone().find(|touch| touch.path == path).or_else(|| last.clone().find(|touch| Some(touch.path.as_path()) == from))?.oid)
             }
         };
-        Some(print(&format!("{how} {oid} {}", path.display())))
+        Some(print(&format!("{how} {oid} {}", hex(path.as_os_str()))))
     }
 
     pub(super) fn note_file(&mut self) {
@@ -159,7 +164,8 @@ impl Open {
 
 pub(super) fn of(reader: &State) -> Option<Progress> {
     let open = reader.open.as_ref()?;
-    if open.resolved.is_none() || open.resume.is_some() || open.root.as_os_str().is_empty() {
+    let unread = open.mode == Mode::Files && open.page.is_none() && open.reading;
+    if open.resolved.is_none() || open.resume.is_some() || open.rebased || unread || open.root.as_os_str().is_empty() {
         return None;
     }
     let now = trail::kept(reader)?;
@@ -206,7 +212,9 @@ fn note(progress: Progress, cx: &mut App) {
 }
 
 pub(crate) fn sanitized(mut reading: Vec<Progress>) -> Vec<Progress> {
+    let now = view::now();
     reading.retain(|held| !held.worktree.is_empty());
+    reading.iter_mut().for_each(|held| held.noted = held.noted.min(now));
     reading.sort_by_key(|held| Reverse(held.noted));
     let mut kept: Vec<Progress> = Vec::new();
     for mut held in reading {
@@ -222,7 +230,9 @@ pub(crate) fn sanitized(mut reading: Vec<Progress>) -> Vec<Progress> {
 
 pub(crate) fn merged(ours: &Value, theirs: &Value) -> Value {
     let read = |value: &Value| storage::lenient_list::<_, Progress>(value.clone()).unwrap_or_default();
-    let all = read(ours).into_iter().chain(read(theirs)).collect();
+    let now = view::now();
+    let misdated = |held: Progress| if held.noted > now { Progress { noted: 0, ..held } } else { held };
+    let all = sanitized(read(ours)).into_iter().chain(read(theirs).into_iter().map(misdated)).collect();
     serde_json::to_value(sanitized(all)).unwrap_or_else(|_| ours.clone())
 }
 
@@ -231,6 +241,19 @@ pub(crate) fn remember(tab: &mut Tab, cx: &mut Context<Tab>) {
     for progress in parked.into_iter().chain(of(&tab.ui.reader)) {
         note(progress, cx);
     }
+}
+
+pub(crate) fn watch(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let reader = &mut tab.ui.reader;
+    let Some(rest) = reader.open.as_ref().and_then(|open| open.text.rest()) else { return };
+    if reader.rested.as_ref().is_some_and(|(held, _)| *held == rest) {
+        return;
+    }
+    let saving = cx.spawn(async move |tab, cx| {
+        cx.background_executor().timer(PAUSE).await;
+        let _ = tab.update(cx, remember);
+    });
+    reader.rested = Some((rest, saving));
 }
 
 pub(crate) fn unpark(tab: &mut Tab, cx: &mut Context<Tab>) {

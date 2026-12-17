@@ -30,6 +30,7 @@ use std::{
 };
 
 pub(super) const COLUMN: f32 = 280.;
+pub(super) const TITLES: f32 = 520.;
 pub(super) const SIDE: f32 = 28.;
 pub(super) const BAR: f32 = 44.;
 pub(super) const ABOUT: f32 = 24.;
@@ -83,6 +84,7 @@ impl Landing {
 }
 
 pub(super) type Spot = (Place, f32);
+pub(super) type Rest = (u64, View, i32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Frame {
@@ -182,6 +184,10 @@ impl Reading {
 
     pub(super) fn set_top(&self, top: f32) {
         self.scroll.set_offset(point(Pixels::ZERO, Pixels::from(-top)));
+    }
+
+    pub(super) fn rest(&self) -> Option<Rest> {
+        self.laid.filter(|_| self.landing.is_none()).map(|laid| (laid.serial, laid.view, self.top() as i32))
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -515,6 +521,7 @@ pub(super) fn spot(reader: &State) -> Option<Spot> {
         None => Some(open.lines()?),
     };
     let start = |piece: usize| Some(written?.0.pieces.get(piece)?.lines.start);
+    let changed = |index: usize| Some((*open.page.as_ref()?.changes.get(index)?, (text.sight.height - text.sight.line).max(0.) / 2.));
     match text.landing {
         Some(Landing::Place { place, y, .. } | Landing::Block { place, y, .. }) => return Some((place, y)),
         Some(Landing::Heading(print)) => {
@@ -526,7 +533,9 @@ pub(super) fn spot(reader: &State) -> Option<Spot> {
         Some(Landing::Back { spot, .. }) => return spot,
         Some(Landing::Row { row, .. }) => return Some((places::place_of(doc?, row)?, text.sight.height / 2.)),
         Some(Landing::Top) => return None,
-        Some(Landing::First | Landing::Change(_)) | None => {}
+        Some(Landing::First) => return changed(0),
+        Some(Landing::Change(index)) => return changed(index),
+        None => {}
     }
     let current = text.laid.is_some_and(|laid| laid.serial == text.serial && laid.view == open.shown());
     if !current || (text.top() <= 0. && text.jumped.is_none()) {
@@ -577,6 +586,14 @@ pub(super) fn kept(reader: &State) -> Landing {
         (Some(landing), _) => landing,
         (None, Some(spot)) => anchored(open, spot),
         (None, None) => Landing::Back { top: open.text.top(), spot: None },
+    }
+}
+
+pub(super) fn promised(reader: &State) -> Landing {
+    let landing = kept(reader);
+    match (landing, reader.open.as_ref(), spot(reader)) {
+        (Landing::First | Landing::Change(_) | Landing::Row { .. } | Landing::Heading(_), Some(open), Some(spot)) => anchored(open, spot),
+        _ => landing,
     }
 }
 

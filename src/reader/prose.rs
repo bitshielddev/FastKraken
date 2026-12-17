@@ -41,6 +41,7 @@ pub(super) fn scale(look: &Look, face: &Face, frame: &Frame, margin: f32) -> Sca
         measure: (frame.measure * zoom).min(wide),
         wide,
         zoom,
+        numbers: look.numbers,
     }
 }
 
@@ -388,7 +389,7 @@ impl Sheet<'_> {
 
     fn passage(&self, unit: usize, passage: &Passage, laid: &Laid, top: f32, drawn: &mut Drawn) {
         let (Some(column), scale) = (laid.columns.first(), &self.press.scale) else { return };
-        let digits = passage.digits();
+        let digits = scale.digits(passage);
         for row in column.row_at(self.seen.start - top)..=column.row_at(self.seen.end - top) {
             let (nth, start) = column.line_of(row);
             let Some((kind, number)) = passage.rows.get(nth) else { continue };
@@ -404,7 +405,7 @@ impl Sheet<'_> {
                 Kind::Deleted => "−",
                 _ => " ",
             };
-            let number = number.map(|number| number.to_string()).unwrap_or_default();
+            let number = number.filter(|_| scale.numbers).map(|number| number.to_string()).unwrap_or_default();
             let words = Words::plain(&format!("{number:>digits$} {sign}"));
             let inks = Inks { base: palette().text_3, focus: &[], colours: None };
             let line = self.press.line(&words, Role::Code, 0..words.text.len(), Some(&inks));

@@ -9,7 +9,7 @@ use super::{
     pieces::Prose,
     places::Place,
     progress::{self, Progress},
-    steer::{self, Landing, Reading},
+    steer::{self, Landing, Reading, Rest},
     touches::Touch,
     trail::{self, Aim, Mode, Stop},
 };
@@ -24,7 +24,7 @@ use crate::{
     syntax,
     view::{self, Centre, Desk, Tone, Ui},
 };
-use gpui::{Context, FocusHandle, ScrollStrategy, UniformListScrollHandle, Window};
+use gpui::{Context, FocusHandle, ScrollStrategy, Task, UniformListScrollHandle, Window};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -130,6 +130,7 @@ pub(super) struct Open {
     pub(super) trail: Vec<Stop>,
     pub(super) stale: bool,
     pub(super) resume: Option<Progress>,
+    pub(super) rebased: bool,
     pub(super) seen: progress::Seen,
     pub(super) unfolded: bool,
     pub(super) touched: Option<Result<Vec<Vec<Touch>>, Problem>>,
@@ -171,6 +172,7 @@ impl Open {
             trail: Vec::new(),
             stale: false,
             resume: None,
+            rebased: false,
             seen: progress::Seen::default(),
             unfolded: false,
             touched: None,
@@ -330,6 +332,7 @@ pub(crate) struct State {
     pub(super) looking: bool,
     pub(super) contents: bool,
     pub(super) parked: Option<Progress>,
+    pub(super) rested: Option<(Rest, Task<()>)>,
 }
 
 impl State {
@@ -347,6 +350,7 @@ impl State {
             looking: false,
             contents: false,
             parked: None,
+            rested: None,
         }
     }
 
@@ -424,7 +428,7 @@ impl State {
     pub(crate) fn applies(&self, choice: Choice) -> bool {
         let Some(open) = &self.open else { return false };
         if open.mode == Mode::Chapters {
-            return false;
+            return choice == Choice::Numbers && open.chapter().is_some();
         }
         match choice {
             Choice::Wrap | Choice::Numbers => open.lines().is_some(),
@@ -619,12 +623,18 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Base(chosen) => {
             tab.ui.reader.picker.close();
             view::focus(&tab.ui, window);
-            let Some(open) = tab.ui.reader.open.as_mut() else { return };
-            if let Scope::Branch { base, .. } = &mut open.scope {
-                *base = chosen;
-                open.resume = None;
-                load(tab, cx);
+            let Some(Scope::Branch { base, .. }) = tab.ui.reader.scope() else { return };
+            if *base != chosen {
+                progress::remember(tab, cx);
+                if let Some(open) = tab.ui.reader.open.as_mut() {
+                    if let Scope::Branch { base, .. } = &mut open.scope {
+                        *base = chosen;
+                    }
+                    open.rebased = true;
+                }
+                progress::resume(tab, cx);
             }
+            load(tab, cx);
         }
         Action::Together => {
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
@@ -978,7 +988,9 @@ fn landed(tab: &mut Tab, found: Resolved, rows: Vec<Commit>, touched: Option<Res
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let fresh = open.resolved.is_none();
     let chapters = open.mode == Mode::Chapters;
-    let same = open.resolved.as_ref() == Some(&found) && (open.leaf.is_some() || chapters);
+    let resumed = open.resume.take();
+    open.rebased = false;
+    let same = resumed.is_none() && open.resolved.as_ref() == Some(&found) && (open.leaf.is_some() || chapters);
     open.problem = None;
     open.rows = rows;
     let one = matches!(open.scope, Scope::Commit(_));
@@ -1002,11 +1014,15 @@ fn landed(tab: &mut Tab, found: Resolved, rows: Vec<Commit>, touched: Option<Res
         Some(oid) if one || !open.together() => At::Commit(oid),
         _ => At::Together,
     };
-    let resumed = if fresh { open.resume.take() } else { None };
     match resumed {
-        Some(progress) => progress::land(tab, progress, at, cx),
+        Some(progress) => {
+            (open.leaf, open.page) = (None, None);
+            open.trail.clear();
+            progress::land(tab, progress, at, cx);
+        }
         None if chapters => {
             open.stale = true;
+            open.note_chapter();
             if let Some((oid, aim)) = open.resettle(&before) {
                 chapters::turn(tab, oid, aim, cx);
             }
@@ -1251,6 +1267,7 @@ fn fetch(tab: &mut Tab, aim: Aim, hunting: bool, cx: &mut Context<Tab>) {
             open.text.aim(aim.landing);
             open.text.link = aim.link.or(open.text.link);
         }
+        open.note_file();
         return;
     }
     let wanted = if hunting && !guest { leaf.files[at.unwrap_or(0)..].to_vec() } else { vec![file.clone()] };

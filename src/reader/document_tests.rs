@@ -56,7 +56,7 @@ fn rows(text: &str, letters: usize) -> Vec<&str> {
 }
 
 fn scale(measure: f32) -> Scale {
-    Scale { body: 14., code: 13., code_line: 20., cell: CELL, tab: 4, measure, wide: measure + 200., zoom: 1. }
+    Scale { body: 14., code: 13., code_line: 20., cell: CELL, tab: 4, measure, wide: measure + 200., zoom: 1., numbers: true }
 }
 
 fn prose(source: &str) -> Prose {

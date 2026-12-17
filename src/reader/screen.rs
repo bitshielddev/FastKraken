@@ -3,7 +3,7 @@ use super::{
     look::{LARGEST, SMALLEST},
     sheet,
     state::{At, List, Open, listing, subject},
-    steer::COLUMN,
+    steer::{COLUMN, TITLES},
     trail::Mode,
 };
 use crate::{
@@ -166,12 +166,14 @@ fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
                 )),
         )
         .child(kit::separator())
-        .child(row("reader-wrap", "Wrap long lines", Choice::Wrap, cx))
+        .when(!chapters, |d| d.child(row("reader-wrap", "Wrap long lines", Choice::Wrap, cx)))
         .child(row("reader-numbers", "Line numbers", Choice::Numbers, cx))
-        .child(row("reader-marks", "Change marks beside the file", Choice::Marks, cx))
-        .child(row("reader-whole", "Whole file in Diff", Choice::Whole, cx))
+        .when(!chapters, |d| {
+            d.child(row("reader-marks", "Change marks beside the file", Choice::Marks, cx))
+                .child(row("reader-whole", "Whole file in Diff", Choice::Whole, cx))
+        })
         .child(kit::separator())
-        .child(row("reader-body", "Whole commit message", Choice::Body, cx))
+        .when(!chapters, |d| d.child(row("reader-body", "Whole commit message", Choice::Body, cx)))
         .child(column)
 }
 
@@ -385,7 +387,8 @@ pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>)
 }
 
 fn lists<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
-    let panel = div().w(px(COLUMN)).max_w(relative(0.8)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(palette().panel));
+    let width = if open.mode == Mode::Chapters { TITLES } else { COLUMN };
+    let panel = div().w(px(width)).max_w(relative(0.8)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(palette().panel));
     if open.mode == Mode::Chapters {
         return panel.child(chapter_list(open, cx));
     }
