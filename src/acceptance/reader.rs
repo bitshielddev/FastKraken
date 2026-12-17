@@ -90,7 +90,8 @@ impl Replay<'_> {
         self.read_with_the_keyboard(dir).await?;
         self.read_while_the_branch_moves(dir).await?;
         self.read_documents(dir).await?;
-        self.ask_for_a_walkthrough(dir).await
+        self.ask_for_a_walkthrough(dir).await?;
+        self.connect_openai(dir).await
     }
 
     pub(super) async fn atlas(&mut self, dir: &Path, name: &str, remote: Remote) -> Result<Atlas> {
