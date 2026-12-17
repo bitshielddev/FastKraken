@@ -1,5 +1,10 @@
 use super::request::Request;
-use std::sync::Mutex;
+use std::{
+    sync::{Condvar, Mutex},
+    time::Duration,
+};
+
+const PATIENCE: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Means {
@@ -35,11 +40,13 @@ pub(crate) struct Rehearsal {
     account: Mutex<Option<Account>>,
     sent: Mutex<Vec<Request>>,
     failure: Mutex<Option<String>>,
+    held: Mutex<bool>,
+    freed: Condvar,
 }
 
 impl Rehearsal {
     pub(crate) fn new(account: Option<Account>) -> Self {
-        Self { account: Mutex::new(account), sent: Mutex::default(), failure: Mutex::default() }
+        Self { account: Mutex::new(account), sent: Mutex::default(), failure: Mutex::default(), held: Mutex::default(), freed: Condvar::new() }
     }
 
     pub(crate) fn pretend(means: Means) -> Account {
@@ -58,6 +65,11 @@ impl Rehearsal {
         *self.failure.lock().unwrap_or_else(|held| held.into_inner()) = error.map(str::to_owned);
     }
 
+    pub(crate) fn hold(&self, held: bool) {
+        *self.held.lock().unwrap_or_else(|held| held.into_inner()) = held;
+        self.freed.notify_all();
+    }
+
     pub(crate) fn sent(&self) -> Vec<Request> {
         self.sent.lock().unwrap_or_else(|held| held.into_inner()).clone()
     }
@@ -70,6 +82,8 @@ impl Courier for Rehearsal {
 
     fn send(&self, request: &Request) -> Result<(), String> {
         self.sent.lock().unwrap_or_else(|held| held.into_inner()).push(request.clone());
+        let held = self.held.lock().unwrap_or_else(|held| held.into_inner());
+        drop(self.freed.wait_timeout_while(held, PATIENCE, |held| *held));
         self.failure.lock().unwrap_or_else(|held| held.into_inner()).clone().map_or(Ok(()), Err)
     }
 }

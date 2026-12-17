@@ -81,7 +81,7 @@ impl Confined {
             .env_remove("SSH_ASKPASS")
             .env_remove("GIT_ATTR_SOURCE")
             .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "diff.submodule=short"])
-            .args(["-c", "i18n.logOutputEncoding=UTF-8"]);
+            .args(["-c", "diff.suppressBlankEmpty=false", "-c", "i18n.logOutputEncoding=UTF-8"]);
         if let Some(commit) = &self.attributes {
             command.env("GIT_ATTR_SOURCE", commit);
         }
@@ -284,6 +284,10 @@ impl Diff {
             end += line.len();
         }
         self
+    }
+
+    pub(crate) fn replaced(&self) -> bool {
+        self.text.as_bytes() != self.bytes
     }
 
     pub(crate) fn hunks_stageable(&self) -> bool {

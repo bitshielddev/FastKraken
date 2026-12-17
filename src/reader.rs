@@ -63,7 +63,7 @@ pub(crate) use prose::{dragged, overrun, point_of, press, rolled};
 pub(crate) use push::{offer, told};
 pub(crate) use request::{Refusal, Request};
 pub(crate) use scope::{Base, Empty, Note, Problem, Remedy, Resolved, Scope};
-pub(crate) use screen::{render, toolbar};
+pub(crate) use screen::{render, toolbar, walkthrough_offer};
 pub(crate) use state::{
     Action, At, Laid, State, absorb, beneath, choosing, dismiss, dispatch, hides, key, leave, looking, recolour, refs_failed, refs_loaded, refusal,
     settle, showing,

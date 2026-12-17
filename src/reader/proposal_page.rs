@@ -2,7 +2,7 @@ use super::{
     Action,
     brief::Format,
     limits::Limits,
-    material::{Finding, Key, Left, Material, Part, Refused, Spot, plural},
+    material::{Finding, Key, Left, Material, Part, Refused, Spot, listed, plural},
     proposal::{Proposal, Sending, Step},
     places::Side,
     request::Refusal,
@@ -16,19 +16,21 @@ use crate::{
     theme::{px, *},
     view::{self, Desk},
 };
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rgb};
+use gpui::{AnyElement, Context, Div, FocusHandle, FontWeight, Pixels, SharedString, Stateful, Window, div, point, prelude::*, rgb};
 use std::ops::Range;
 
 const LANE: f32 = 760.;
 const NAMES: f32 = 76.;
 const FIRST: usize = 40;
 const SPARE: usize = 8;
+const HEAD: usize = 3;
 
 const NOTHING_YET: &str = "Nothing is sent until you choose Generate walkthrough.";
-const NEVER: &str = "Never sent: uncommitted changes, other commits, who wrote them and when, commit IDs, and where this repository is on your Mac.";
+const NEVER: &str = "FastKraken adds no authors, dates, commit IDs or uncommitted changes, and does not say where this repository is on your Mac. Messages are sent as they were written, less any lines counted here, so they can still name people and commits.";
 const CARE: &str = "Names, messages, deleted lines and the lines around a change can hold private details. Anything that looks like a password or a key is marked and left unticked, but this check cannot find everything. Read the exact text if you are unsure.";
 const TOO_LARGE: &str = "That is more than one request holds. Untick some of it below, and the exact text can be read once it fits.";
 const PICKED: &str = "Each commit's own changes are sent, so commits you skipped are not.";
+const MERGED: &str = "Each commit's own changes are sent. A merge sends everything it brought in, so that can include commits you skipped.";
 
 pub(super) enum Row {
     Heading(String),
@@ -51,7 +53,7 @@ pub(super) fn rows(material: &Material) -> Vec<Row> {
         rows.push(Row::Part(index));
     }
     if !material.left.is_empty() {
-        rows.push(Row::Heading("Cannot be sent as text".to_owned()));
+        rows.push(Row::Heading("Cannot be sent".to_owned()));
         rows.extend((0..material.left.len()).map(Row::Left));
     }
     rows
@@ -74,20 +76,36 @@ pub(super) fn sends(proposal: &Proposal, material: &Material) -> String {
 
 pub(super) fn leaves(proposal: &Proposal, material: &Material) -> String {
     let unticked = proposal.tally.omitted - material.left.len();
+    let people = material.parts.iter().filter(|part| proposal.included.contains(&part.key)).map(|part| part.people).sum::<usize>();
     let parts = [
         (unticked > 0).then(|| format!("{unticked} not ticked below")),
-        (!material.left.is_empty()).then(|| format!("{} that cannot be sent as text", plural(material.left.len(), "file"))),
+        (!material.left.is_empty()).then(|| format!("{} that cannot be sent", plural(material.left.len(), "file"))),
+        match people {
+            0 => None,
+            1 => Some("1 line of a message that names someone".to_owned()),
+            count => Some(format!("{count} lines of messages that name people")),
+        },
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
-    let people = material.parts.iter().filter(|part| proposal.included.contains(&part.key)).map(|part| part.people).sum::<usize>();
-    let left = if parts.is_empty() { "Nothing from this selection.".to_owned() } else { format!("{}.", parts.join(", and ")) };
-    let people = match people {
-        0 => String::new(),
-        1 => " 1 line that names someone, at the end of a message.".to_owned(),
-        count => format!(" {count} lines that name people, at the end of messages."),
-    };
-    let left = left[..1].to_uppercase() + &left[1..];
-    format!("{left}{people}")
+    if parts.is_empty() { "Nothing from this selection.".to_owned() } else { format!("{}.", listed(&parts)) }
+}
+
+pub(super) fn facts(proposal: &Proposal, material: &Material) -> Vec<(&'static str, Vec<String>)> {
+    let mut sent = vec![sends(proposal, material)];
+    if matches!(proposal.refusal, Some(Refusal::Large { .. })) {
+        sent.push(TOO_LARGE.to_owned());
+    }
+    if material.picked {
+        sent.push(if material.merges { MERGED } else { PICKED }.to_owned());
+    }
+    let account = proposal.account.as_ref();
+    let mut facts = vec![("Sends", sent), ("To", vec![account.map_or_else(|| "No account is connected.".to_owned(), |account| account.shown())])];
+    facts.extend(account.map(|account| ("Paid by", vec![account.charge.clone()])));
+    facts.push(("Left out", vec![leaves(proposal, material), NEVER.to_owned()]));
+    if !material.notes.is_empty() {
+        facts.push(("Note", material.notes.clone()));
+    }
+    facts
 }
 
 pub(super) fn stopped(refused: &Refused, limits: &Limits) -> String {
@@ -164,7 +182,8 @@ fn alert(text: String) -> Div {
         .child(words(text).flex_1().min_w_0().text_color(rgb(palette().text)))
 }
 
-fn format_card<T: Desk>(format: Format, chosen: bool, cx: &Context<T>) -> AnyElement {
+fn format_card<T: Desk>(format: Format, proposal: &Proposal, cx: &Context<T>) -> AnyElement {
+    let (chosen, locked) = (proposal.format == format, proposal.locked());
     let edge = if chosen { palette().accent } else { palette().line_strong };
     let card = div()
         .id(("reader-format", format as usize))
@@ -179,10 +198,6 @@ fn format_card<T: Desk>(format: Format, chosen: bool, cx: &Context<T>) -> AnyEle
         .border_1()
         .border_color(rgb(edge))
         .when(chosen, |d| d.bg(rgb(palette().raised)))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(palette().hover)))
-        .focusable()
-        .focus(kit::ring_clear)
         .child(
             div()
                 .flex()
@@ -193,10 +208,56 @@ fn format_card<T: Desk>(format: Format, chosen: bool, cx: &Context<T>) -> AnyEle
                 .when(chosen, |d| d.child(kit::icon("check").size(px(13.)).text_color(rgb(palette().accent)))),
         )
         .child(kit::muted(format.gives()));
-    kit::pressable(card, act(Step::Write(format)), cx).into_any_element()
+    if locked {
+        return card.opacity(0.7).into_any_element();
+    }
+    let card = card.cursor_pointer().hover(|s| s.bg(rgb(palette().hover))).focusable().focus(kit::ring_clear);
+    stopping(kit::pressable(card, act(Step::Write(format)), cx), proposal, 1, format as usize).into_any_element()
 }
 
-fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
+pub(super) fn stops(material: &Material) -> usize {
+    HEAD + rows(material).len()
+}
+
+fn stopping(control: Stateful<Div>, proposal: &Proposal, at: usize, beside: usize) -> Stateful<Div> {
+    let handle: Option<&FocusHandle> = proposal.stops.get(at).map(|stops| &stops[beside]);
+    control.when_some(handle, |control, handle| control.track_focus(handle))
+}
+
+fn stop_focused(proposal: &Proposal, window: &Window) -> Option<usize> {
+    proposal.stops.iter().position(|stops| stops.iter().any(|stop| stop.is_focused(window)))
+}
+
+pub(super) fn focused(proposal: &Proposal, window: &Window) -> Option<usize> {
+    stop_focused(proposal, window)?.checked_sub(HEAD)
+}
+
+fn top_of(proposal: &Proposal, index: usize) -> Option<f32> {
+    let (scroll, row) = (&proposal.scroll, f32::from(whole_px(ROW)));
+    Some(f32::from(scroll.bounds_for_item(HEAD)?.top() - scroll.bounds().top()) + index as f32 * row)
+}
+
+pub(super) fn in_view(proposal: &Proposal, index: usize) -> bool {
+    let (scroll, row) = (&proposal.scroll, f32::from(whole_px(ROW)));
+    let top = top_of(proposal, index).map(|top| top + f32::from(scroll.offset().y));
+    top.is_some_and(|top| top >= 0. && top + row <= f32::from(scroll.bounds().size.height))
+}
+
+fn follow(proposal: &Proposal, window: &Window) {
+    let at = stop_focused(proposal, window);
+    let moved = proposal.followed.replace(at) != at;
+    if proposal.pressed.take() || !moved {
+        return;
+    }
+    let (Some(at), scroll) = (at, &proposal.scroll) else { return };
+    let Some(index) = at.checked_sub(HEAD) else { return scroll.scroll_to_item(at) };
+    let Some(top) = top_of(proposal, index) else { return };
+    let (row, height, offset) = (f32::from(whole_px(ROW)), f32::from(scroll.bounds().size.height), f32::from(scroll.offset().y));
+    let (highest, lowest) = (row - top, height - top - row * 2.);
+    scroll.set_offset(point(Pixels::ZERO, gpui::px(offset.clamp(highest, lowest.max(highest)).min(0.))));
+}
+
+fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> [Div; HEAD] {
     let title = div()
         .flex()
         .flex_col()
@@ -207,32 +268,22 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
     if let Some(refused) = &proposal.refused {
         let failed = matches!(refused, Refused::Failed(_));
         let again = div().flex().child(kit::btn("reader-proposal-again", "Try again").on(act(Step::Again), cx));
-        return top.child(alert(stopped(refused, limits))).when(failed, |d| d.child(again));
+        return [top.child(alert(stopped(refused, limits))).when(failed, |d| d.child(again)), div(), div()];
     }
     let Some(material) = &proposal.material else {
-        return top.child(div().flex().items_center().gap_2().child(kit::spinner("reader-gathering")).child(kit::muted("Reading the changes…")));
+        let reading = div().flex().items_center().gap_2().child(kit::spinner("reader-gathering")).child(kit::muted("Reading the changes…"));
+        return [top.child(reading), div(), div()];
     };
-    let exact = kit::link("reader-exact", "Read the exact text", act(Step::Exact(true)), cx);
+    let mut exact = proposal.readable().then(|| stopping(kit::link("reader-exact", "Read the exact text", act(Step::Exact(true)), cx), proposal, 0, 0));
     let large = matches!(proposal.refusal, Some(Refusal::Large { .. }));
-    let account = proposal.account.as_ref();
-    let facts = div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(fact(
-            "Sends",
-            div()
-                .child(words(sends(proposal, material)).text_color(rgb(if large { palette().modified } else { palette().text })))
-                .when(large, |d| d.child(words(TOO_LARGE)))
-                .when(material.picked, |d| d.child(words(PICKED)))
-                .when(proposal.readable(), |d| d.child(div().flex().child(exact))),
-        ))
-        .child(fact(
-            "To",
-            div().child(words(account.map_or_else(|| "No account is connected.".to_owned(), |account| account.shown())).text_color(rgb(palette().text))),
-        ))
-        .children(account.map(|account| fact("Paid by", div().child(words(account.charge.clone()).text_color(rgb(palette().text))))))
-        .child(fact("Left out", div().child(words(leaves(proposal, material)).text_color(rgb(palette().text))).child(words(NEVER))));
+    let facts = facts(proposal, material).into_iter().map(|(name, told)| {
+        let sends = name == "Sends";
+        let first = if sends && large { palette().modified } else { palette().text };
+        let told = told.into_iter().enumerate().map(|(at, text)| words(text).when(at == 0, |d| d.text_color(rgb(first))));
+        let exact = if sends { exact.take() } else { None };
+        fact(name, div().children(told).children(exact.map(|exact| div().flex().child(exact))))
+    });
+    let facts = div().flex().flex_col().gap(px(10.)).children(facts.collect::<Vec<_>>());
     let flagged = proposal.flagged();
     let ticks = div()
         .flex()
@@ -241,31 +292,32 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
         .child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child("What is included"))
         .when(flagged > 0, |d| d.child(kit::muted(format!("{flagged} may hold a secret, marked below")).pl(px(8.)).text_color(rgb(palette().modified))))
         .child(kit::grow())
-        .child(kit::btn("reader-tick-all", "Tick all").small().ghost().tip("Tick everything that is not marked").on(act(Step::IncludeAll(true)), cx))
-        .child(kit::btn("reader-tick-none", "Untick all").small().ghost().on(act(Step::IncludeAll(false)), cx));
-    let cards = Format::ALL.map(|format| format_card(format, proposal.format == format, cx));
-    top.child(facts)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child("The article"))
-                .child(div().flex().flex_wrap().gap_2().children(cards)),
-        )
-        .child(div().flex().flex_col().gap_2().child(ticks).child(kit::muted(CARE).line_height(px(17.))))
-        .pb(px(6.))
+        .children([("reader-tick-all", "Tick all", "Tick everything that is not marked", true), ("reader-tick-none", "Untick all", "Untick everything", false)].map(|(id, label, tip, on)| {
+            let every = kit::btn(id, label).small().ghost().enabled(!proposal.locked()).tip(tip);
+            stopping(every.on(act(Step::IncludeAll(on)), cx), proposal, 2, usize::from(!on))
+        }));
+    let cards = Format::ALL.map(|format| format_card(format, proposal, cx));
+    let article = div()
+        .pb(px(18.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child("The article"))
+        .child(div().flex().flex_wrap().gap_2().children(cards));
+    let included = div().pb(px(6.)).flex().flex_col().gap_2().child(ticks).child(kit::muted(CARE).line_height(px(17.)));
+    [top.child(facts).pb(px(18.)), article, included]
 }
 
-fn looked<T: Desk>(id: usize, key: &Key, cx: &Context<T>) -> AnyElement {
-    kit::btn(("reader-look-at", id), "Look").small().ghost().tip("Open this in Reader. Back returns here").on(act(Step::Look(key.clone())), cx).into_any_element()
+fn looked<T: Desk>(proposal: &Proposal, row: usize, key: &Key, cx: &Context<T>) -> Stateful<Div> {
+    let look = kit::btn(("reader-look-at", row), "Look").small().ghost().tip("Open this in Reader. Back returns here");
+    stopping(look.on(act(Step::Look(key.clone())), cx), proposal, HEAD + row, 1)
 }
 
 fn line() -> Div {
     div().w_full().h(whole_px(ROW)).flex_shrink_0().flex().items_center().gap_2()
 }
 
-fn part_row<T: Desk>(proposal: &Proposal, index: usize, part: &Part, cx: &Context<T>) -> Div {
+fn part_row<T: Desk>(proposal: &Proposal, row: usize, index: usize, part: &Part, cx: &Context<T>) -> Div {
     let on = proposal.included.contains(&part.key);
     let noted = marked(&part.findings);
     let name = match &part.file {
@@ -286,10 +338,6 @@ fn part_row<T: Desk>(proposal: &Proposal, index: usize, part: &Part, cx: &Contex
         .items_center()
         .gap_2()
         .rounded(px(RADIUS_CHIP))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(palette().hover)))
-        .focusable()
-        .focus(kit::ring_clear)
         .child(kit::checkbox(on))
         .child(div().flex_1().min_w_0().flex().items_center().gap_2().when(!on, |d| d.opacity(0.7)).child(name))
         .children(noted.map(|note| {
@@ -304,10 +352,16 @@ fn part_row<T: Desk>(proposal: &Proposal, index: usize, part: &Part, cx: &Contex
         }))
         .child(kit::muted(size(part.text.len() as u64)).flex_shrink_0().whitespace_nowrap())
         .tooltip(kit::tip(tip));
-    line().child(kit::pressable(toggle, act(Step::Include(part.key.clone(), !on)), cx)).child(looked(index, &part.key, cx))
+    let toggle = if proposal.locked() {
+        toggle
+    } else {
+        let toggle = toggle.cursor_pointer().hover(|s| s.bg(rgb(palette().hover))).focusable().focus(kit::ring_clear);
+        stopping(kit::pressable(toggle, act(Step::Include(part.key.clone(), !on)), cx), proposal, HEAD + row, 0)
+    };
+    line().child(toggle).child(looked(proposal, row, &part.key, cx))
 }
 
-fn left_row<T: Desk>(index: usize, left: &Left, cx: &Context<T>) -> Div {
+fn left_row<T: Desk>(proposal: &Proposal, row: usize, index: usize, left: &Left, cx: &Context<T>) -> Div {
     let file = &left.file;
     line()
         .child(
@@ -323,12 +377,12 @@ fn left_row<T: Desk>(index: usize, left: &Left, cx: &Context<T>) -> Div {
                 .child(kit::file_label(("reader-left-label", index), file.status, &file.path, file.from.as_deref()))
                 .child(kit::fit(left.why.text()).size(TEXT_SMALL).color(palette().text_3)),
         )
-        .child(looked(usize::MAX - index, &left.key, cx))
+        .child(looked(proposal, row, &left.key, cx))
 }
 
 pub(super) fn visible(proposal: &Proposal, count: usize) -> Range<usize> {
     let (scroll, row) = (&proposal.scroll, f32::from(whole_px(ROW)));
-    let Some(list) = scroll.bounds_for_item(1).filter(|list| list.size.height > gpui::Pixels::ZERO) else { return 0..count.min(FIRST) };
+    let Some(list) = scroll.bounds_for_item(HEAD).filter(|list| list.size.height > gpui::Pixels::ZERO) else { return 0..count.min(FIRST) };
     let from = f32::from(scroll.bounds().top() - list.top()) - f32::from(scroll.offset().y);
     let first = ((from / row).floor().max(0.) as usize).saturating_sub(SPARE).min(count);
     let seen = (f32::from(scroll.bounds().size.height) / row).ceil() as usize + SPARE * 2 + 1;
@@ -339,10 +393,10 @@ fn list<T: Desk>(proposal: &Proposal, material: &Material, cx: &Context<T>) -> D
     let (rows, row) = (rows(material), f32::from(whole_px(ROW)));
     let seen = visible(proposal, rows.len());
     let space = |count: usize| div().w_full().flex_shrink_0().h(gpui::px(count as f32 * row));
-    let drawn = rows[seen.clone()].iter().map(|row| match row {
+    let drawn = seen.clone().zip(&rows[seen.clone()]).map(|(at, row)| match row {
         Row::Heading(text) => line().items_end().pb(px(4.)).pl(px(6.)).child(kit::label(text.clone())),
-        Row::Part(index) => part_row(proposal, *index, &material.parts[*index], cx),
-        Row::Left(index) => left_row(*index, &material.left[*index], cx),
+        Row::Part(index) => part_row(proposal, at, *index, &material.parts[*index], cx),
+        Row::Left(index) => left_row(proposal, at, *index, &material.left[*index], cx),
     });
     lane(div().flex().flex_col().child(space(seen.start)).children(drawn).child(space(rows.len() - seen.end)))
 }
@@ -352,6 +406,11 @@ fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
     let told = proposal.told.is_some() && proposal.exact.is_some();
     let text = if told { proposal.told.clone().unwrap_or_default() } else { standing(proposal, limits) };
     let sent = proposal.sending == Sending::Sent;
+    let leaving = match proposal.sending {
+        Sending::Sent => "Close this without sending anything more",
+        Sending::Going => "Close this. The request is already on its way",
+        _ => "Close this. Nothing is sent",
+    };
     div()
         .min_h(px(48.))
         .flex_shrink_0()
@@ -366,7 +425,7 @@ fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
         .when(busy, |d| d.child(kit::spinner("reader-proposal-busy")))
         .when(sent, |d| d.child(kit::icon("ok").size(px(14.)).text_color(rgb(palette().added))))
         .child(words(text).flex_1().min_w_0())
-        .child(kit::btn("reader-not-now", if sent { "Back to the changes" } else { "Not now" }).tip("Close this without sending anything more").on(act(Step::Leave), cx).flex_shrink_0())
+        .child(kit::btn("reader-not-now", if sent { "Back to the changes" } else { "Not now" }).tip(leaving).on(act(Step::Leave), cx).flex_shrink_0())
         .child(kit::btn("reader-generate", "Generate walkthrough").primary().enabled(proposal.ready()).on(act(Step::Generate), cx).flex_shrink_0())
 }
 
@@ -398,9 +457,10 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, proposal: &Proposal, window:
             .child(sheet::whole(app.ui(), open, prose, window, cx))
             .child(foot(proposal, limits, cx));
     }
+    follow(proposal, window);
     let desk = cx.entity().downgrade();
     let listed = proposal.material.as_ref().map(|material| list(proposal, material, cx));
-    let unmeasured = listed.is_some() && proposal.scroll.bounds_for_item(1).is_none();
+    let unmeasured = listed.is_some() && proposal.scroll.bounds_for_item(HEAD).is_none();
     let measured = if unmeasured {
         div().on_children_prepainted(move |_, _, cx| {
             let _ = desk.update(cx, |_, cx| cx.notify());
@@ -408,15 +468,20 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, proposal: &Proposal, window:
     } else {
         div()
     };
+    let pressed = proposal.pressed.clone();
     let page = measured
         .id("reader-proposal")
+        .capture_any_mouse_down(move |_, window, _| {
+            pressed.set(true);
+            window.refresh();
+        })
         .size_full()
         .px(px(28.))
         .flex()
         .flex_col()
         .overflow_y_scroll()
         .track_scroll(&proposal.scroll)
-        .child(lane(head(proposal, limits, cx)))
+        .children(head(proposal, limits, cx).map(lane))
         .children(listed)
         .child(div().h(px(48.)).flex_shrink_0());
     shell

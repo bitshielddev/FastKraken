@@ -1,5 +1,5 @@
 use super::{
-    At, Base, Change, Local, Message, Problem, Resolved, Scope,
+    At, Base, Change, Local, Message, Note, Problem, Resolved, Scope,
     article::{Anchor, Kind, print},
     limits::{Limits, tokens},
     local::Found,
@@ -9,10 +9,13 @@ use super::{
     secrets,
 };
 use crate::{
+    compare::NO_COMBINED_CHANGE,
     diff_doc::{Blank, PatchState},
-    repository::ChangedFile,
+    repository::{ChangedFile, Diff, DiffOptions},
 };
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -24,8 +27,11 @@ use std::{
 const READERS: usize = 8;
 const FOUND: usize = 20;
 const PEOPLE: &[&str] = &[
-    "signed-off-by", "co-authored-by", "reviewed-by", "acked-by", "tested-by", "reported-by", "helped-by", "suggested-by", "requested-by", "cc",
+    "signed-off-by", "co-authored-by", "co-developed-by", "authored-by", "committed-by", "reviewed-by", "approved-by", "merged-by", "acked-by", "tested-by",
+    "reported-by", "reported-and-tested-by", "helped-by", "suggested-by", "requested-by", "on-behalf-of", "cc",
 ];
+const SENDERS: &[&str] = &["author", "commit", "committer", "from", "to", "bcc", "reply-to", "sender"];
+const MODES: &[&str] = &["old mode ", "new mode ", "deleted file mode ", "new file mode "];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Key {
@@ -66,7 +72,9 @@ pub(crate) enum Why {
     Pointer,
     Module,
     Link,
+    Turned(&'static str, &'static str),
     Long,
+    Crowded,
     Unread(String),
 }
 
@@ -82,6 +90,8 @@ pub(crate) struct Left {
 pub(crate) struct Material {
     pub(crate) about: String,
     pub(crate) picked: bool,
+    pub(crate) merges: bool,
+    pub(crate) notes: Vec<String>,
     pub(crate) commits: usize,
     pub(crate) parts: Vec<Part>,
     pub(crate) left: Vec<Left>,
@@ -108,7 +118,9 @@ impl Why {
             Self::Pointer => "Kept in Git LFS".to_owned(),
             Self::Module => "Submodule".to_owned(),
             Self::Link => "Symbolic link".to_owned(),
+            Self::Turned(was, is) => format!("Changed from {was} to {is}"),
             Self::Long => "Too long for a whole request".to_owned(),
+            Self::Crowded => "Too long beside all the other files".to_owned(),
             Self::Unread(error) => format!("Could not be read. {error}"),
         }
     }
@@ -143,8 +155,14 @@ struct Line {
 struct Patch {
     hunks: Vec<Vec<Line>>,
     blocks: Vec<(Anchor, &'static str, Vec<Range<u32>>)>,
-    note: Option<String>,
+    notes: Vec<String>,
     print: u64,
+}
+
+struct Room {
+    most: usize,
+    held: usize,
+    diffs: BTreeMap<(usize, usize), Diff>,
 }
 
 enum Raw {
@@ -156,16 +174,71 @@ pub(crate) fn plural(count: usize, one: &str) -> String {
     if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") }
 }
 
+pub(crate) fn listed(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn unseen(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xad | 0x34f
+            | 0x61c
+            | 0x115f..=0x1160
+            | 0x17b4..=0x17b5
+            | 0x180b..=0x180f
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x206f
+            | 0x3164
+            | 0xfe00..=0xfe0f
+            | 0xfeff
+            | 0xffa0
+            | 0xfff0..=0xfffb
+            | 0x13430..=0x13440
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0000..=0xe0fff
+    )
+}
+
 pub(crate) fn safe(text: &str) -> String {
-    let drawn = |c: char| match c {
-        '\t' => '\t',
-        '\u{7f}' => '\u{2421}',
-        '\u{2028}' | '\u{2029}' | '\u{85}' => '\u{2424}',
-        c if (c as u32) < 0x20 => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
-        c if c.is_control() => '\u{fffd}',
-        c => c,
-    };
-    text.chars().map(drawn).collect()
+    let mut drawn = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => drawn.push('\t'),
+            '\u{7f}' => drawn.push('\u{2421}'),
+            '\u{2028}' | '\u{2029}' | '\u{85}' => drawn.push('\u{2424}'),
+            c if (c as u32) < 0x20 => drawn.push(char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}')),
+            c if c.is_control() => drawn.push('\u{fffd}'),
+            c if unseen(c) => drawn.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => drawn.push(c),
+        }
+    }
+    drawn
+}
+
+fn bare(text: &str) -> Cow<'_, str> {
+    if !text.contains("<U+") {
+        return Cow::Borrowed(text);
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("<U+") {
+        kept.push_str(&rest[..at]);
+        let digits = rest[at + 3..].bytes().take_while(u8::is_ascii_hexdigit).count();
+        let end = at + 3 + digits;
+        let marks = digits >= 4 && rest[end..].starts_with('>');
+        if !marks {
+            kept.push_str(&rest[at..end]);
+        }
+        rest = &rest[end + usize::from(marks)..];
+    }
+    kept.push_str(rest);
+    Cow::Owned(kept)
 }
 
 fn named(path: &Path) -> String {
@@ -181,7 +254,7 @@ fn about(scope: &Scope, resolved: &Resolved) -> String {
             };
             safe(&format!("branch {} compared with {onto}", branch.to_string_lossy()))
         }
-        Scope::Pushed { place, .. } => safe(&format!("pushed to {place}")),
+        Scope::Pushed { place, .. } => safe(&format!("the commits pushed to {place}")),
         Scope::Commit(_) => "one commit".to_owned(),
         Scope::Commits(picks) => format!("{} picked one by one", plural(picks.len(), "commit")),
     }
@@ -213,10 +286,10 @@ fn hunks(text: &str) -> Vec<Vec<Line>> {
             Some(b'\\') => Mark::Note,
             Some(b'-') if held => Mark::Old,
             Some(b'+') if held => Mark::New,
-            Some(b' ') if held => Mark::Same,
+            Some(b' ') | None if held => Mark::Same,
             _ => continue,
         };
-        hunk.push(Line { mark, old, new, text: line[1..].to_owned() });
+        hunk.push(Line { mark, old, new, text: line.get(1..).unwrap_or_default().to_owned() });
         if matches!(mark, Mark::Same | Mark::Old) {
             (old, olds) = (old + 1, olds.saturating_sub(1));
         }
@@ -283,34 +356,70 @@ fn passages(local: &Local, change: &Change, file: &ChangedFile, hunks: &[Vec<Lin
     touched.filter_map(|block| Some((block.anchor, called(&block.kind)?, within(&block.lines, &held)))).collect()
 }
 
-fn patch(local: &Local, change: &Change, file: &ChangedFile, limits: &Limits) -> Result<Patch, Why> {
-    let (doc, text) = page::patched(local, change, file, false).map_err(|problem| Why::Unread(problem.text()))?;
-    let head = text.split("\n@@ ").next().unwrap_or_default();
-    let mode = |mode: &str| head.lines().skip(1).any(|line| line.ends_with(mode) && !line.starts_with(['+', '-']));
-    if mode(" 160000") {
+impl Room {
+    fn keep(&mut self, at: usize, diff: Diff) {
+        self.held += diff.text.len();
+        self.diffs.insert((diff.text.len(), at), diff);
+        while self.held > self.most {
+            let Some(((size, _), _)) = self.diffs.pop_last() else { return };
+            self.held -= size;
+        }
+    }
+}
+
+fn mode<'a>(text: &'a str, head: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| line.strip_prefix(head))
+}
+
+fn kind_of(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("120000") => "a symbolic link",
+        Some("160000") => "a submodule",
+        Some(_) => "a file",
+        None => "something else",
+    }
+}
+
+fn differences(local: &Local, change: &Change, file: &ChangedFile, limits: &Limits) -> Result<Diff, Why> {
+    let diff = local.patch(change, Some(file), DiffOptions::default()).map_err(|problem| Why::Unread(problem.text()))?;
+    let text = &diff.text;
+    if file.status == "Type changed" {
+        return Err(Why::Turned(kind_of(mode(text, "deleted file mode ")), kind_of(mode(text, "new file mode "))));
+    }
+    let kept = || text.lines().filter_map(|line| Some(line.strip_prefix("index ")?.split_once(' ')?.1));
+    let is = |wanted: &str| MODES.iter().any(|head| mode(text, head) == Some(wanted)) || kept().any(|mode| mode == wanted);
+    if is("160000") {
         return Err(Why::Module);
     }
-    if mode(" 120000") || file.status == "Type changed" {
+    if is("120000") {
         return Err(Why::Link);
     }
-    let note = match doc.state {
+    if diff.truncated || text.len() > limits.request { Err(Why::Long) } else { Ok(diff) }
+}
+
+fn patch(local: &Local, change: &Change, file: &ChangedFile, diff: &Diff) -> Result<Patch, Why> {
+    let text = &diff.text;
+    let mut notes = match page::built(local, change, diff).state {
         PatchState::Binary { .. } => return Err(Why::Binary),
         PatchState::Lfs { .. } => return Err(Why::Pointer),
         PatchState::Truncated => return Err(Why::Long),
         PatchState::Unreadable(error) => return Err(Why::Unread(error)),
-        PatchState::ModeOnly { old, new } => Some(format!("only the file mode changed, from {old:o} to {new:o}")),
-        PatchState::Empty(Blank::Renamed) => Some("its contents did not change".to_owned()),
-        PatchState::Empty(Blank::EmptyFile | Blank::EmptyDeleted) => Some("the file is empty".to_owned()),
-        PatchState::Empty(Blank::Nothing) | PatchState::Loading => Some("no lines changed".to_owned()),
-        PatchState::Text => None,
+        PatchState::ModeOnly { old, new } => vec![format!("only the file mode changed, from {old:o} to {new:o}")],
+        PatchState::Empty(Blank::Renamed) => vec!["its contents did not change".to_owned()],
+        PatchState::Empty(Blank::EmptyFile | Blank::EmptyDeleted) => vec!["the file is empty".to_owned()],
+        PatchState::Empty(Blank::Nothing) | PatchState::Loading => vec!["no lines changed".to_owned()],
+        PatchState::Text => match (mode(text, "old mode "), mode(text, "new mode ")) {
+            (Some(was), Some(is)) => vec![format!("the file mode changed from {was} to {is}")],
+            _ => Vec::new(),
+        },
     };
-    if text.len() > limits.request {
-        return Err(Why::Long);
+    let hunks = hunks(text);
+    if diff.replaced() && hunks.iter().flatten().any(|line| line.text.contains('\u{fffd}')) {
+        notes.push("\u{fffd} stands for bytes that are not UTF-8 text".to_owned());
     }
-    let hunks = hunks(&text);
     let blocks = passages(local, change, file, &hunks);
     let body = text.find("\n@@ ").map_or("", |at| &text[at..]);
-    Ok(Patch { blocks, note, print: print(body), hunks })
+    Ok(Patch { blocks, notes, print: print(body), hunks })
 }
 
 pub(crate) fn spans(lines: &[Range<u32>]) -> String {
@@ -319,21 +428,66 @@ pub(crate) fn spans(lines: &[Range<u32>]) -> String {
     if matches!(lines, [only] if only.end - only.start == 1) { format!("line {whole}") } else { format!("lines {whole}") }
 }
 
-fn names_people(line: &str) -> bool {
-    let Some((label, rest)) = line.split_once(':') else { return false };
-    PEOPLE.contains(&label.trim().to_ascii_lowercase().as_str()) && !rest.trim().is_empty()
+fn address(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        let before = text[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
+        before && text[at + 1..].chars().next().is_some_and(char::is_alphanumeric)
+    })
+}
+
+fn labelled(line: &str) -> Option<(String, &str)> {
+    let (label, rest) = line.split_once(':')?;
+    let label = label.trim();
+    let whole = !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (whole && !rest.trim().is_empty()).then(|| (label.to_ascii_lowercase(), rest))
+}
+
+fn margin(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+fn folded(lines: &[&str], at: usize) -> usize {
+    lines[at + 1..].iter().take_while(|line| !line.trim().is_empty() && margin(line) > margin(lines[at])).count()
+}
+
+fn names_people(lines: &[&str], at: usize, closing: bool) -> bool {
+    let Some((label, rest)) = labelled(lines[at]) else { return false };
+    let known = PEOPLE.contains(&label.as_str());
+    let more = &lines[at + 1..at + 1 + folded(lines, at)];
+    let addressed = || address(rest) || more.iter().any(|line| address(line));
+    (closing && known) || ((known || label.ends_with("-by") || SENDERS.contains(&label.as_str())) && addressed())
+}
+
+fn closing(lines: &[&str]) -> usize {
+    let blank = |line: &&str| line.trim().is_empty();
+    let label = |at: usize, line: &str| labelled(line).is_some() || (at > 0 && margin(line) > 0) || line.starts_with("(cherry picked from commit ");
+    let mut from = lines.len();
+    loop {
+        let end = lines[..from].iter().rposition(|line| !blank(line)).map_or(0, |at| at + 1);
+        let start = lines[..end].iter().rposition(blank).map_or(0, |at| at + 1);
+        let labels = lines[start..end].iter().enumerate().all(|(at, line)| label(at, line));
+        if start == 0 || (from < lines.len() && !labels) {
+            return from;
+        }
+        from = start;
+        if !labels {
+            return from;
+        }
+    }
 }
 
 fn said(message: &Message) -> (Vec<(u32, String)>, usize) {
     let lines: Vec<&str> = message.raw.trim_start_matches(['\n', '\r']).lines().collect();
-    let ending = lines.iter().rposition(|line| line.trim().is_empty()).map_or(lines.len(), |at| at + 1);
-    let mut people = 0;
-    let mut kept = Vec::new();
-    for (at, line) in lines.into_iter().enumerate() {
-        if at >= ending && names_people(line) {
-            people += 1;
+    let closing = closing(&lines);
+    let (mut people, mut kept, mut at) = (0, Vec::new(), 0);
+    while at < lines.len() {
+        if names_people(&lines, at, at >= closing) {
+            let gone = 1 + folded(&lines, at);
+            people += gone;
+            at += gone;
         } else {
-            kept.push((at as u32 + 1, safe(line)));
+            kept.push((at as u32 + 1, safe(lines[at])));
+            at += 1;
         }
     }
     while kept.last().is_some_and(|(_, line)| line.trim().is_empty()) {
@@ -354,7 +508,7 @@ fn joined(numbers: impl Iterator<Item = u32>) -> Vec<Range<u32>> {
 }
 
 fn looked<'a>(lines: impl Iterator<Item = (Place, &'a str)>) -> Vec<Finding> {
-    let found = lines.filter_map(|(place, text)| Some(Finding { what: secrets::written(text)?, spot: Spot::Line(place) }));
+    let found = lines.filter_map(|(place, text)| Some(Finding { what: secrets::written(&bare(text))?, spot: Spot::Line(place) }));
     found.take(FOUND).collect()
 }
 
@@ -388,14 +542,14 @@ impl Writer {
         }
         lines.iter().for_each(|(number, line)| text.push_str(&format!("{number}|{line}\n")));
         let findings = looked(lines.iter().map(|(number, line)| (Place::at(*number, false), line.as_str())));
-        let title = super::state::subject(&message.subject).to_owned();
+        let title = safe(super::state::subject(&message.subject));
         let (key, tokens, useful) = (Key::Message(oid), tokens(&text), !lines.is_empty());
         Part { key, nth, title, file: None, findings, people, ids, text, tokens, useful, print: print(&message.raw) }
     }
 
     fn file(&mut self, nth: usize, at: Option<String>, file: ChangedFile, patch: &Patch) -> Part {
         let mut text = format!("file {}, {}", named(&file.path), change_of(&file));
-        patch.note.iter().for_each(|note| text.push_str(&format!(", {note}")));
+        patch.notes.iter().for_each(|note| text.push_str(&format!(", {note}")));
         text.push('\n');
         let mut ids = Vec::new();
         for (side, what) in sides(&patch.hunks) {
@@ -463,6 +617,10 @@ fn origins(raw: &[(usize, Raw)]) -> Vec<(Origin, Vec<Range<u32>>)> {
     found
 }
 
+fn stopped() -> Problem {
+    Problem::Git("Reading stopped.".to_owned())
+}
+
 fn each<T: Sync, R: Send>(local: &Local, items: &[T], read: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, Problem> {
     let (next, found) = (AtomicUsize::new(0), Mutex::new(Vec::with_capacity(items.len())));
     std::thread::scope(|scope| {
@@ -479,31 +637,65 @@ fn each<T: Sync, R: Send>(local: &Local, items: &[T], read: impl Fn(&T) -> R + S
     });
     let mut found = found.into_inner().unwrap_or_else(|held| held.into_inner());
     if found.len() < items.len() {
-        return Err(Problem::Git("Reading stopped.".to_owned()));
+        return Err(stopped());
     }
     found.sort_by_key(|(at, _)| *at);
     Ok(found.into_iter().map(|(_, read)| read).collect())
 }
 
+fn remarks(notes: &[(usize, Note)], commits: usize) -> Vec<String> {
+    let merges: Vec<String> = notes.iter().filter(|(_, note)| matches!(note, Note::FirstParent(_))).map(|(nth, _)| nth.to_string()).collect();
+    let mut told = Vec::new();
+    let mut tell = |text: String| {
+        if !told.contains(&text) {
+            told.push(text);
+        }
+    };
+    for (nth, note) in notes {
+        match note {
+            Note::SeveralBases => tell("These histories have merged into each other, so they split in more than one place. The first one Git names is used.".to_owned()),
+            Note::Replaced(count) => tell(format!("This push replaced {} that the branch had before. What they held is not told here.", plural(*count, "commit"))),
+            Note::HistoryCut(_) => {
+                tell("This clone holds only part of the history. Some commits may be missing here, and some may already be in what this is compared with.".to_owned());
+            }
+            Note::RenamesUnseen => tell(note.text()),
+            Note::NotOneLine => tell(NO_COMBINED_CHANGE.to_owned()),
+            Note::EarlierMissing(_) if commits > 1 => {
+                tell(format!("This clone holds no history before commit {nth} of {commits}, so every file in that commit is listed as added."));
+            }
+            Note::EarlierMissing(_) => tell("This clone holds no history before this commit, so every file in it is listed as added.".to_owned()),
+            Note::FirstParent(_) if commits > 1 => tell(match merges.as_slice() {
+                [one] => format!("Commit {one} of {commits} is a merge. Its changes are everything it brought in, compared with its first parent."),
+                many => format!("Commits {} of {commits} are merges. The changes of each are everything it brought in, compared with its first parent.", listed(many)),
+            }),
+            Note::FirstParent(_) => tell("This commit is a merge. Its changes are everything it brought in, compared with its first parent.".to_owned()),
+        }
+    }
+    told
+}
+
 type Wanted = (usize, Option<String>, Change, ChangedFile);
 
-fn wanted(local: &Local, scope: &Scope, resolved: &Resolved) -> Result<Vec<Wanted>, Problem> {
+fn wanted(local: &Local, scope: &Scope, resolved: &Resolved) -> Result<(Vec<Wanted>, Vec<(usize, Note)>), Problem> {
     if !matches!(scope, Scope::Commit(_) | Scope::Commits(_)) {
         let net = match (&resolved.net, &resolved.lost) {
             (Some(net), _) => net,
             (None, Some(problem)) => return Err(problem.clone()),
-            (None, None) => return Ok(Vec::new()),
+            (None, None) => return Ok(Default::default()),
         };
-        return Ok(net.files.iter().map(|file| (0, None, net.change.clone(), file.clone())).collect());
+        let files = net.files.iter().map(|file| (0, None, net.change.clone(), file.clone()));
+        return Ok((files.collect(), resolved.notes.iter().map(|note| (0, note.clone())).collect()));
     }
     let commits = local.commits(&resolved.commits)?;
     let groups = each(local, &commits, |commit| local.group(commit))?;
     let mut found = Vec::new();
+    let mut notes: Vec<(usize, Note)> = resolved.notes.iter().filter(|note| **note == Note::NotOneLine).map(|note| (0, note.clone())).collect();
     for (at, group) in groups.into_iter().enumerate() {
         let group = group?;
+        notes.extend(group.notes.into_iter().map(|note| (at + 1, note)));
         found.extend(group.files.into_iter().map(|file| (at + 1, Some(group.commit.oid.clone()), group.change.clone(), file)));
     }
-    Ok(found)
+    Ok((found, notes))
 }
 
 impl Material {
@@ -512,7 +704,7 @@ impl Material {
         if commits > limits.commits {
             return Err(Refused::Commits(commits));
         }
-        let wanted = wanted(local, scope, resolved)?;
+        let (wanted, notes) = wanted(local, scope, resolved)?;
         if wanted.len() > limits.files {
             return Err(Refused::Files(wanted.len()));
         }
@@ -521,7 +713,25 @@ impl Material {
         for (at, (oid, message)) in resolved.commits.iter().zip(messages).enumerate() {
             raw.push((at + 1, Raw::Message { oid: oid.clone(), message: message? }));
         }
-        let patches = each(local, &wanted, |(_, _, change, file)| patch(local, change, file, limits))?;
+        let room = Mutex::new(Room { most: limits.listed, held: 0, diffs: BTreeMap::new() });
+        let places: Vec<usize> = (0..wanted.len()).collect();
+        let refused = each(local, &places, |&place| {
+            let (_, _, change, file) = &wanted[place];
+            let diff = match differences(local, change, file, limits) {
+                Ok(diff) => diff,
+                Err(why) => return Some(why),
+            };
+            room.lock().unwrap_or_else(|held| held.into_inner()).keep(place, diff);
+            None
+        })?;
+        let room = room.into_inner().unwrap_or_else(|held| held.into_inner());
+        let diffs: BTreeMap<usize, Diff> = room.diffs.into_iter().map(|((_, place), diff)| (place, diff)).collect();
+        let patches = each(local, &places, |&place| {
+            let (_, _, change, file) = &wanted[place];
+            let diff = diffs.get(&place).ok_or_else(|| refused[place].clone().unwrap_or(Why::Crowded))?;
+            patch(local, change, file, diff)
+        })?;
+        drop(diffs);
         for ((nth, at, change, file), read) in wanted.into_iter().zip(patches) {
             raw.push((nth, Raw::File { at, change, file, read }));
         }
@@ -537,16 +747,92 @@ impl Material {
         let mut writer = Writer { ids: ids.into_iter(), commits };
         let (mut parts, mut left) = (Vec::new(), Vec::new());
         for (nth, raw) in raw {
+            if local.stop().load(Ordering::Relaxed) {
+                return Err(stopped().into());
+            }
             match raw {
                 Raw::Message { oid, message } => parts.push(writer.message(nth, oid, &message)),
                 Raw::File { at, file, read: Ok(patch), .. } => parts.push(writer.file(nth, at, file, &patch)),
                 Raw::File { at, file, read: Err(why), .. } => left.push(Left { key: Key::File { at, path: file.path.clone() }, nth, file, why }),
             }
         }
-        Ok(Self { about: about(scope, resolved), picked: matches!(scope, Scope::Commits(_)), commits, parts, left, manifest })
+        let picked = matches!(scope, Scope::Commits(_));
+        let merges = picked && notes.iter().any(|(_, note)| matches!(note, Note::FirstParent(_)));
+        Ok(Self { about: about(scope, resolved), picked, merges, notes: remarks(&notes, commits), commits, parts, left, manifest })
     }
 
     pub(crate) fn part(&self, key: &Key) -> Option<&Part> {
         self.parts.iter().find(|part| part.key == *key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(raw: &str) -> Message {
+        Message { subject: raw.lines().next().unwrap_or_default().to_owned(), body: String::new(), raw: raw.to_owned() }
+    }
+
+    fn kept(raw: &str) -> (Vec<String>, usize) {
+        let (lines, people) = said(&message(raw));
+        (lines.into_iter().map(|(number, line)| format!("{number}|{line}")).collect(), people)
+    }
+
+    #[test]
+    fn characters_that_cannot_be_seen_are_drawn_by_their_number() {
+        assert_eq!(safe("Access is \u{202e}deined\u{202c} for guests."), "Access is <U+202E>deined<U+202C> for guests.");
+        assert_eq!(safe("pass\u{200b}word\u{feff}\u{ad}"), "pass<U+200B>word<U+FEFF><U+00AD>");
+        assert_eq!(safe("a\u{e0041}\u{fe0f}\u{2066}b\u{2069}"), "a<U+E0041><U+FE0F><U+2066>b<U+2069>");
+        for plain in ["naïve 日本語 שלום 🙂\t-> <U+>", "e\u{301}"] {
+            assert_eq!(safe(plain), plain);
+        }
+        assert_eq!(bare(&safe("pass\u{200b}word\u{e0041} <U+ <U+12> x")), "password <U+ <U+12> x");
+    }
+
+    #[test]
+    fn an_empty_line_in_a_hunk_is_a_line_of_the_file() {
+        let held = &hunks("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,4 +1,5 @@\n one\n\n+new\n three\n\n\n@@ -9 +10 @@\n-x\n+y\n")[..];
+        let lines: Vec<_> = held.iter().flatten().map(|line| (line.mark, line.old, line.new, line.text.as_str())).collect();
+        assert_eq!(lines, [
+            (Mark::Same, 1, 1, "one"),
+            (Mark::Same, 2, 2, ""),
+            (Mark::New, 3, 3, "new"),
+            (Mark::Same, 3, 4, "three"),
+            (Mark::Same, 4, 5, ""),
+            (Mark::Old, 9, 10, "x"),
+            (Mark::New, 10, 10, "y"),
+        ]);
+    }
+
+    #[test]
+    fn lines_that_name_people_go_wherever_they_stand() {
+        assert_eq!(
+            kept("Cap the cache\n\nCo-authored-by: Wren <wren@example.invalid>\n\nReviewed-by: Lena\n\nSigned-off-by: Wren Person\n <wren@example.invalid>\nFixes: 12"),
+            (vec!["1|Cap the cache".into(), "2|".into(), "4|".into(), "6|".into(), "9|Fixes: 12".into()], 4)
+        );
+        assert_eq!(kept("Cap the cache\nSigned-off-by: Wren <wren@example.invalid>"), (vec!["1|Cap the cache".into()], 1));
+        let squashed = "Squashed commit of the following:\n\ncommit 0123\nAuthor: Wren Person <wren@example.invalid>\nDate:   Mon Jan 1\n\n    Cap it\n    \n    Signed-off-by: Wren <wren@example.invalid>\n    Keep it";
+        let (lines, people) = kept(squashed);
+        assert_eq!((lines.len(), people), (8, 2));
+        assert!(!lines.concat().contains("wren@") && lines.contains(&"10|    Keep it".to_owned()), "{lines:?}");
+        for label in ["Authored-by", "Co-developed-by", "On-behalf-of", "Reported-and-tested-by"] {
+            assert_eq!(kept(&format!("Cap it\n\n{label}: Wren\n\nRefs: 3")).1, 1, "{label}");
+        }
+        assert_eq!(kept("Cap it\n\nAsk wren@example.invalid first.\nReviewed-by: nobody yet, so wait.\n\nIt is small.").1, 0);
+        assert_eq!(kept("Revert \"Cap it\"\n\nThis reverts commit 0123456789.").0[2], "3|This reverts commit 0123456789.");
+        assert_eq!(kept("").0.len() + kept("\n\n").0.len(), 0);
+    }
+
+    #[test]
+    fn what_to_bear_in_mind_names_commits_by_number() {
+        let oid = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        let first = |nth| (nth, Note::FirstParent(oid.clone()));
+        let told = remarks(&[first(2), first(4), first(5), (1, Note::EarlierMissing(oid.clone())), (3, Note::RenamesUnseen), (4, Note::RenamesUnseen)], 5);
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert!(told[0].starts_with("Commits 2, 4 and 5 of 5 are merges.") && told[1].contains("before commit 1 of 5"), "{told:?}");
+        let rest = remarks(&[(0, Note::SeveralBases), (0, Note::HistoryCut("0123456".into())), (0, Note::Replaced(2)), (0, Note::NotOneLine), first(1), (1, Note::EarlierMissing(oid.clone()))], 1);
+        assert_eq!(rest.len(), 6);
+        assert!(told.iter().chain(&rest).all(|text| !text.contains("0123456")));
     }
 }

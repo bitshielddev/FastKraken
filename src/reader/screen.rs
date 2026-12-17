@@ -178,6 +178,11 @@ fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         .child(column)
 }
 
+pub(crate) fn walkthrough_offer(ui: &Ui) -> Option<Result<(), &'static str>> {
+    let open = ui.reader.open.as_ref().filter(|open| ui.reader.walkthroughs() && !ui.reader.quiet && open.proposing().is_none())?;
+    Some(proposal::offered(open).map_or(Ok(()), Err))
+}
+
 pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let Some(open) = ui.reader.open.as_ref() else { return bar };
@@ -195,7 +200,6 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     };
     let proposing = open.proposing().is_some();
     let (branch, plain) = (branch && !proposing, !quiet && !proposing);
-    let offer = ui.reader.walkthroughs().then(|| proposal::offered(open)).filter(|_| plain);
     bar.when(plain, |d| {
         let tip = match (chapters, listed) {
             (true, false) => "Contents: every chapter here (C)",
@@ -254,9 +258,9 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
                 .when(choosing, |d| d.child(kit::popover(bases::surface(app, cx), true))),
             )
         })
-        .children(offer.map(|refused| {
-            let tip = refused.unwrap_or("Have these changes explained in an article. You see what would be sent first");
-            let create = kit::btn("reader-walkthrough", "Create walkthrough…").icon("pencil").enabled(refused.is_none()).tip(tip).bare(!roomy);
+        .children(walkthrough_offer(ui).map(|offer| {
+            let tip = offer.err().unwrap_or("Have these changes explained in an article. You see what would be sent first");
+            let create = kit::btn("reader-walkthrough", "Create walkthrough…").icon("pencil").enabled(offer.is_ok()).tip(tip).bare(!roomy);
             view::held(create.on(reader(Action::Propose(Step::Open)), cx))
         }))
         .when(plain, |d| {

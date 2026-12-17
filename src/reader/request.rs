@@ -122,6 +122,7 @@ fn head(material: &Material, included: &BTreeSet<Key>) -> String {
     let left: Vec<String> = parts.into_iter().filter(|(count, _)| *count > 0).map(|(count, one)| plural(count, one)).collect();
     let left = if left.is_empty() { "nothing".to_owned() } else { left.join(" and ") };
     head.push_str(&format!("left out: {left}\n"));
+    material.notes.iter().for_each(|note| head.push_str(&format!("note: {note}\n")));
     head
 }
 

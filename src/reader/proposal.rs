@@ -1,5 +1,5 @@
 use super::{
-    Local, Resolved,
+    Local, Resolved, Scope,
     article::{Article, Block, Kind, Words},
     brief::Format,
     courier::{Account, Courier},
@@ -21,10 +21,12 @@ use crate::{
     settings::{Settings, settings},
     view::{self, Ui},
 };
-use gpui::{Context, Pixels, ScrollHandle, Window, point};
+use gpui::{Context, FocusHandle, Pixels, ScrollHandle, Window, point};
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -57,6 +59,13 @@ pub(crate) enum Sending {
     Checking,
     Going,
     Sent,
+    Failed,
+}
+
+struct Gone {
+    identity: Identity,
+    error: Option<String>,
+    heard: bool,
 }
 
 pub(super) struct Proposal {
@@ -74,11 +83,19 @@ pub(super) struct Proposal {
     pub(super) told: Option<String>,
     pub(super) sending: Sending,
     pub(super) scroll: ScrollHandle,
+    pub(super) stops: Vec<[FocusHandle; 2]>,
+    pub(super) followed: Cell<Option<usize>>,
+    pub(super) pressed: Rc<Cell<bool>>,
+    gone: Option<Gone>,
     resolved: Resolved,
     off: HashSet<Key>,
     on: HashMap<Key, u64>,
     ticket: u64,
     brush: Brush,
+}
+
+fn since(error: Option<&str>) -> String {
+    error.map_or_else(|| AFTER.to_owned(), |error| format!("{error} {AFTER}"))
 }
 
 fn ticket() -> u64 {
@@ -102,6 +119,10 @@ impl Proposal {
             told: None,
             sending: Sending::Waiting,
             scroll: ScrollHandle::new(),
+            stops: Vec::new(),
+            followed: Cell::new(None),
+            pressed: Rc::default(),
+            gone: None,
             resolved,
             off: HashSet::new(),
             on: HashMap::new(),
@@ -121,12 +142,31 @@ impl Proposal {
         self.refusal = refused(material, &self.included, &self.tally, self.account.as_ref(), limits);
     }
 
-    fn reconsider(&mut self, limits: &Limits) {
-        if self.sending != Sending::Going {
-            (self.ticket, self.sending) = (ticket(), Sending::Waiting);
-        }
-        self.told = None;
+    fn reconsider(&mut self, scope: &Scope, limits: &Limits) {
+        (self.ticket, self.sending) = (ticket(), Sending::Waiting);
         self.settle(limits);
+        self.told = self.recall(Some(scope), limits);
+    }
+
+    fn recall(&mut self, scope: Option<&Scope>, limits: &Limits) -> Option<String> {
+        self.gone.as_ref()?;
+        let now = scope.filter(|_| self.refusal.is_none()).and_then(|scope| self.request(scope, limits)).map(|request| request.identity);
+        let gone = self.gone.as_mut()?;
+        let fresh = !std::mem::replace(&mut gone.heard, true);
+        let again = now.is_some_and(|now| gone.identity.changed(&now).is_none());
+        let to = gone.identity.account().shown();
+        match &gone.error {
+            Some(error) if again => Some(error.clone()),
+            None if again => Some(format!("This was already sent to {to}. Generate walkthrough sends it again.")),
+            _ if !fresh => None,
+            error if scope.is_none() => Some(since(error.as_deref())),
+            Some(error) => Some(error.clone()),
+            None => Some(format!("The last request was sent to {to}.")),
+        }
+    }
+
+    pub(super) fn locked(&self) -> bool {
+        self.sending == Sending::Going
     }
 
     pub(super) fn tick(&mut self, key: &Key, on: bool) {
@@ -149,16 +189,16 @@ impl Proposal {
     }
 
     pub(super) fn ready(&self) -> bool {
-        !self.reading && self.material.is_some() && self.refusal.is_none() && self.account.is_some() && self.sending == Sending::Waiting
+        !self.reading && self.material.is_some() && self.refusal.is_none() && self.account.is_some() && matches!(self.sending, Sending::Waiting | Sending::Failed)
     }
 
     pub(super) fn outgoing(&self, limits: &Limits) -> Option<Outgoing> {
         Some(Outgoing::new(self.material.as_ref()?, &self.included, self.format, limits))
     }
 
-    fn request(&self, open: &Open, limits: &Limits) -> Option<Request> {
+    fn request(&self, scope: &Scope, limits: &Limits) -> Option<Request> {
         let (material, account) = (self.material.as_ref()?, self.account.as_ref()?);
-        Some(self.outgoing(limits)?.addressed(&open.scope, &self.resolved, account, material))
+        Some(self.outgoing(limits)?.addressed(scope, &self.resolved, account, material))
     }
 }
 
@@ -222,6 +262,10 @@ impl State {
         self.open.as_ref().is_some_and(|open| open.proposing().is_some())
     }
 
+    pub(crate) fn sending(&self) -> Option<Sending> {
+        Some(self.open.as_ref()?.proposal.as_ref()?.sending)
+    }
+
     pub(super) fn proposed(&self) -> bool {
         let proposal = self.open.as_ref().and_then(Open::proposing);
         proposal.is_none_or(|proposal| !proposal.reading && !matches!(proposal.sending, Sending::Checking | Sending::Going))
@@ -280,6 +324,10 @@ impl Preview<'_> {
         Some((proposal_page::visible(self.0, count), count))
     }
 
+    pub(crate) fn focused(&self, window: &Window) -> Option<(usize, bool)> {
+        proposal_page::focused(self.0, window).map(|row| (row, proposal_page::in_view(self.0, row)))
+    }
+
     pub(crate) fn includes(&self, key: &Key) -> bool {
         self.0.included.contains(key)
     }
@@ -290,7 +338,7 @@ pub(super) fn hide(ui: &mut Ui) {
     open.refold();
     if let Some(proposal) = open.proposal.as_deref_mut().filter(|proposal| proposal.shown) {
         proposal.shown = false;
-        if proposal.sending != Sending::Going {
+        if !proposal.locked() {
             (proposal.ticket, proposal.sending) = (ticket(), Sending::Waiting);
             if proposal.reading {
                 (proposal.reading, proposal.brush) = (false, Brush::default());
@@ -322,13 +370,14 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
     open.trail.retain(|stop| !matches!(stop, Stop::Proposal(_)));
     let proposal = open.proposal.get_or_insert_with(|| Box::new(Proposal::new(resolved.clone())));
     proposal.shown = true;
-    if proposal.sending == Sending::Going {
+    if proposal.locked() {
         return;
     }
-    (proposal.account, proposal.format, proposal.told, proposal.sending) = (account, format, None, Sending::Waiting);
+    (proposal.account, proposal.format) = (account, format);
     if proposal.resolved == resolved && proposal.material.is_some() {
-        proposal.settle(&limits);
+        proposal.reconsider(&open.scope, &limits);
     } else {
+        proposal.told = proposal.recall(None, &limits);
         gather(tab, resolved, cx);
     }
 }
@@ -351,7 +400,11 @@ fn gather(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
             let Some(proposal) = standing(tab, epoch, held) else { return };
             proposal.reading = false;
             match read {
-                Ok(material) => proposal.material = Some(material),
+                Ok(material) => {
+                    let stops = proposal_page::stops(&material);
+                    proposal.stops.resize_with(stops.max(proposal.stops.len()), || std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
+                    proposal.material = Some(material);
+                }
                 Err(refused) => proposal.refused = Some(refused),
             }
             let limits = tab.ui.reader.limits.clone();
@@ -375,15 +428,17 @@ pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     let Some(resolved) = open.resolved.clone() else { return };
-    match open.proposing().filter(|proposal| proposal.resolved != resolved).map(|proposal| proposal.sending) {
-        None | Some(Sending::Going) => {}
-        Some(Sending::Sent) => {
+    let Some(proposal) = open.proposing().filter(|proposal| proposal.resolved != resolved) else { return };
+    match proposal.sending {
+        Sending::Going => {}
+        Sending::Sent | Sending::Failed => {
+            let told = since(proposal.gone.as_ref().and_then(|gone| gone.error.as_deref()));
             gather(tab, resolved, cx);
             if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) {
-                proposal.told = Some(AFTER.to_owned());
+                proposal.told = Some(told);
             }
         }
-        Some(_) => moved(tab, resolved, cx),
+        Sending::Waiting | Sending::Checking => moved(tab, resolved, cx),
     }
 }
 
@@ -402,7 +457,7 @@ fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
     let (epoch, limits, suggested) = (tab.epoch, tab.ui.reader.limits.clone(), suggested(tab));
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
-    let Some(request) = open.proposing().filter(|proposal| proposal.ready()).and_then(|proposal| proposal.request(open, &limits)) else { return };
+    let Some(request) = open.proposing().filter(|proposal| proposal.ready()).and_then(|proposal| proposal.request(&open.scope, &limits)) else { return };
     let scope = open.scope.clone();
     let Some(proposal) = open.proposal.as_deref_mut() else { return };
     (proposal.sending, proposal.ticket, proposal.told) = (Sending::Checking, ticket(), None);
@@ -459,9 +514,9 @@ fn checked(tab: &mut Tab, approved: Request, now: Resolved, cx: &mut Context<Tab
             state::load(tab, cx);
         }
         Some(changed) => {
-            if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) {
+            if let Some(Open { proposal: Some(proposal), scope, .. }) = tab.ui.reader.open.as_mut() {
                 proposal.account = account;
-                proposal.reconsider(&limits);
+                proposal.reconsider(scope, &limits);
             }
             tell(tab, changed);
         }
@@ -476,15 +531,13 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
     let held = proposal.ticket;
     Tab::work(
         cx,
-        move || courier.send(&request),
-        move |tab, sent, cx| {
+        move || (courier.send(&request), request.identity),
+        move |tab, (sent, identity), cx| {
             let Some(proposal) = standing(tab, epoch, held) else { return };
-            match sent {
-                Ok(()) => proposal.sending = Sending::Sent,
-                Err(error) => {
-                    (proposal.sending, proposal.told) = (Sending::Waiting, Some(error));
-                }
-            }
+            let error = sent.err();
+            proposal.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
+            proposal.told = error.clone();
+            proposal.gone = Some(Gone { identity, error, heard: proposal.shown });
             reread(tab, cx);
             cx.notify();
         },
@@ -524,9 +577,10 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
     }
     let limits = tab.ui.reader.limits.clone();
     let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.proposing().is_some()) else { return };
-    let Some(proposal) = open.proposal.as_deref_mut() else { return };
+    let Open { proposal: Some(proposal), scope, .. } = open else { return };
     match step {
         Step::Open => {}
+        Step::Include(..) | Step::IncludeAll(_) | Step::Write(_) | Step::Again if proposal.locked() => {}
         Step::Leave => {
             hide(&mut tab.ui);
             view::focus(&tab.ui, window);
@@ -543,17 +597,17 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         }
         Step::Include(key, on) => {
             proposal.tick(&key, on);
-            proposal.reconsider(&limits);
+            proposal.reconsider(scope, &limits);
         }
         Step::IncludeAll(on) => {
             let parts = proposal.material.as_ref().map_or(&[][..], |material| material.parts.as_slice());
             let keys: Vec<Key> = parts.iter().filter(|part| !on || part.findings.is_empty()).map(|part| part.key.clone()).collect();
             keys.iter().for_each(|key| proposal.tick(key, on));
-            proposal.reconsider(&limits);
+            proposal.reconsider(scope, &limits);
         }
         Step::Write(format) => {
             proposal.format = format;
-            proposal.reconsider(&limits);
+            proposal.reconsider(scope, &limits);
             if settings(cx).walkthrough != format {
                 Settings::update(cx, |settings| settings.walkthrough = format);
             }

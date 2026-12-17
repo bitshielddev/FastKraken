@@ -11,7 +11,7 @@ use crate::{
     file_view::{self, Contents, Origin, Version},
     image_diff, lfs,
     notice::short,
-    repository::{ChangedFile, DiffOptions},
+    repository::{ChangedFile, Diff, DiffOptions},
     syntax,
     view::{self, Selection},
 };
@@ -165,12 +165,11 @@ fn ends(change: &Change) -> Selection {
 }
 
 fn document(local: &Local, change: &Change, file: &ChangedFile, whole: bool) -> Result<DiffDoc, Problem> {
-    patched(local, change, file, whole).map(|(doc, _)| doc)
+    let diff = local.patch(change, Some(file), DiffOptions { whole_file: whole, ignore_whitespace: false })?;
+    Ok(built(local, change, &diff))
 }
 
-pub(super) fn patched(local: &Local, change: &Change, file: &ChangedFile, whole: bool) -> Result<(DiffDoc, String), Problem> {
-    let options = DiffOptions { whole_file: whole, ignore_whitespace: false };
-    let diff = local.patch(change, Some(file), options)?;
+pub(super) fn built(local: &Local, change: &Change, diff: &Diff) -> DiffDoc {
     let blobs = diff_doc::binary_blobs(&diff.text);
     let sizes = if blobs.is_empty() { Default::default() } else { local.repository().object_sizes(&blobs).unwrap_or_default() };
     let mut doc = DiffDoc::build(&Source {
@@ -179,10 +178,10 @@ pub(super) fn patched(local: &Local, change: &Change, file: &ChangedFile, whole:
         truncated: diff.truncated,
         sizes: &sizes,
         working_size: None,
-        options,
+        options: diff.options,
     });
     lfs::recognise(local.repository(), &mut doc, &ends(change));
-    Ok((doc, diff.text))
+    doc
 }
 
 fn compared(doc: DiffDoc, file: &ChangedFile, image: Option<image_diff::Request>, kind: Option<&str>) -> Sheet {

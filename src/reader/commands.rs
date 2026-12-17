@@ -73,6 +73,11 @@ fn always(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
     if open(ui, target) { Availability::unless(refused.map(str::to_owned)) } else { Availability::Hidden }
 }
 
+fn sized(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
+    let text = ui.reader.open.as_ref().is_some_and(|open| open.proposing().is_none() || open.exact());
+    always(ui, target, if text { refused } else { Some(LEAVE) })
+}
+
 fn walkthrough_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
     let Some(open) = ui.reader.open.as_ref().filter(|_| ui.reader.walkthroughs()) else { return Availability::Hidden };
     offered(ui, target, super::proposal::offered(open))
@@ -352,7 +357,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "reader.larger",
         Group::Reader,
         |_, _| "Larger text in Reader".into(),
-        |ui, target, _| always(ui, target, (ui.reader.look().size >= LARGEST).then_some("The text is as large as it goes")),
+        |ui, target, _| sized(ui, target, (ui.reader.look().size >= LARGEST).then_some("The text is as large as it goes")),
         |_, _| Some(view::Action::Reader(Action::Size(1))),
     )
     .words(&["reader", "type size", "font", "bigger"])
@@ -362,7 +367,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "reader.smaller",
         Group::Reader,
         |_, _| "Smaller text in Reader".into(),
-        |ui, target, _| always(ui, target, (ui.reader.look().size <= SMALLEST).then_some("The text is as small as it goes")),
+        |ui, target, _| sized(ui, target, (ui.reader.look().size <= SMALLEST).then_some("The text is as small as it goes")),
         |_, _| Some(view::Action::Reader(Action::Size(-1))),
     )
     .words(&["reader", "type size", "font"])

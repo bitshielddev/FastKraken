@@ -4,7 +4,8 @@ const NAMES: &[&str] = &[
     ".netrc", "_netrc", ".npmrc", ".pypirc", ".htpasswd", ".git-credentials", ".pgpass", ".dockercfg", "id_rsa", "id_dsa", "id_ecdsa",
     "id_ed25519", "credentials", "credentials.json", "master.key", "kubeconfig",
 ];
-const ENDINGS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk", "tfstate"];
+const ENDINGS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk", "tfstate", "tfvars", "env", "envrc"];
+const LONGEST: usize = 512;
 const SAMPLES: &[&str] = &["example", "sample", "template", "dist", "defaults"];
 
 const TOKENS: &[(&str, &str, usize)] = &[
@@ -39,7 +40,6 @@ pub(crate) fn named(path: &Path) -> bool {
     }
     let ending = name.rsplit_once('.').map(|(_, ending)| ending);
     NAMES.contains(&name.as_str())
-        || name == ".env"
         || name.starts_with(".env.")
         || ending.is_some_and(|ending| ENDINGS.contains(&ending))
         || (name.starts_with("secrets.") && !matches!(ending, Some("rs" | "py" | "js" | "ts" | "go" | "md" | "java" | "rb" | "swift" | "kt")))
@@ -57,12 +57,18 @@ fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
 }
 
+fn near(text: &str) -> &str {
+    &text[..text.floor_char_boundary(LONGEST)]
+}
+
 fn token(line: &str) -> Option<&'static str> {
     TOKENS.iter().find_map(|(start, what, least)| {
         let found = line.match_indices(start).any(|(at, _)| {
-            let fresh = !line[..at].chars().next_back().is_some_and(word);
-            let rest = line[at + start.len()..].split(|c| !word(c)).next().unwrap_or_default();
-            fresh && rest.len() >= *least && rest.bytes().any(|b| b.is_ascii_digit()) && !stands_in(rest)
+            if line[..at].chars().next_back().is_some_and(word) {
+                return false;
+            }
+            let rest = near(&line[at + start.len()..]).split(|c| !word(c)).next().unwrap_or_default();
+            rest.len() >= *least && rest.bytes().any(|b| b.is_ascii_digit()) && !stands_in(rest)
         });
         found.then_some(*what)
     })
@@ -108,7 +114,7 @@ fn assigned(line: &str) -> Option<&'static str> {
         if !label(&line[..at]) {
             return false;
         }
-        let rest = line[at + 1..].trim_start_matches([':', '=', '>']).trim_start();
+        let rest = near(&line[at + 1..]).trim_start_matches([':', '=', '>']).trim_start();
         let compared = line[at + 1..].starts_with(['=', '>']);
         let quoted = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
         let value = match quoted {
@@ -121,7 +127,7 @@ fn assigned(line: &str) -> Option<&'static str> {
             value.bytes().any(|b| b.is_ascii_punctuation()),
         ];
         let mixed = classes.iter().filter(|held| **held).count() >= 2;
-        let literal = |c: char| c.is_ascii_graphic() && !matches!(c, '(' | ')' | '<' | '>' | '{' | '}' | '[' | ']' | '&' | '|');
+        let literal = |c: char| c.is_ascii_graphic() && (quoted.is_some() || !matches!(c, '(' | ')' | '<' | '>' | '{' | '}' | '[' | ']' | '&' | '|'));
         let whole = value.chars().all(literal) && (quoted.is_some() || (!compared && classes[0] && classes[1] && !value.contains("::")));
         value.len() >= 8 && mixed && whole && !open(value) && !stands_in(value)
     });
@@ -141,12 +147,14 @@ mod tests {
         for path in [
             ".env", "deploy/.env.production", "keys/id_rsa", "keys/ID_ED25519", "server.pem", "tls/site.key", "store.p12", "app.keystore", ".npmrc",
             "home/.netrc", "aws/credentials", "secrets.yml", "ci/secrets.prod.json", "infra/main.tfstate", "service-account-prod.json", "vault.kdbx",
+            "prod.env", ".envrc", "infra/terraform.tfvars",
         ] {
             assert!(named(Path::new(path)), "{path}");
         }
         for path in [
             ".env.example", ".env.sample", "deploy/.env.template.local", "src/environment.rs", "src/secrets.rs", "keys.rs", "id_rsa.pub", "keyboard.md",
-            "docs/credentials.md", "monkey", "src/key.rs", "service-account.md", "README.md",
+            "docs/credentials.md", "monkey", "src/key.rs", "service-account.md", "README.md", "prod.env.example",
+            "src/env.rs",
         ] {
             assert!(!named(Path::new(path)), "{path}");
         }
@@ -170,12 +178,24 @@ mod tests {
             (joined(&["url = https://lena:", "harbour7@tiles.example.com/x"]), "a password in an address"),
             (joined(&["db_pass", "word = \"harbour-7-lights\""]), "a password or key"),
             (joined(&["  \"client_sec", "ret\": \"a8f5f167f44f4964e6c998dee827110c\","]), "a password or key"),
+            (joined(&["pass", "word := \"Tr0ub4dor&3(x)\""]), "a password or key"),
             (joined(&["API_KEY", "=a8f5f167f44f4964e6c9"]), "a password or key"),
             (joined(&["SECRET_TOK", "EN: q7w8e9r0t1"]), "a password or key"),
         ];
         for (line, what) in cases {
             assert_eq!(written(&line), Some(what), "{line}");
         }
+    }
+
+    #[test]
+    fn a_very_long_line_is_read_in_passing() {
+        let started = std::time::Instant::now();
+        for text in ["sk-", "npm_", "password:", "password: \"", "://a:b", "eyJ."] {
+            assert_eq!(written(&text.repeat(240_000 / text.len())), None, "{text}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        let late = format!("{} {}", "sk-".repeat(1_000), joined(&["AK", "IAQ2W3E4R5T6Y7U8I9"]));
+        assert_eq!(written(&late), Some("an AWS access key"));
     }
 
     #[test]
