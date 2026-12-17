@@ -84,6 +84,11 @@ fn walkthrough_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability 
 }
 
 fn file_offered(ui: &Ui, target: &Target, forward: bool) -> Availability {
+    if ui.reader.telling() {
+        let there = ui.reader.open.as_ref().is_some_and(|open| open.onwards(forward));
+        let end = if forward { "This is the last section" } else { "This is the first section" };
+        return offered(ui, target, (!there).then_some(end));
+    }
     let chapters = ui.reader.mode() == Some(Mode::Chapters);
     let beside = ui.reader.open.as_ref().is_some_and(|open| if chapters { open.chapter_beside(forward).is_some() } else { open.beside(forward).is_some() });
     let end = match (chapters, forward) {
@@ -93,6 +98,14 @@ fn file_offered(ui: &Ui, target: &Target, forward: bool) -> Availability {
         (false, false) => "This is the first file",
     };
     offered(ui, target, (!beside).then_some(end))
+}
+
+fn beside(ui: &Ui, [section, chapter, file]: [&'static str; 3]) -> &'static str {
+    match ui.reader.mode() {
+        _ if ui.reader.telling() => section,
+        Some(Mode::Chapters) => chapter,
+        _ => file,
+    }
 }
 
 fn link_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
@@ -231,7 +244,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.copy-section",
         Group::Reader,
-        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Copy the whole message" } else { "Copy section" }.into(),
+        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) && !ui.reader.telling() { "Copy the whole message" } else { "Copy section" }.into(),
         |ui, target, _| {
             let there = ui.reader.mode() == Some(Mode::Chapters) || ui.reader.view() == Some(View::Preview);
             offered(ui, target, (!there).then_some("Sections are copied from the preview of a document"))
@@ -265,7 +278,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.next-file",
         Group::Reader,
-        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Next chapter" } else { "Next file" }.into(),
+        |ui, _| beside(ui, ["Next section", "Next chapter", "Next file"]).into(),
         |ui, target, _| file_offered(ui, target, true),
         |_, _| Some(view::Action::Reader(Action::NextFile(true))),
     )
@@ -275,7 +288,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.previous-file",
         Group::Reader,
-        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Previous chapter" } else { "Previous file" }.into(),
+        |ui, _| beside(ui, ["Previous section", "Previous chapter", "Previous file"]).into(),
         |ui, target, _| file_offered(ui, target, false),
         |_, _| Some(view::Action::Reader(Action::NextFile(false))),
     )

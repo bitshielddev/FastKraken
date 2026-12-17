@@ -13,8 +13,10 @@ use super::{
     progress::{self, Progress},
     proposal::{self, Proposal},
     steer::{self, Landing, Reading, Rest},
+    telling,
     touches::Touch,
     trail::{self, Aim, Mode, Stop},
+    walkthrough::Walkthrough,
 };
 use crate::{
     Tab,
@@ -67,6 +69,8 @@ pub(crate) enum Action {
     Follow(To),
     NextLink(bool),
     CopySection(Option<usize>),
+    Tell(bool),
+    Section(usize),
     Return,
     Propose(proposal::Step),
     Back,
@@ -133,6 +137,8 @@ pub(super) struct Open {
     pub(super) chapters: Chapters,
     pub(super) trail: Vec<Stop>,
     pub(super) proposal: Option<Box<Proposal>>,
+    pub(super) walkthrough: Option<Box<Walkthrough>>,
+    pub(super) telling: bool,
     pub(super) stale: bool,
     pub(super) resume: Option<Progress>,
     pub(super) rebased: bool,
@@ -176,6 +182,8 @@ impl Open {
             chapters: Chapters::default(),
             trail: Vec::new(),
             proposal: None,
+            walkthrough: None,
+            telling: false,
             stale: false,
             resume: None,
             rebased: false,
@@ -267,6 +275,7 @@ impl Open {
         }
         match self.mode {
             Mode::Files => self.page.as_ref()?.prose(self.shown()),
+            Mode::Chapters if self.tells() => self.telling().map(|told| &told.prose),
             Mode::Chapters => self.chapter().map(|chapter| &chapter.prose),
         }
     }
@@ -443,7 +452,7 @@ impl State {
     pub(crate) fn applies(&self, choice: Choice) -> bool {
         let Some(open) = self.open.as_ref().filter(|open| open.proposing().is_none()) else { return false };
         if open.mode == Mode::Chapters {
-            return choice == Choice::Numbers && open.chapter().is_some();
+            return choice == Choice::Numbers && (open.chapter().is_some() || open.telling().is_some());
         }
         match choice {
             Choice::Wrap | Choice::Numbers => open.lines().is_some(),
@@ -705,6 +714,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 read(tab, Landing::First, cx);
             }
         }
+        Action::NextFile(forward) if tab.ui.reader.telling() => telling::step(tab, forward),
         Action::NextFile(forward) if tab.ui.reader.mode() == Some(Mode::Chapters) => chapters::step(tab, forward, cx),
         Action::NextFile(forward) => {
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
@@ -773,6 +783,14 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         }
         Action::CopySection(piece) => follow::copy_section(tab, piece, cx),
+        Action::Tell(on) => telling::tell(tab, on, window, cx),
+        Action::Section(section) => {
+            tab.ui.reader.contents = false;
+            if let Some(open) = tab.ui.reader.open.as_mut() {
+                open.list = List::Text;
+            }
+            telling::turn_to(tab, section);
+        }
         Action::Return => trail::back(tab, window, cx),
         Action::Propose(step) => proposal::dispatch(tab, step, window, cx),
         Action::Back => back(tab, window, cx),
@@ -1052,8 +1070,10 @@ fn landed(tab: &mut Tab, found: Resolved, rows: Vec<Commit>, touched: Option<Res
         None if chapters => {
             open.stale = true;
             open.note_chapter();
-            if let Some((oid, aim)) = open.resettle(&before) {
-                chapters::turn(tab, oid, aim, cx);
+            match open.resettle(&before) {
+                Some((oid, aim)) if open.tells() => (open.chapters.at, open.chapters.aim) = (Some(oid), Some(aim)),
+                Some((oid, aim)) => chapters::turn(tab, oid, aim, cx),
+                None => {}
             }
         }
         None => turn(tab, at, cx),
@@ -1398,6 +1418,7 @@ fn paint(tab: &mut Tab, plain: Plain, cx: &mut Context<Tab>) {
 
 pub(crate) fn recolour(tab: &mut Tab, cx: &mut Context<Tab>) {
     chapters::recolour(tab, cx);
+    telling::recolour(tab);
     let on = tab.ui.syntax.on;
     let Some(page) = tab.ui.reader.open.as_mut().and_then(|open| open.page.as_mut()) else { return };
     if on {
@@ -1493,6 +1514,7 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
         (Key::Step(_) | Key::First | Key::Last, _) => {
             let Some(step) = navigate::how(action, rows_in_view(&open.file_scroll, crate::theme::FILE_ROW)) else { return };
             match list {
+                List::Commits if open.tells() => telling::step_row(tab, step),
                 List::Commits if open.mode == Mode::Chapters => chapters::step_row(tab, step, window, cx),
                 List::Commits => step_commit(tab, step, window, cx),
                 _ => step_file(tab, step, cx),

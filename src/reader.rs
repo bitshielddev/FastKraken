@@ -6,11 +6,13 @@ mod breaks;
 mod brief;
 mod chapter;
 mod chapters;
+mod citing;
 mod commands;
 mod courier;
 mod flow;
 mod follow;
 mod galley;
+mod html;
 mod limits;
 mod local;
 mod look;
@@ -26,6 +28,7 @@ mod proposal;
 mod proposal_page;
 mod prose;
 mod push;
+mod rendition;
 mod request;
 mod scope;
 mod screen;
@@ -33,16 +36,22 @@ mod secrets;
 mod sheet;
 mod state;
 mod steer;
+mod story;
 mod target;
+mod telling;
 mod touches;
 mod trail;
 mod unseen;
+mod vocabulary;
+mod walkthrough;
 #[cfg(test)]
 mod chapter_tests;
 #[cfg(test)]
 mod document_tests;
 #[cfg(test)]
 mod request_tests;
+#[cfg(test)]
+mod walkthrough_tests;
 #[cfg(test)]
 mod tests;
 
@@ -73,4 +82,5 @@ pub(crate) use steer::{
     arrange, breaks, change_offered, code_at, face, from_view, hang, image, in_view, line_at, lines, piece, prose, reveal, run, scroll_to, step_change, text_key, text_shown,
     track, units, verbatim,
 };
+pub(crate) use story::atlas as atlas_article;
 pub(crate) use trail::Mode;

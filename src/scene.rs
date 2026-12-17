@@ -225,7 +225,9 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
                 _ => Some(Rehearsal::pretend(Means::Plan)),
             };
             let request = words.next().and_then(|most| most.parse().ok()).unwrap_or(LIMITS.request);
-            tab.ui.reader.rehearse(std::sync::Arc::new(Rehearsal::new(account)), Limits { request, ..LIMITS });
+            let courier = Rehearsal::new(account);
+            courier.answer(crate::reader::atlas_article);
+            tab.ui.reader.rehearse(std::sync::Arc::new(courier), Limits { request, ..LIMITS });
             Some(ask(Step::Open))
         }
         "askexact" => Some(ask(Step::Exact(argument != "back"))),
@@ -235,6 +237,10 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         }
         "askformat" => Some(ask(Step::Write(if argument == "markdown" { Format::Markdown } else { Format::Html }))),
         "askgenerate" => Some(ask(Step::Generate)),
+        "tell" => Some(Action::Reader(Read::Tell(argument != "original"))),
+        "tellsection" => Some(Action::Reader(Read::Section(index))),
+        "tellcite" => Some(Action::Reader(Read::Follow(crate::reader::To::Cite(index)))),
+        "tellopen" => Some(Action::Reader(Read::Follow(crate::reader::To::Source(index)))),
         "askleave" => Some(ask(Step::Leave)),
         "branches" => Some(Action::Refs(refs::Action::ToggleList)),
         "find" => {

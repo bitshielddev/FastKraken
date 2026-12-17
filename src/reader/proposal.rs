@@ -10,8 +10,10 @@ use super::{
     request::{Changed, Identity, Outgoing, Refusal, Request, Tally, refused},
     state::{self, Brush, List, Open, State},
     steer::{self, Landing, Reading},
+    telling,
     trail::{self, Aim, Kept, Stop},
     View,
+    walkthrough::{Fault, Walkthrough},
 };
 use crate::{
     Tab,
@@ -29,7 +31,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -198,7 +200,7 @@ impl Proposal {
 
     fn request(&self, scope: &Scope, limits: &Limits) -> Option<Request> {
         let (material, account) = (self.material.as_ref()?, self.account.as_ref()?);
-        Some(self.outgoing(limits)?.addressed(scope, &self.resolved, account, material))
+        Some(self.outgoing(limits)?.addressed(scope, &self.resolved, account, material, limits))
     }
 }
 
@@ -526,19 +528,30 @@ fn checked(tab: &mut Tab, approved: Request, now: Resolved, cx: &mut Context<Tab
 fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
     let epoch = tab.epoch;
     let Some(courier) = tab.ui.reader.courier.clone() else { return };
+    let Some(repo) = tab.repo.clone() else { return };
     let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) else { return };
     (proposal.sending, proposal.ticket) = (Sending::Going, ticket());
     let held = proposal.ticket;
     Tab::work(
         cx,
-        move || (courier.send(&request), request.identity),
-        move |tab, (sent, identity), cx| {
+        move || {
+            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, &AtomicBool::new(false)).map_err(Fault::text);
+            let answer = courier.send(&request).and_then(|answer| answer.map(read).transpose());
+            (answer, request.identity)
+        },
+        move |tab, (answer, identity), cx| {
             let Some(proposal) = standing(tab, epoch, held) else { return };
-            let error = sent.err();
+            let (told, error) = match answer {
+                Ok(told) => (told, None),
+                Err(error) => (None, Some(error)),
+            };
             proposal.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
             proposal.told = error.clone();
             proposal.gone = Some(Gone { identity, error, heard: proposal.shown });
-            reread(tab, cx);
+            match told {
+                Some(told) => telling::arrive(tab, told, cx),
+                None => reread(tab, cx),
+            }
             cx.notify();
         },
     );
@@ -561,8 +574,10 @@ fn look(tab: &mut Tab, key: &Key, window: &mut Window, cx: &mut Context<Tab>) {
     hide(&mut tab.ui);
     let stop = trail::here(&mut tab.ui.reader);
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
-    if let Some(Stop::Chapter { aim, .. }) = &stop {
-        open.chapters.aim = Some(*aim);
+    match &stop {
+        Some(Stop::Chapter { aim, .. }) => open.chapters.aim = Some(*aim),
+        Some(Stop::Walkthrough { aim, .. }) => open.chapters.told = Some(*aim),
+        _ => {}
     }
     open.push(Stop::Proposal(stop.map(Box::new)));
     let aim: Aim = landing.into();

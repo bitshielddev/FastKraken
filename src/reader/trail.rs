@@ -2,6 +2,7 @@ use super::{
     chapters, proposal,
     state::{self, At, List, Open, Return, State},
     steer::{self, Landing},
+    telling,
 };
 use crate::{Tab, repository::ChangedFile, view};
 use gpui::{Context, Window};
@@ -50,6 +51,13 @@ pub(super) enum Stop {
     Chapter { oid: String, aim: Aim, left: Option<Box<Left>> },
     File(Box<Kept>),
     Proposal(Option<Box<Stop>>),
+    Walkthrough { aim: Aim, left: Option<Box<Left>> },
+}
+
+impl Stop {
+    pub(super) fn based(&self) -> bool {
+        matches!(self, Self::Chapter { .. } | Self::Walkthrough { .. })
+    }
 }
 
 impl Kept {
@@ -86,6 +94,7 @@ pub(super) fn here(reader: &mut State) -> Option<Stop> {
     let open = reader.open.as_mut()?;
     match open.mode {
         Mode::Files => Some(Stop::File(Box::new(kept))),
+        Mode::Chapters if open.tells() => Some(Stop::Walkthrough { aim: kept.aim, left: open.chapters.left.take().map(Box::new) }),
         Mode::Chapters => Some(Stop::Chapter { oid: open.chapters.at.clone()?, aim: kept.aim, left: open.chapters.left.take().map(Box::new) }),
     }
 }
@@ -100,7 +109,7 @@ impl Open {
 
     pub(super) fn push(&mut self, stop: Stop) {
         if self.trail.len() >= LONGEST {
-            let base = usize::from(matches!(self.trail.first(), Some(Stop::Chapter { .. })));
+            let base = usize::from(self.trail.first().is_some_and(Stop::based));
             self.trail.remove(base);
         }
         self.trail.push(stop);
@@ -121,6 +130,7 @@ impl Open {
             Stop::Chapter { oid, .. } => self.listed(&At::Commit(oid.clone())),
             Stop::File(kept) => self.listed(&kept.at),
             Stop::Proposal(_) => true,
+            Stop::Walkthrough { .. } => self.walkthrough.is_some(),
         });
         self.trail = trail;
     }
@@ -128,6 +138,7 @@ impl Open {
     pub(super) fn back_to(&self) -> Option<(&'static str, String)> {
         Some(match self.trail.last()? {
             Stop::Proposal(_) => ("Back to the preview", "Back to what will be sent (Esc)".to_owned()),
+            Stop::Walkthrough { .. } => ("Back to paragraph", "Back to the walkthrough you were reading (Esc)".to_owned()),
             Stop::Chapter { .. } => ("Back to paragraph", "Back to the chapter you were reading (Esc)".to_owned()),
             Stop::File(kept) => {
                 let place = kept.path().map_or_else(|| "where you were".to_owned(), |path| path.display().to_string());
@@ -171,6 +182,12 @@ pub(super) fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
             }
             proposal::show(tab, cx);
         }
+        Stop::Walkthrough { aim, left } => {
+            if let Some(open) = tab.ui.reader.open.as_mut() {
+                open.chapters.left = left.map(|left| *left);
+            }
+            telling::turn(tab, aim);
+        }
         Stop::Chapter { oid, aim, left } => {
             if let Some(open) = tab.ui.reader.open.as_mut() {
                 open.chapters.left = left.map(|left| *left);
@@ -191,12 +208,17 @@ pub(super) fn switch(tab: &mut Tab, mode: Mode, window: &mut Window, cx: &mut Co
     let Some(open) = reader.open.as_mut() else { return };
     match mode {
         Mode::Chapters => {
-            if let Some(base) = open.trail.iter().position(|stop| matches!(stop, Stop::Chapter { .. })) {
+            if let Some(base) = open.trail.iter().position(Stop::based) {
                 open.trail.truncate(base + 1);
                 return back(tab, window, cx);
             }
             let trail = std::mem::take(&mut open.trail);
             open.chapters.left = kept.map(|kept| Left { kept, trail });
+            if open.telling && open.walkthrough.is_some() {
+                let aim = open.chapters.told.take().unwrap_or_else(|| Landing::Top.into());
+                telling::turn(tab, aim);
+                return view::focus(&tab.ui, window);
+            }
             let first = match &open.at {
                 At::Commit(oid) => Some(oid.clone()),
                 At::Together => None,
@@ -209,7 +231,8 @@ pub(super) fn switch(tab: &mut Tab, mode: Mode, window: &mut Window, cx: &mut Co
             }
         }
         Mode::Files => {
-            open.chapters.aim = kept.map(|kept| kept.aim);
+            let aim = kept.map(|kept| kept.aim);
+            if open.tells() { open.chapters.told = aim } else { open.chapters.aim = aim }
             match open.chapters.left.take() {
                 Some(Left { kept, trail }) => {
                     open.trail = trail;

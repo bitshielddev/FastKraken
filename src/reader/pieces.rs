@@ -1,4 +1,4 @@
-use super::article::{self, Align, Anchor, Article, Block, Kind, Note, Passage, Words};
+use super::article::{self, Align, Anchor, Article, Block, Cutout, Fact, Kind, Note, Passage, Setting, Style, Words};
 use crate::{file_view::Touch, syntax::Spans};
 use std::{
     collections::HashMap,
@@ -15,6 +15,14 @@ const BULLET: f32 = 1.6;
 const DIGIT: f32 = 0.6;
 const ENTRY: f32 = 3.2;
 const BLANK: f32 = 1.6;
+const OVER_SECTION: f32 = 3.2;
+const STEP: f32 = 2.5;
+const PAD: f32 = 1.2;
+const LEADING: f32 = 1.6;
+const PULLED: f32 = 1.1;
+const ASIDE: usize = 420;
+const ACROSS: f32 = 64.;
+const NARROW: f32 = 26.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -28,12 +36,22 @@ pub(crate) enum Role {
     Raw,
     Fixed,
     Aside,
+    Title,
+    Standfirst,
+    Intro,
+    Kicker,
+    Under,
+    Tag,
+    Pull,
+    Name,
+    Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Marker {
     Bullet,
     Number(u64),
+    Step(u64),
     Done(bool),
     File { file: usize, status: &'static str, open: bool },
 }
@@ -42,6 +60,44 @@ pub(crate) enum Marker {
 pub(crate) enum Inset {
     Quote { note: Option<Note>, nth: usize },
     List(f32),
+    Panel(f32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Seat {
+    #[default]
+    Main,
+    Margin(usize),
+    Lane { group: usize, lane: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holder {
+    Cutout(Cutout),
+    Evidence,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Panel {
+    pub(crate) holder: Holder,
+    pub(crate) pieces: Range<usize>,
+    pub(crate) depth: usize,
+    pub(crate) wide: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spread {
+    Columns,
+    Facts,
+    Compared,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Group {
+    pub(crate) spread: Spread,
+    pub(crate) lanes: usize,
+    pub(crate) depth: usize,
+    pub(crate) pieces: Range<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +109,8 @@ pub(crate) enum Form {
     Excerpt,
     Picture,
     Rule,
+    Opener,
+    Fact,
     Row { grid: usize, row: usize },
 }
 
@@ -82,6 +140,12 @@ pub(crate) struct Piece {
     pub(crate) gap: f32,
     pub(crate) breaks: usize,
     pub(crate) mark: Option<Touch>,
+    pub(crate) seat: Seat,
+    pub(crate) near: f32,
+    pub(crate) lead: f32,
+    pub(crate) tail: f32,
+    pub(crate) clear: bool,
+    pub(crate) full: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +175,8 @@ pub(crate) struct Prose {
     pub(crate) units: Vec<Unit>,
     pub(crate) grids: Vec<Grid>,
     pub(crate) fences: Vec<Fence>,
+    pub(crate) panels: Vec<Panel>,
+    pub(crate) groups: Vec<Group>,
     pub(crate) colours: HashMap<usize, Vec<Spans>>,
     pub(crate) passages: HashMap<usize, Arc<Passage>>,
     pub(crate) cut: bool,
@@ -144,6 +210,46 @@ struct Composer<'a> {
     quotes: usize,
     below: f32,
     tight: bool,
+    seat: Seat,
+    lead: f32,
+    full: bool,
+    within: bool,
+    pulled: bool,
+    margins: usize,
+    before: Option<(Option<Role>, f32)>,
+    owed: f32,
+    last: f32,
+}
+
+fn brief(blocks: &[Block]) -> Option<usize> {
+    let lengths = blocks.iter().map(|block| match &block.kind {
+        Kind::Paragraph(words) | Kind::Aside(words) => Some(words.text.len()),
+        Kind::List { items, .. } => items.iter().map(|item| brief(&item.blocks)).sum(),
+        _ => None,
+    });
+    lengths.sum()
+}
+
+fn broad(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match &block.kind {
+        Kind::Code { .. } | Kind::Excerpt(_) | Kind::Table { .. } | Kind::Columns(_) => true,
+        Kind::List { items, .. } | Kind::Steps(items) => items.iter().any(|item| broad(&item.blocks)),
+        _ => false,
+    })
+}
+
+fn compared(lanes: &[Vec<Block>]) -> bool {
+    lanes.iter().all(|lane| lane.iter().any(|block| matches!(block.kind, Kind::Code { .. } | Kind::Excerpt(_))))
+}
+
+fn over(role: Option<Role>, form: Form, above: f32, below: f32) -> f32 {
+    match role {
+        Some(Role::Heading(_)) if form != Form::Rule => UNDER_HEADING.max(above / 2.),
+        Some(Role::Title) => above.max(TEXT),
+        Some(Role::Kicker) => TIGHT / 2.,
+        Some(Role::Label | Role::Tag) => TIGHT,
+        _ => above.max(below),
+    }
 }
 
 impl Composer<'_> {
@@ -153,18 +259,29 @@ impl Composer<'_> {
         self.prose.units.extend(units.into_iter().map(|(role, words)| Unit { role, words, piece: at }));
         let joined = |last: &Piece| last.insets.iter().zip(&self.insets).take_while(|(was, is)| was == is).count();
         let joined = self.prose.pieces.last().map_or(0, joined);
-        let gap = match self.prose.pieces.last().map(|last| last.units.clone()) {
-            None => 0.,
-            Some(units) => match self.prose.units[units].first().map(|unit| unit.role) {
-                Some(Role::Heading(_)) if form != Form::Rule => UNDER_HEADING.max(above / 2.),
-                Some(Role::Label) => TIGHT,
-                _ => above.max(self.below),
-            },
+        let last = self.prose.pieces.last().map(|last| last.units.clone());
+        let role = last.clone().and_then(|units| self.prose.units[units].first()).map(|unit| unit.role);
+        let gap = if last.is_none() { 0. } else { over(role, form, above, self.below) };
+        let near = match self.before.take_if(|_| !matches!(self.seat, Seat::Margin(_))) {
+            Some((role, below)) => over(role, form, above, below),
+            None => gap,
         };
         self.below = match form {
-            Form::Text | Form::Lines | Form::Fixed | Form::Row { .. } => 0.,
+            Form::Text | Form::Lines | Form::Fixed | Form::Row { .. } | Form::Fact => 0.,
+            Form::Opener => TEXT,
             Form::Code | Form::Excerpt | Form::Picture | Form::Rule => APART,
         };
+        let length = self.prose.units.get(first).map_or(0, |unit| unit.words.text.len()) as f32;
+        let heads = matches!(self.prose.units.get(first).map(|unit| unit.role), Some(Role::Heading(1 | 2)));
+        let clear = heads || self.full || matches!(form, Form::Opener | Form::Code | Form::Excerpt | Form::Row { .. });
+        match self.seat {
+            Seat::Main if !clear => {
+                self.last = (length / ACROSS).ceil() + above / LEADING;
+                self.owed = (self.owed - self.last).max(0.);
+            }
+            Seat::Margin(_) => self.owed += (length / NARROW).ceil() + above / LEADING,
+            Seat::Main | Seat::Lane { .. } => self.owed = 0.,
+        }
         self.prose.pieces.push(Piece {
             anchor,
             mark: touched(lines, self.marks),
@@ -176,7 +293,13 @@ impl Composer<'_> {
             joined,
             markers: std::mem::take(&mut self.markers),
             gap,
+            near,
             breaks: 1,
+            seat: self.seat,
+            lead: std::mem::take(&mut self.lead),
+            tail: 0.,
+            clear,
+            full: self.full,
         });
         at
     }
@@ -230,7 +353,8 @@ impl Composer<'_> {
             }
             Kind::Paragraph(words) => {
                 let above = self.text();
-                self.add(at, Form::Text, vec![(Role::Body, words.clone())], above);
+                let role = if self.pulled { Role::Pull } else { Role::Body };
+                self.add(at, Form::Text, vec![(role, words.clone())], above);
             }
             Kind::Plain { words, fixed, blanks } => self.plain(at, words, *fixed, *blanks),
             Kind::Aside(words) => {
@@ -291,7 +415,151 @@ impl Composer<'_> {
                 self.prose.grids.push(Grid { aligned: aligned.clone(), pieces: start..self.prose.pieces.len() });
                 self.below = APART;
             }
+            Kind::Set(setting, words) => self.set(block, *setting, words),
+            Kind::Opener => {
+                self.add(at, Form::Opener, Vec::new(), OVER_SECTION);
+            }
+            Kind::Facts(facts) => self.facts(block, facts),
+            Kind::Columns(lanes) if self.seat != Seat::Main || lanes.len() < 2 => lanes.iter().for_each(|lane| self.blocks(lane, false)),
+            Kind::Columns(lanes) => self.columns(lanes),
+            Kind::Cutout(_, blocks) if self.within => self.blocks(blocks, false),
+            Kind::Cutout(cutout, blocks) => self.cutout(block, *cutout, blocks, outer),
+            Kind::Steps(items) => self.steps(block, items),
+            Kind::Terms(terms) => {
+                for term in terms {
+                    let name = Words { styles: vec![(0..term.name.text.len(), Style { strong: true, ..Style::default() })], ..term.name.clone() };
+                    self.add((block.anchor, &term.lines), Form::Text, vec![(Role::Body, name)], TEXT);
+                    self.insets.push(Inset::List(BULLET));
+                    let tight = std::mem::replace(&mut self.tight, true);
+                    self.blocks(&term.blocks, false);
+                    self.tight = tight;
+                    self.insets.pop();
+                }
+            }
+            Kind::Quoted(_) => {}
+            Kind::Evidence(blocks) => {
+                let held = (std::mem::take(&mut self.seat), std::mem::take(&mut self.pulled));
+                self.panel(Holder::Evidence, true, 0.9, APART, |composer| composer.blocks(blocks, false));
+                (self.seat, self.pulled) = held;
+            }
         }
+    }
+
+    fn set(&mut self, block: &Block, setting: Setting, words: &Words) {
+        let (role, above) = match setting {
+            Setting::Title => (Role::Title, OVER_HEADING[0]),
+            Setting::Standfirst => (Role::Standfirst, TEXT),
+            Setting::Intro => (Role::Intro, TEXT),
+            Setting::Kicker => (Role::Kicker, TEXT),
+            Setting::Caption => (Role::Under, UNDER_HEADING),
+            Setting::Source => (Role::Label, TEXT),
+        };
+        if setting == Setting::Caption {
+            self.below = 0.;
+        }
+        let piece = self.add((block.anchor, &block.lines), Form::Text, vec![(role, words.clone())], above);
+        match setting {
+            Setting::Title => {
+                self.name(&words.text, piece);
+                self.prose.sections.push(Section { piece, level: 0, line: block.lines.start });
+            }
+            Setting::Caption => self.below = APART,
+            _ => {}
+        }
+    }
+
+    fn lanes(&mut self, spread: Spread, count: usize, mut each: impl FnMut(&mut Self, usize)) {
+        let (group, start, depth) = (self.prose.groups.len(), self.prose.pieces.len(), self.insets.len());
+        self.prose.groups.push(Group { spread, lanes: count, depth, pieces: start..start });
+        for lane in 0..count {
+            self.seat = Seat::Lane { group, lane };
+            each(self, lane);
+        }
+        self.seat = Seat::Main;
+        self.prose.groups[group].pieces.end = self.prose.pieces.len();
+        self.below = APART * 1.2;
+    }
+
+    fn facts(&mut self, block: &Block, facts: &[Fact]) {
+        let lone = self.seat == Seat::Main;
+        let each = |composer: &mut Self, at: usize| {
+            let fact = &facts[at];
+            let units = vec![(Role::Name, fact.name.clone()), (Role::Value, fact.value.clone())];
+            let above = if at == 0 { APART * 2. } else { TEXT };
+            composer.add((block.anchor, &(block.lines.start + at as u32..block.lines.start + at as u32 + 1)), Form::Fact, units, above);
+        };
+        if lone {
+            return self.lanes(Spread::Facts, facts.len(), each);
+        }
+        (0..facts.len()).for_each(|at| each(self, at));
+    }
+
+    fn columns(&mut self, lanes: &[Vec<Block>]) {
+        let spread = if compared(lanes) { Spread::Compared } else { Spread::Columns };
+        let full = std::mem::replace(&mut self.full, spread == Spread::Compared);
+        self.lanes(spread, lanes.len(), |composer, lane| {
+            composer.below = APART;
+            composer.blocks(&lanes[lane], false);
+        });
+        self.full = full;
+    }
+
+    fn panel(&mut self, holder: Holder, wide: bool, pad: f32, apart: f32, fill: impl FnOnce(&mut Self)) {
+        let (start, depth, full) = (self.prose.pieces.len(), self.insets.len(), self.full);
+        (self.lead, self.full, self.below) = (pad, wide, self.below.max(apart));
+        self.insets.push(Inset::Panel(pad));
+        let tight = std::mem::take(&mut self.tight);
+        fill(self);
+        (self.tight, self.full, self.lead) = (tight, full, 0.);
+        self.insets.pop();
+        let end = self.prose.pieces.len();
+        if let Some(last) = self.prose.pieces[start..].last_mut() {
+            last.tail = pad;
+            self.prose.panels.push(Panel { holder, pieces: start..end, depth, wide });
+        }
+        self.below = apart;
+    }
+
+    fn cutout(&mut self, block: &Block, cutout: Cutout, blocks: &[Block], outer: bool) {
+        let room = self.owed < 1.;
+        let aside = outer && room && cutout != Cutout::Example && brief(blocks).is_some_and(|length| length <= ASIDE);
+        let sits = self.prose.pieces.last().is_some_and(|last| matches!(last.form, Form::Text) && last.seat == Seat::Main && last.tail == 0.);
+        let sits = sits && self.prose.units.last().is_some_and(|unit| matches!(unit.role, Role::Body | Role::Intro));
+        if aside && sits {
+            let role = self.prose.units.last().map(|unit| unit.role);
+            self.before = Some((role, self.below));
+            self.seat = Seat::Margin(self.margins);
+            self.margins += 1;
+            self.owed = PAD * 2. / LEADING - self.last;
+        }
+        self.within = true;
+        self.pulled = cutout == Cutout::Pull;
+        let pad = if self.pulled { PULLED } else { PAD };
+        self.panel(Holder::Cutout(cutout), broad(blocks), pad, APART * 1.2, |composer| {
+            if let Some(title) = cutout.title() {
+                let first = block.lines.start..block.lines.start + 1;
+                composer.add((block.anchor, &first), Form::Text, vec![(Role::Tag, Words::plain(title))], TEXT);
+            }
+            composer.blocks(blocks, false);
+        });
+        (self.within, self.pulled) = (false, false);
+        if matches!(self.seat, Seat::Margin(_)) {
+            self.seat = Seat::Main;
+        }
+    }
+
+    fn steps(&mut self, block: &Block, items: &[article::Item]) {
+        let outside = std::mem::take(&mut self.tight);
+        for (index, item) in items.iter().enumerate() {
+            self.markers.push((self.insets.len(), Marker::Step(index as u64 + 1)));
+            self.insets.push(Inset::List(STEP));
+            if item.blocks.is_empty() {
+                self.add((block.anchor, &item.lines), Form::Text, vec![(Role::Body, Words::default())], TEXT);
+            }
+            self.blocks(&item.blocks, false);
+            self.insets.pop();
+        }
+        self.tight = outside;
     }
 
     fn list(&mut self, block: &Block, first: Option<u64>, loose: bool, items: &[article::Item]) {
@@ -390,6 +658,11 @@ impl Prose {
         let rest = &self.sections[at.map_or(0, |at| at + 1)..];
         let next = rest.iter().find(|section| section.level <= level);
         at.map_or(1, |at| self.sections[at].line)..next.map_or(u32::MAX, |next| next.line)
+    }
+
+    pub(super) fn outline(&self, level: u8) -> impl Iterator<Item = (usize, &str)> {
+        let held = self.sections.iter().filter(move |section| section.level == level);
+        held.filter_map(|section| Some((section.piece, self.text(self.pieces[section.piece].units.start)?)))
     }
 
     pub(crate) fn heads(&self, piece: usize) -> bool {

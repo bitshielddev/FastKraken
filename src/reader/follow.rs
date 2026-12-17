@@ -27,7 +27,7 @@ pub(super) fn brief(text: &str) -> String {
     }
 }
 
-fn say(tab: &mut Tab, title: impl Into<String>, detail: impl Into<String>) {
+pub(super) fn say(tab: &mut Tab, title: impl Into<String>, detail: impl Into<String>) {
     tab.ui.notices.show(Notice::new(Tone::Info, title, detail).lasting(KEPT));
 }
 

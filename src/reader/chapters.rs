@@ -5,6 +5,7 @@ use super::{
     progress,
     state::{Brush, List, Open, State},
     steer::{self, Landing},
+    telling,
     trail::{self, Aim, Left, Mode},
 };
 use crate::{
@@ -25,13 +26,14 @@ pub(super) struct Chapters {
     pub(super) problem: Option<Problem>,
     pub(super) left: Option<Left>,
     pub(super) aim: Option<Aim>,
+    pub(super) told: Option<Aim>,
     pub(super) lost: Option<String>,
     brush: Brush,
 }
 
 impl Open {
     pub(super) fn chapter(&self) -> Option<&Chapter> {
-        self.chapters.held.as_ref().filter(|_| self.mode == Mode::Chapters && self.proposing().is_none())
+        self.chapters.held.as_ref().filter(|_| self.mode == Mode::Chapters && !self.tells() && self.proposing().is_none())
     }
 
     pub(super) fn chapter_count(&self) -> usize {
@@ -74,7 +76,7 @@ pub(super) fn turn(tab: &mut Tab, oid: String, aim: Aim, cx: &mut Context<Tab>) 
     let (epoch, colour) = (tab.epoch, tab.ui.syntax.on);
     let ticket = tab.ui.reader.turned();
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
-    open.mode = Mode::Chapters;
+    (open.mode, open.telling) = (Mode::Chapters, false);
     open.chapters.at = Some(oid.clone());
     open.chapters.problem = None;
     if let Some(index) = open.chapter_index() {
@@ -185,7 +187,7 @@ fn recompose(reader: &mut State, landing: Landing) {
     let Some(chapter) = open.chapters.held.as_mut() else { return };
     let byline = chapter.prose.units.get(1).map(|unit| unit.words.text.to_string()).unwrap_or_default();
     chapter.compose(&byline);
-    if open.mode != Mode::Chapters {
+    if open.mode != Mode::Chapters || open.tells() {
         return;
     }
     let text = open.leaf_text();
@@ -220,7 +222,11 @@ pub(super) fn recolour(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 pub(super) fn follow(tab: &mut Tab, to: &To, cx: &mut Context<Tab>) {
+    if tab.ui.reader.open.as_ref().is_some_and(Open::tells) {
+        return telling::follow(tab, to, cx);
+    }
     match to {
+        To::Cite(_) => {}
         To::Fold(file) => fold(tab, *file, cx),
         To::Source(source) => visit(tab, *source, cx),
         To::Written(_) => {}
@@ -289,12 +295,12 @@ impl Open {
 
 impl State {
     pub(crate) fn chapter(&self) -> Option<&String> {
-        let open = self.open.as_ref().filter(|open| open.mode == Mode::Chapters)?;
+        let open = self.open.as_ref().filter(|open| open.mode == Mode::Chapters && !open.tells())?;
         open.chapters.at.as_ref()
     }
 
     pub(crate) fn numbered(&self) -> Option<String> {
-        self.open.as_ref().filter(|open| open.mode == Mode::Chapters).map(Open::numbered)
+        self.open.as_ref().filter(|open| open.mode == Mode::Chapters).map(Open::placed)
     }
 
     pub(crate) fn unfolded_files(&self) -> Vec<PathBuf> {

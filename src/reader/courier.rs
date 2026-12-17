@@ -33,20 +33,23 @@ impl Account {
 pub(crate) trait Courier: Send + Sync {
     fn account(&self) -> Option<Account>;
 
-    fn send(&self, request: &Request) -> Result<(), String>;
+    fn send(&self, request: &Request) -> Result<Option<String>, String>;
 }
+
+type Answer = Box<dyn Fn(&Request) -> String + Send>;
 
 pub(crate) struct Rehearsal {
     account: Mutex<Option<Account>>,
     sent: Mutex<Vec<Request>>,
     failure: Mutex<Option<String>>,
     held: Mutex<bool>,
+    answer: Mutex<Option<Answer>>,
     freed: Condvar,
 }
 
 impl Rehearsal {
     pub(crate) fn new(account: Option<Account>) -> Self {
-        Self { account: Mutex::new(account), sent: Mutex::default(), failure: Mutex::default(), held: Mutex::default(), freed: Condvar::new() }
+        Self { account: Mutex::new(account), sent: Mutex::default(), failure: Mutex::default(), held: Mutex::default(), answer: Mutex::default(), freed: Condvar::new() }
     }
 
     pub(crate) fn pretend(means: Means) -> Account {
@@ -65,6 +68,10 @@ impl Rehearsal {
         *self.failure.lock().unwrap_or_else(|held| held.into_inner()) = error.map(str::to_owned);
     }
 
+    pub(crate) fn answer(&self, answer: impl Fn(&Request) -> String + Send + 'static) {
+        *self.answer.lock().unwrap_or_else(|held| held.into_inner()) = Some(Box::new(answer));
+    }
+
     pub(crate) fn hold(&self, held: bool) {
         *self.held.lock().unwrap_or_else(|held| held.into_inner()) = held;
         self.freed.notify_all();
@@ -80,10 +87,13 @@ impl Courier for Rehearsal {
         self.account.lock().unwrap_or_else(|held| held.into_inner()).clone()
     }
 
-    fn send(&self, request: &Request) -> Result<(), String> {
+    fn send(&self, request: &Request) -> Result<Option<String>, String> {
         self.sent.lock().unwrap_or_else(|held| held.into_inner()).push(request.clone());
         let held = self.held.lock().unwrap_or_else(|held| held.into_inner());
         drop(self.freed.wait_timeout_while(held, PATIENCE, |held| *held));
-        self.failure.lock().unwrap_or_else(|held| held.into_inner()).clone().map_or(Ok(()), Err)
+        if let Some(failure) = self.failure.lock().unwrap_or_else(|held| held.into_inner()).clone() {
+            return Err(failure);
+        }
+        Ok(self.answer.lock().unwrap_or_else(|held| held.into_inner()).as_ref().map(|answer| answer(request)))
     }
 }

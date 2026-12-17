@@ -174,7 +174,7 @@ pub(super) fn of(reader: &State) -> Option<Progress> {
         _ => None,
     });
     let (files, chapter) = match open.mode {
-        Mode::Chapters => (open.chapters.left.as_ref().map(|left| &left.kept), Some(now.aim)),
+        Mode::Chapters => (open.chapters.left.as_ref().map(|left| &left.kept), if open.tells() { open.chapters.aim } else { Some(now.aim) }),
         Mode::Files => {
             let left = open.trail.iter().find_map(|stop| if let Stop::Chapter { aim, .. } = stop { Some(*aim) } else { None });
             (if now.guest.is_some() { home } else { Some(&now) }, left.or(open.chapters.aim))

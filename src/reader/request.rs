@@ -29,6 +29,7 @@ pub(crate) struct Request {
     pub(crate) input: String,
     pub(crate) manifest: Manifest,
     pub(crate) omitted: usize,
+    pub(crate) longest: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +80,14 @@ impl Identity {
 
     pub(crate) fn format(&self) -> Format {
         self.format
+    }
+
+    pub(super) fn resolved(&self) -> &Resolved {
+        &self.resolved
+    }
+
+    pub(super) fn single(&self) -> bool {
+        matches!(self.scope, Scope::Commit(_))
     }
 
     pub(crate) fn changed(&self, now: &Self) -> Option<Changed> {
@@ -197,11 +206,11 @@ impl Outgoing {
         format!("{}\n{}", self.instruction, self.input)
     }
 
-    pub(crate) fn addressed(self, scope: &Scope, resolved: &Resolved, account: &Account, material: &Material) -> Request {
+    pub(crate) fn addressed(self, scope: &Scope, resolved: &Resolved, account: &Account, material: &Material, limits: &Limits) -> Request {
         let identity = Identity::new(scope, resolved, account, &self);
         let parts = || material.parts.iter().filter(|part| self.included.contains(&part.key));
         let ids: HashSet<&str> = parts().flat_map(|part| part.ids.iter().map(String::as_str)).collect();
         let omitted = material.parts.len() + material.left.len() - parts().count();
-        Request { identity, manifest: material.manifest.only(&ids), omitted, instruction: self.instruction, input: self.input }
+        Request { identity, manifest: material.manifest.only(&ids), omitted, longest: limits.article, instruction: self.instruction, input: self.input }
     }
 }

@@ -178,7 +178,7 @@ pub(super) fn paragraphs(body: &str) -> Vec<Written> {
     found
 }
 
-fn linked(parts: &[(&str, Option<To>)]) -> Words {
+pub(super) fn linked(parts: &[(&str, Option<To>)]) -> Words {
     let (mut text, mut links) = (String::new(), Vec::new());
     for (part, to) in parts {
         let start = text.len();

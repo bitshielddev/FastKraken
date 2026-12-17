@@ -26,6 +26,7 @@ pub(crate) enum To {
     Written(String),
     Fold(usize),
     Source(usize),
+    Cite(usize),
 }
 
 impl From<&str> for To {
@@ -113,6 +114,51 @@ impl Passage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Setting {
+    Title,
+    Standfirst,
+    Intro,
+    Kicker,
+    Caption,
+    Source,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Cutout {
+    Key,
+    Example,
+    Inference,
+    Gap,
+    Pull,
+    Aside,
+}
+
+impl Cutout {
+    pub(crate) fn title(self) -> Option<&'static str> {
+        match self {
+            Self::Key => Some("Key idea"),
+            Self::Example => Some("Worked example"),
+            Self::Inference => Some("Inference"),
+            Self::Gap => Some("Gap in the evidence"),
+            Self::Pull | Self::Aside => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fact {
+    pub(crate) name: Words,
+    pub(crate) value: Words,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Term {
+    pub(crate) name: Words,
+    pub(crate) lines: Range<u32>,
+    pub(crate) blocks: Vec<Block>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Heading { level: u8, words: Words },
@@ -129,6 +175,15 @@ pub(crate) enum Kind {
     Picture(Words),
     Source(Arc<str>),
     Rule,
+    Set(Setting, Words),
+    Opener,
+    Facts(Vec<Fact>),
+    Columns(Vec<Vec<Block>>),
+    Cutout(Cutout, Vec<Block>),
+    Steps(Vec<Item>),
+    Terms(Vec<Term>),
+    Quoted(String),
+    Evidence(Vec<Block>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +199,7 @@ pub(crate) struct Article {
     pub(crate) cut: bool,
 }
 
+const EVIDENCE: u64 = 23;
 const SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
 pub(crate) fn print(text: &str) -> u64 {
@@ -161,7 +217,11 @@ impl Block {
 
     fn settle(&mut self, under: u64, seen: &mut Seen) -> u64 {
         let within = |print: u64, blocks: &mut [Block], seen: &mut Seen| {
-            blocks.iter_mut().fold(print, |print, block| mixed(print, &block.settle(under, seen).to_le_bytes()))
+            blocks.iter_mut().fold(print, |print, block| {
+                let added = matches!(block.kind, Kind::Evidence(_));
+                let held = block.settle(under, seen);
+                if added { print } else { mixed(print, &held.to_le_bytes()) }
+            })
         };
         let print = match &mut self.kind {
             Kind::Heading { level, words } => mixed(mixed(SEED, &[1, *level]), words.text.as_bytes()),
@@ -184,6 +244,18 @@ impl Block {
                 mixed(mixed(SEED, &[13]), words.text.as_bytes())
             }
             Kind::Excerpt(passage) => mixed(mixed(SEED, &[14]), passage.text.as_bytes()),
+            Kind::Set(setting, words) => mixed(mixed(SEED, &[15, *setting as u8]), words.text.as_bytes()),
+            Kind::Opener => mixed(SEED, &[16]),
+            Kind::Facts(facts) => {
+                let words = facts.iter().flat_map(|fact| [&fact.name, &fact.value]);
+                words.fold(mixed(SEED, &[17]), |print, words| mixed(mixed(print, words.text.as_bytes()), &[0]))
+            }
+            Kind::Columns(lanes) => lanes.iter_mut().fold(mixed(SEED, &[18]), |print, lane| within(print, lane, seen)),
+            Kind::Cutout(cutout, blocks) => within(mixed(SEED, &[19, *cutout as u8]), blocks, seen),
+            Kind::Steps(items) => items.iter_mut().fold(mixed(SEED, &[20]), |print, item| within(print, &mut item.blocks, seen)),
+            Kind::Terms(terms) => terms.iter_mut().fold(mixed(SEED, &[21]), |print, term| within(mixed(print, term.name.text.as_bytes()), &mut term.blocks, seen)),
+            Kind::Quoted(to) => mixed(mixed(SEED, &[22]), to.as_bytes()),
+            Kind::Evidence(blocks) => blocks.iter_mut().fold(mixed(SEED, &[23]), |print, block| mixed(print, &block.settle(EVIDENCE, seen).to_le_bytes())),
         };
         let nth = seen.entry((print, under)).or_default();
         self.anchor = Anchor { print, under, nth: *nth };
@@ -197,7 +269,11 @@ impl Article {
         let mut seen = Seen::new();
         let mut over: Vec<(u8, u64)> = Vec::new();
         for block in &mut blocks {
-            let heading = if let Kind::Heading { level, .. } = block.kind { Some(level) } else { None };
+            let heading = match block.kind {
+                Kind::Heading { level, .. } => Some(level),
+                Kind::Set(Setting::Title, _) => Some(1),
+                _ => None,
+            };
             over.truncate(heading.map_or(over.len(), |level| over.partition_point(|(above, _)| *above < level)));
             let under = over.last().map_or(0, |(_, print)| *print);
             let print = block.settle(under, &mut seen);

@@ -560,6 +560,7 @@ pub(crate) fn title(ui: &Ui) -> &'static str {
         Some(Surface::Diff) if ui.diff.file.is_some() => "Find in file…",
         Some(Surface::Diff) => "Find in diff…",
         Some(Surface::Resolver) => "Find in conflict…",
+        Some(Surface::Reader) if ui.reader.telling() => "Find in walkthrough…",
         Some(Surface::Reader) if ui.reader.mode() == Some(crate::reader::Mode::Chapters) => "Find in chapter…",
         Some(Surface::Reader) if ui.reader.view() == Some(crate::reader::View::Diff) => "Find in diff…",
         Some(Surface::Reader) => "Find in file…",

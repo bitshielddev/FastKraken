@@ -516,7 +516,7 @@ fn unticked_files_take_their_patch_name_and_references_with_them() {
     let outgoing = proposal.outgoing(&LIMITS).unwrap();
     assert!(outgoing.input.contains("4 files changed, 3 included\nleft out: 1 file\n"));
     assert!(!outgoing.input.contains("file src/contours.rs") && !outgoing.input.contains("LABEL_EVERY"), "{}", outgoing.input);
-    let request = outgoing.addressed(&feature(), &resolved, &Rehearsal::pretend(Means::Key), &material);
+    let request = outgoing.addressed(&feature(), &resolved, &Rehearsal::pretend(Means::Key), &material, &LIMITS);
     for id in &held.ids {
         assert!(!request.input.contains(id.as_str()));
         assert_eq!(request.manifest.cite(id, None), Err(Mistake::Unknown));
@@ -579,7 +579,7 @@ fn an_approval_covers_one_scope_one_account_one_format_and_one_set_of_sources() 
     let (resolved, material) = desk.read(&feature());
     let account = Rehearsal::pretend(Means::Plan);
     let request = |scope: &Scope, resolved: &Resolved, account: &Account, format: Format, included: &BTreeSet<Key>| -> Request {
-        Outgoing::new(&material, included, format, &LIMITS).addressed(scope, resolved, account, &material)
+        Outgoing::new(&material, included, format, &LIMITS).addressed(scope, resolved, account, &material, &LIMITS)
     };
     let approved = request(&feature(), &resolved, &account, Format::Html, &all(&material));
     let same = request(&feature(), &resolved, &account, Format::Html, &all(&material));
@@ -622,8 +622,8 @@ fn the_rehearsal_keeps_what_it_was_given() {
     let courier = Rehearsal::new(None);
     assert_eq!(courier.account(), None);
     courier.switch(Some(Rehearsal::pretend(Means::Key)));
-    let request = Outgoing::new(&material, &all(&material), Format::Html, &LIMITS).addressed(&feature(), &resolved, &courier.account().unwrap(), &material);
-    assert_eq!(courier.send(&request), Ok(()));
+    let request = Outgoing::new(&material, &all(&material), Format::Html, &LIMITS).addressed(&feature(), &resolved, &courier.account().unwrap(), &material, &LIMITS);
+    assert_eq!(courier.send(&request), Ok(None));
     courier.fail(Some("The line is down."));
     assert_eq!(courier.send(&request), Err("The line is down.".to_owned()));
     assert_eq!(courier.sent(), [request.clone(), request]);

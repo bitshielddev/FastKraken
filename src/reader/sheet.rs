@@ -29,6 +29,9 @@ const SPARE: usize = 12;
 const LISTED: usize = 8;
 const WAIT: Duration = Duration::from_millis(600);
 const PICTURE: f32 = 420.;
+const WRITTEN: &str = "AI walkthrough";
+const PROOF: &str = "A numbered reference opens what a claim rests on. It shows where to look and does not prove the claim.";
+const OUTDATED: &str = "The commits changed after this was written, so it may no longer describe them.";
 const EARLIER: &str = "The file as this commit left it. Later commits here may change it again.";
 
 fn remark(text: String) -> Div {
@@ -105,7 +108,7 @@ impl Open {
     }
 
     pub(super) fn copied(&self) -> &'static str {
-        if self.mode == Mode::Chapters { "Copy the whole message (⇧⌘C)" } else { "Copy section (⇧⌘C)" }
+        if self.mode == Mode::Chapters && !self.tells() { "Copy the whole message (⇧⌘C)" } else { "Copy section (⇧⌘C)" }
     }
 
     fn before_the_tip(&self) -> bool {
@@ -640,14 +643,65 @@ fn chapter<T: Desk>(ui: &Ui, open: &Open, window: &Window, cx: &mut Context<T>) 
     }
     let Some(prose) = open.prose() else { return told([waiting()]) };
     let text = prose::body(ui, open, prose, window, cx);
-    div().flex().flex_col().child(text.flex_shrink_0()).children(ended(open, cx))
+    let last = if open.tells() { closing(open) } else { ended(open, cx) };
+    div().flex().flex_col().child(text.flex_shrink_0()).children(last)
+}
+
+fn closing(open: &Open) -> Option<Div> {
+    open.telling()?.cut.then(|| remark("The article was too long to lay out whole, so part of it is left out.".to_owned()).mt(px(24.)))
+}
+
+fn kinds<T: Desk>(open: &Open, cx: &mut Context<T>) -> Option<Div> {
+    open.walkthrough.as_ref()?;
+    let tells = open.tells();
+    let kind = |id, label, on: bool, tip: &'static str, cx: &mut Context<T>| {
+        kit::segment(id, label, None, tells == on, view::Action::Reader(Action::Tell(on)), cx).tooltip(kit::tip(tip))
+    };
+    let kinds = kit::segmented()
+        .child(kind("reader-original", "Original commits", false, "One chapter for each commit, as it was written", cx))
+        .child(kind("reader-told", "AI walkthrough", true, "The article written from these changes", cx));
+    Some(div().flex().child(kinds))
+}
+
+fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
+    let told = open.telling()?;
+    let small = |text: String, ink: u32| div().text_size(px(TEXT_SMALL)).text_color(rgb(ink)).child(text);
+    let label = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .flex_shrink_0()
+        .child(kit::icon("pencil").size(px(12.)).text_color(rgb(palette().accent)))
+        .child(small(WRITTEN.to_owned(), palette().text).font_weight(FontWeight::SEMIBOLD));
+    let again = kit::btn("reader-told-again", "Generate again…").small().on(view::Action::Reader(Action::Propose(super::Step::Open)), cx);
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().flex().flex_wrap().gap_x_3().child(label).child(small(told.covered(), palette().text_2)))
+            .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)))
+            .when(open.outdated(), |d| d.child(div().pt(px(6.)).flex().items_center().gap_3().child(remark(OUTDATED.to_owned())).child(again))),
+    )
+}
+
+fn opening<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
+    let kinds = if ui.reader.quiet { None } else { kinds(open, cx) };
+    let credited = credited(ui, open, cx);
+    if kinds.is_none() && credited.is_none() {
+        return div().flex_shrink_0().h(px(36.));
+    }
+    let below = if credited.is_some() { 34. } else { 22. };
+    let head = div().pt(px(16.)).pb(px(below)).flex().flex_col().gap(px(18.)).children(kinds).children(credited);
+    div().flex_shrink_0().child(lane(open, head))
 }
 
 pub(super) fn render<T: Desk>(app: &T, open: &Open, window: &Window, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     if open.mode == Mode::Chapters {
         let body = chapter(ui, open, window, cx);
-        return page(ui, open, div().flex_shrink_0().h(px(36.)), None, body, cx);
+        let head = opening(ui, open, cx);
+        return page(ui, open, head, None, body, cx);
     }
     let (quiet, text) = (ui.reader.quiet, &open.text);
     let warnings = open.page.as_ref().and_then(|page| page.sheet(open.shown()).ok()).map(|sheet| sheet.warnings.clone()).unwrap_or_default();
@@ -733,18 +787,20 @@ fn footing() -> Div {
 }
 
 fn turning<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
-    let there = |forward| open.chapter_beside(forward).is_some();
+    let there = |forward| open.onwards(forward);
+    let tells = open.tells();
+    let label = |chapter: &'static str, section: &'static str| if tells { section } else { chapter };
     let action = |forward| view::Action::Reader(Action::NextFile(forward));
     footing()
         .child(
-            step("reader-previous-chapter", "Previous chapter", "Previous chapter (⌥←)", "chevron-left", false, false)
+            step("reader-previous-chapter", label("Previous chapter", "Previous section"), label("Previous chapter (⌥←)", "Previous section (⌥←)"), "chevron-left", false, false)
                 .enabled(there(false))
                 .on(action(false), cx),
         )
         .child(kit::grow())
-        .child(kit::muted(open.numbered()))
+        .child(kit::muted(open.placed()))
         .child(kit::grow())
-        .child(step("reader-next-chapter", "Next chapter", "Next chapter (⌥→)", "chevron-right", true, true).enabled(there(true)).on(action(true), cx))
+        .child(step("reader-next-chapter", label("Next chapter", "Next section"), label("Next chapter (⌥→)", "Next section (⌥→)"), "chevron-right", true, true).enabled(there(true)).on(action(true), cx))
 }
 
 pub(super) fn foot<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {

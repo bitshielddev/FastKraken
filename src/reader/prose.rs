@@ -1,9 +1,9 @@
 use super::{
     Action, Look,
-    article::{Align, Note, Passage, Style, To, Words},
+    article::{Align, Cutout, Note, Passage, Style, To, Words},
     breaks::{self, Cluster},
     galley::{Column, Galley, Laid, SIGN, Scale, Setter},
-    pieces::{Form, Inset, Marker, Piece, Prose, Role},
+    pieces::{Form, Holder, Inset, Marker, Panel, Piece, Prose, Role},
     state::Open,
     steer::Frame,
     target::{self, Target},
@@ -20,7 +20,7 @@ use crate::{
     view::{self, ActivateControl, Desk, Ui},
 };
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Div, Font, FontStyle, FontWeight, HitboxBehavior, MouseButton, MouseDownEvent, Pixels, Point,
+    AnyElement, BorderStyle, Bounds, Context, CursorStyle, Div, Font, FontStyle, FontWeight, HitboxBehavior, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, ShapedLine, SharedString, StrikethroughStyle, TextRun, UnderlineStyle, Window, canvas, div, fill, point, prelude::*, rgb, size,
 };
 use std::{cell::Cell, collections::BTreeMap, ops::Range, rc::Rc};
@@ -33,7 +33,7 @@ pub(super) fn scale(look: &Look, face: &Face, frame: &Frame, margin: f32) -> Sca
     let zoom = zoom();
     let wide = ((frame.width - frame.gutter - margin) * zoom).max(1.);
     Scale {
-        body: look.body().size * zoom,
+        body: (look.body().size + frame.larger) * zoom,
         code: face.size as f32 * zoom,
         code_line: (face.line() * zoom).round(),
         cell: frame.cell * zoom,
@@ -42,6 +42,7 @@ pub(super) fn scale(look: &Look, face: &Face, frame: &Frame, margin: f32) -> Sca
         wide,
         zoom,
         numbers: look.numbers,
+        margin: (frame.margin * zoom).round(),
     }
 }
 
@@ -78,10 +79,10 @@ impl<'a> Press<'a> {
         if style.code || style.raw || matches!(role, Role::Code | Role::Raw | Role::Fixed) {
             font.family = self.mono.clone();
         }
-        if matches!(role, Role::Heading(_) | Role::Head | Role::Label) {
+        if matches!(role, Role::Heading(_) | Role::Head | Role::Label | Role::Tag | Role::Value | Role::Kicker | Role::Pull) {
             font.weight = FontWeight::SEMIBOLD;
         }
-        if style.strong {
+        if style.strong || role == Role::Title {
             font.weight = FontWeight::BOLD;
         }
         if style.slanted {
@@ -119,11 +120,13 @@ impl<'a> Press<'a> {
                 colour_at += 1;
             }
             let style = styles.get(style_at).filter(|(held, _)| held.start <= from).map_or(Style::default(), |(_, style)| *style);
-            let linked = links.get(link_at).is_some_and(|link| link.range.start <= from);
+            let link = links.get(link_at).filter(|link| link.range.start <= from);
+            let (linked, cited) = (link.is_some(), link.is_some_and(|link| matches!(link.to, To::Cite(_))));
             let token = colours.get(colour_at).filter(|(held, _)| held.start <= from).map(|(_, token)| *token);
             let base = inks.map_or(palette().text, |inks| inks.base);
             let ink = match () {
                 _ if focus.iter().any(|hit| hit.start <= from && hit.end > from) => palette().find_current_ink,
+                _ if cited && style.slanted => palette().text_3,
                 _ if linked => palette().accent,
                 _ if style.raw => palette().text_3,
                 _ if style.picture => palette().text_2,
@@ -136,7 +139,7 @@ impl<'a> Press<'a> {
                 font: self.font(role, style),
                 color: rgb(ink).into(),
                 background_color: None,
-                underline: linked.then(|| line(ink)),
+                underline: (linked && !cited).then(|| line(ink)),
                 strikethrough: style.struck.then(|| StrikethroughStyle { thickness: px(1.), color: Some(rgb(ink).into()) }),
             }
         });
@@ -211,12 +214,13 @@ struct Plate {
     bounds: Bounds<Pixels>,
     ground: Option<u32>,
     border: Option<u32>,
+    dashed: bool,
     radius: f32,
 }
 
 fn plate(x: f32, y: f32, width: f32, height: f32, ground: u32) -> Plate {
     let bounds = Bounds::new(point(gpui::px(x), gpui::px(y)), size(gpui::px(width.max(0.)), gpui::px(height.max(0.))));
-    Plate { bounds, ground: Some(ground), border: None, radius: 0. }
+    Plate { bounds, ground: Some(ground), border: None, dashed: false, radius: 0. }
 }
 
 struct Written {
@@ -302,7 +306,11 @@ fn written(to: &str, from: &std::path::Path) -> String {
 
 impl Open {
     fn told(&self, to: &To) -> String {
+        if let (Some(told), To::Cite(_) | To::Source(_)) = (self.telling(), to) {
+            return told.tip(to).unwrap_or_default();
+        }
         match to {
+            To::Cite(_) => String::new(),
             To::Written(to) => written(to, self.page.as_ref().map_or(std::path::Path::new(""), |page| &page.file.path)),
             To::Fold(file) => self.chapter().map(|chapter| chapter.fold_tip(*file)).unwrap_or_default(),
             To::Source(source) => self.chapter().and_then(|chapter| chapter.source_tip(*source)).unwrap_or_default(),
@@ -318,16 +326,77 @@ struct Sheet<'a> {
     seen: Range<f32>,
 }
 
+fn cutout_ink(cutout: Cutout) -> u32 {
+    match cutout {
+        Cutout::Key | Cutout::Pull => palette().accent,
+        Cutout::Example => palette().remote,
+        Cutout::Inference => palette().tag,
+        Cutout::Gap => palette().modified,
+        Cutout::Aside => palette().text_2,
+    }
+}
+
+fn cutout_icon(cutout: Cutout) -> Option<&'static str> {
+    match cutout {
+        Cutout::Key => Some("star"),
+        Cutout::Example => Some("crosshair"),
+        Cutout::Inference => Some("search"),
+        Cutout::Gap => Some("alert"),
+        Cutout::Pull | Cutout::Aside => None,
+    }
+}
+
 impl Sheet<'_> {
+    fn panel(&self, panel: &Panel, page: &mut Drawn) {
+        let (galley, scale) = (&self.open.text.galley, &self.press.scale);
+        let (Some(first), Some(last)) = (self.prose.pieces.get(panel.pieces.start), panel.pieces.end.checked_sub(1)) else { return };
+        let (left, width) = scale.holds(self.prose, panel);
+        let top = galley.top(panel.pieces.start) - scale.lead(first);
+        let bottom = galley.top(last) + galley.tall(last) + scale.tail(&self.prose.pieces[last]);
+        if bottom < self.seen.start || top > self.seen.end {
+            return;
+        }
+        let (height, zoom, bar) = (bottom - top, scale.zoom, 3. * scale.zoom);
+        let whole = Plate { radius: RADIUS * zoom, ..plate(left, top, width, height, palette().panel) };
+        let Holder::Cutout(cutout) = panel.holder else {
+            page.under.push(Plate { ground: Some(palette().raised), border: Some(palette().line_strong), ..whole });
+            return;
+        };
+        let ink = cutout_ink(cutout);
+        match cutout {
+            Cutout::Pull => page.under.push(plate(left, top + bar, bar, height - bar * 2., ink)),
+            Cutout::Key => {
+                page.under.push(Plate { radius: 0., ..whole });
+                page.under.push(plate(left, top, width, bar, ink));
+            }
+            Cutout::Example | Cutout::Aside => page.under.push(Plate { border: Some(palette().line), ..whole }),
+            Cutout::Inference | Cutout::Gap => page.under.push(Plate { ground: None, border: Some(ink), dashed: true, ..whole }),
+        }
+        if let Some(icon) = cutout_icon(cutout) {
+            let side = 14. * zoom;
+            let right = left + width - scale.body * 1.2 - side;
+            let icon = kit::icon(icon).absolute().left(gpui::px(right)).top(gpui::px(galley.top(panel.pieces.start) + (scale.line(Role::Tag) - side) / 2.));
+            page.over.push(icon.size(px(14.)).text_color(rgb(ink)).into_any_element());
+        }
+    }
+
     fn ink(&self, piece: &Piece, role: Role) -> u32 {
         let quoted = piece.insets.iter().rev().find_map(|inset| match inset {
             Inset::Quote { note, .. } => Some(*note),
-            Inset::List(_) => None,
+            Inset::List(_) | Inset::Panel(_) => None,
         });
         match role {
             Role::Label => quoted.flatten().map_or(palette().text_2, note_ink),
-            Role::Heading(6) | Role::Caption => palette().text_2,
-            Role::Raw | Role::Aside => palette().text_3,
+            Role::Tag => {
+                let within = |panel: &&Panel| panel.pieces.start == self.prose.units.get(piece.units.start).map_or(usize::MAX, |unit| unit.piece);
+                match self.prose.panels.iter().find(within).map(|panel| panel.holder) {
+                    Some(Holder::Cutout(cutout)) => cutout_ink(cutout),
+                    _ => palette().text_2,
+                }
+            }
+            Role::Kicker => palette().accent,
+            Role::Heading(6) | Role::Caption | Role::Standfirst | Role::Under => palette().text_2,
+            Role::Raw | Role::Aside | Role::Name => palette().text_3,
             Role::Body if quoted.is_some() => palette().text_2,
             _ => palette().text,
         }
@@ -364,6 +433,11 @@ impl Sheet<'_> {
                 spans.into_iter().map(move |span| (x + span.start, x + span.end))
             };
             let size = self.press.scale.size(role);
+            let cited = words.links.iter().filter(|link| role != Role::Aside && matches!(link.to, To::Cite(at) if self.open.telling().is_some_and(|told| told.opened(at))));
+            for (from, to) in cited.flat_map(|link| within(&link.range)) {
+                let chip = plate(from - 2. * self.press.scale.zoom, top + 2., to - from + 4. * self.press.scale.zoom, column.line - 4., palette().text_selection);
+                drawn.under.push(Plate { radius: 4. * self.press.scale.zoom, ..chip });
+            }
             for (from, to) in words.styles.iter().filter(|(_, style)| style.code || (style.picture && role != Role::Caption)).flat_map(|(held, _)| within(held)) {
                 let (high, side) = ((size * 1.42).round(), (size * 0.12).round());
                 let chip = plate(from - side, top + ((column.line - high) / 2.).round(), to - from + side * 2., high, palette().hover);
@@ -450,8 +524,8 @@ impl Sheet<'_> {
         let scale = &self.press.scale;
         let line = scale.line(Role::Body);
         for (depth, marker) in &piece.markers {
-            let end = scale.left(piece, depth + 1);
-            let start = scale.left(piece, *depth);
+            let end = scale.start(self.prose, piece, depth + 1);
+            let start = scale.start(self.prose, piece, *depth);
             match marker {
                 Marker::Bullet => {
                     let dot = (scale.body * 0.34).round();
@@ -465,6 +539,16 @@ impl Sheet<'_> {
                     let shaped = self.press.line(&words, Role::Body, 0..words.text.len(), Some(&inks));
                     let x = end - scale.body * 0.5 - f32::from(shaped.width);
                     drawn.written.push(Written { at: point(gpui::px(x.max(start - scale.body)), gpui::px(top)), height: line, line: shaped });
+                }
+                Marker::Step(number) => {
+                    let side = (scale.body * 1.75).round();
+                    let y = top + ((line - side) / 2.).round();
+                    drawn.under.push(Plate { border: Some(palette().accent), ground: None, radius: side / 2., ..plate(start, y, side, side, palette().panel) });
+                    let words = Words::plain(&number.to_string());
+                    let inks = Inks { base: palette().accent, focus: &[], colours: None };
+                    let shaped = self.press.line(&words, Role::Tag, 0..words.text.len(), Some(&inks));
+                    let x = start + (side - f32::from(shaped.width)) / 2.;
+                    drawn.written.push(Written { at: point(gpui::px(x), gpui::px(top)), height: line, line: shaped });
                 }
                 Marker::Done(done) => {
                     let side = 14. * scale.zoom;
@@ -497,7 +581,7 @@ impl Sheet<'_> {
         for (depth, inset) in piece.insets.iter().enumerate() {
             let Inset::Quote { note, .. } = inset else { continue };
             let gap = if depth < piece.joined { (piece.gap * scale.body).round() } else { 0. };
-            let bar = plate(scale.left(piece, depth), top - gap, 3. * scale.zoom, height + gap, note.map_or(palette().line_strong, note_ink));
+            let bar = plate(scale.start(self.prose, piece, depth), top - gap, 3. * scale.zoom, height + gap, note.map_or(palette().line_strong, note_ink));
             drawn.under.push(bar);
         }
     }
@@ -533,9 +617,17 @@ impl Sheet<'_> {
         let raw = self.prose.units.get(piece.units.start).is_some_and(|unit| unit.role == Role::Raw);
         match piece.form {
             Form::Text | Form::Lines | Form::Fixed => {}
+            Form::Opener => {
+                drawn.under.push(plate(laid.left, (top + zoom).round(), laid.width, zoom.max(1.), palette().line_strong));
+                drawn.under.push(plate(laid.left, top, self.press.scale.body * 3.4, height, palette().accent));
+            }
+            Form::Fact => {
+                drawn.under.push(plate(laid.left, top - (self.press.scale.body * 0.55).round(), laid.width, zoom.max(1.), palette().line_strong));
+            }
             Form::Rule => drawn.under.push(plate(laid.left, top, laid.width, height, palette().line_strong)),
             Form::Code | Form::Excerpt | Form::Picture => {
-                let ground = plate(laid.left, top, laid.width, height, if raw { palette().canvas } else { palette().panel });
+                let held = raw || piece.insets.iter().any(|inset| matches!(inset, Inset::Panel(_)));
+                let ground = plate(laid.left, top, laid.width, height, if held { palette().canvas } else { palette().panel });
                 drawn.under.push(Plate { border: Some(palette().line), radius: RADIUS * zoom, ..ground });
             }
             Form::Row { row, .. } => {
@@ -609,6 +701,7 @@ pub(super) fn body<T: Desk>(ui: &Ui, open: &Open, prose: &Prose, window: &Window
     let seen = from - SPARE..from + text.sight.height + SPARE;
     let sheet = Sheet { ui, open, prose, press: Press::new(window, &face, galley.scale()), seen: seen.clone() };
     let (mut drawn, mut slides) = (Drawn::default(), BTreeMap::new());
+    prose.panels.iter().for_each(|panel| sheet.panel(panel, &mut drawn));
     for index in galley.within(seen.start, seen.end) {
         sheet.piece(index, &mut drawn, &mut slides, cx);
     }
@@ -672,6 +765,7 @@ fn paper(drawn: Drawn, origin: Option<Rc<Cell<Point<Pixels>>>>) -> (AnyElement, 
                 let mut quad = fill(placed, plate.ground.map_or(kit::clear(), rgb)).corner_radii(gpui::px(plate.radius));
                 if let Some(border) = plate.border {
                     quad = quad.border_widths(px(1.)).border_color(rgb(border));
+                    quad.border_style = if plate.dashed { BorderStyle::Dashed } else { BorderStyle::Solid };
                 }
                 window.paint_quad(quad);
             }
@@ -739,7 +833,7 @@ fn hit(ui: &Ui, window: &Window, position: Point<Pixels>, only: Option<usize>, b
     let galley = &text.galley;
     let index = match only {
         Some(unit) => prose.units.get(unit)?.piece,
-        None => galley.at(y),
+        None => galley.under(x, y)?,
     };
     let x = x - text.slide(prose, index);
     let (piece, laid, top) = (prose.pieces.get(index)?, galley.laid(index)?, galley.top(index));
@@ -748,6 +842,7 @@ fn hit(ui: &Ui, window: &Window, position: Point<Pixels>, only: Option<usize>, b
     }
     let column = match only {
         Some(unit) => unit - piece.units.start,
+        None if piece.form == Form::Fact => laid.columns.iter().rposition(|column| top + column.y <= y).unwrap_or(0),
         None => laid.columns.iter().rposition(|column| column.x - column.width.min(12.) <= x).unwrap_or(0),
     };
     let (row, column) = (piece.units.start + column, laid.columns.get(column)?);
@@ -772,7 +867,7 @@ fn unit_in(prose: &Prose, galley: &Galley, unit: usize, y: f32) -> usize {
     if run.len() == 1 {
         return unit;
     }
-    let piece = galley.at(y).clamp(prose.units[run.start].piece, prose.units[run.end - 1].piece);
+    let piece = galley.at(prose, y).clamp(prose.units[run.start].piece, prose.units[run.end - 1].piece);
     prose.pieces[piece].units.start
 }
 

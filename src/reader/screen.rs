@@ -6,6 +6,7 @@ use super::{
     state::{At, List, Open, listing, subject},
     steer::{COLUMN, TITLES},
     trail::Mode,
+    walkthrough::Walkthrough,
 };
 use crate::{
     kit,
@@ -61,6 +62,9 @@ impl Open {
     }
 
     pub(super) fn unread(&self) -> Option<String> {
+        if self.tells() {
+            return None;
+        }
         if self.mode == Mode::Chapters {
             return self.chapter_trouble();
         }
@@ -202,6 +206,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let (branch, plain) = (branch && !proposing, !quiet && !proposing);
     bar.when(plain, |d| {
         let tip = match (chapters, listed) {
+            (true, false) if open.tells() => "Contents: the sections of the walkthrough (C)",
             (true, false) => "Contents: every chapter here (C)",
             (true, true) => "Hide the contents (C)",
             (false, true) => "Hide the commits and files (C)",
@@ -405,6 +410,9 @@ pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>)
 fn lists<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
     let width = if open.mode == Mode::Chapters { TITLES } else { COLUMN };
     let panel = div().w(px(width)).max_w(relative(0.8)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(palette().panel));
+    if let Some(told) = open.telling() {
+        return panel.child(section_list(open, told, cx));
+    }
     if open.mode == Mode::Chapters {
         return panel.child(chapter_list(open, cx));
     }
@@ -478,6 +486,31 @@ fn chapter_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
         .child(heading("Contents".to_owned()))
         .child(list)
         .child(kit::scrollbar("reader-chapters-scrollbar", &open.commit_scroll))
+}
+
+fn section_list<T: Desk>(open: &Open, told: &Walkthrough, cx: &mut Context<T>) -> Div {
+    let here = open.section();
+    let rows = told.sections.iter().enumerate().map(|(index, section)| {
+        let (named, clipped) = (section.title.clone(), kit::Clipped::default());
+        kit::row(("reader-section-row", index), here == Some(index))
+            .h(whole_px(ROW))
+            .pl(px(10.))
+            .pr_2()
+            .gap_2()
+            .child(div().w(px(22.)).flex_shrink_0().text_size(px(TEXT_SMALL)).text_color(rgb(palette().text_3)).child((index + 1).to_string()))
+            .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
+            .tooltip(kit::tip_when_clipped(named, &clipped))
+            .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Section(index)), w, cx)))
+            .into_any_element()
+    });
+    let rows: Vec<AnyElement> = rows.collect();
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(heading("Contents".to_owned()))
+        .child(div().id("reader-section-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().children(rows))
 }
 
 fn chapter_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyElement {

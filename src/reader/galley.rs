@@ -1,7 +1,7 @@
 use super::{
     article::{Align, Passage, Words},
     flow::hung,
-    pieces::{Form, Inset, Piece, Prose, Role},
+    pieces::{Form, Group, Inset, Panel, Piece, Prose, Role, Seat, Spread},
 };
 use crate::view;
 use std::ops::Range;
@@ -10,6 +10,9 @@ const HEADINGS: [f32; 6] = [1.7, 1.4, 1.18, 1.04, 1., 0.95];
 const QUOTE: f32 = 1.3;
 const PAD: f32 = 12.;
 const CELL: (f32, f32) = (12., 7.);
+const BETWEEN: f32 = 2.2;
+const BESIDE: f32 = 1.2;
+const SIDES: f32 = 1.5;
 const ICON: f32 = 26.;
 const SAMPLE: usize = 200;
 const WIDEST: usize = 24;
@@ -31,6 +34,36 @@ pub(super) struct Scale {
     pub(super) wide: f32,
     pub(super) zoom: f32,
     pub(super) numbers: bool,
+    pub(super) margin: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Placed {
+    Main,
+    Side(usize),
+    Lane { group: usize, lane: usize, across: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Room {
+    pub(super) left: f32,
+    pub(super) measure: f32,
+    pub(super) wide: f32,
+    full: bool,
+}
+
+impl Spread {
+    fn least(self) -> f32 {
+        match self {
+            Self::Columns => 17.,
+            Self::Facts => 8.,
+            Self::Compared => 23.,
+        }
+    }
+
+    fn between(self) -> f32 {
+        if self == Self::Compared { BESIDE } else { BETWEEN }
+    }
 }
 
 impl Scale {
@@ -42,15 +75,23 @@ impl Scale {
         self.body
             * match role {
                 Role::Heading(level) => HEADINGS[(level as usize).clamp(1, 6) - 1],
-                Role::Body | Role::Caption => 1.,
-                Role::Label | Role::Head | Role::Cell | Role::Aside => 13. / 14.,
+                Role::Title => 2.7,
+                Role::Standfirst => 1.28,
+                Role::Intro => 1.14,
+                Role::Pull => 1.4,
+                Role::Value => 1.05,
+                Role::Body | Role::Caption | Role::Kicker => 1.,
+                Role::Label | Role::Head | Role::Cell | Role::Aside | Role::Under => 13. / 14.,
+                Role::Tag | Role::Name => 0.86,
                 Role::Code | Role::Raw | Role::Fixed => return self.code,
             }
     }
 
     pub(super) fn line(&self, role: Role) -> f32 {
         let tall = match role {
-            Role::Heading(_) => 1.35,
+            Role::Title => 1.16,
+            Role::Heading(_) | Role::Pull => 1.35,
+            Role::Standfirst | Role::Name | Role::Value => 1.45,
             Role::Code | Role::Raw | Role::Fixed => return self.code_line,
             Role::Head | Role::Cell => 1.5,
             _ => 1.6,
@@ -65,16 +106,87 @@ impl Scale {
     pub(super) fn inset(&self, inset: &Inset) -> f32 {
         match inset {
             Inset::Quote { .. } => (QUOTE * self.body).round(),
-            Inset::List(width) => (width * self.body).round(),
+            Inset::List(width) | Inset::Panel(width) => (width * self.body).round(),
         }
     }
 
-    pub(super) fn left(&self, piece: &Piece, depth: usize) -> f32 {
-        piece.insets.iter().take(depth).map(|inset| self.inset(inset)).sum()
+    fn right(&self, insets: &[Inset]) -> f32 {
+        insets.iter().filter(|inset| matches!(inset, Inset::Panel(_))).map(|inset| self.inset(inset)).sum()
+    }
+
+    fn across(&self, group: &Group, insets: &[Inset]) -> usize {
+        let outside = &insets[..group.depth.min(insets.len())];
+        let room = self.wide - outside.iter().map(|inset| self.inset(inset)).sum::<f32>() - self.right(outside);
+        let (least, between) = (group.spread.least() * self.body, group.spread.between() * self.body);
+        let fit = (((room + between) / (least + between)).floor() as usize).clamp(1, group.lanes.max(1));
+        match group.spread {
+            _ if fit == group.lanes => fit,
+            Spread::Facts if fit > 2 && group.lanes % fit == 1 => fit - 1,
+            Spread::Facts => fit,
+            Spread::Columns | Spread::Compared => 1,
+        }
+    }
+
+    fn placed(&self, prose: &Prose, piece: &Piece) -> Placed {
+        match piece.seat {
+            Seat::Margin(nth) if self.margin > 0. => Placed::Side(nth),
+            Seat::Lane { group, lane } => match self.across(&prose.groups[group], &piece.insets) {
+                0 | 1 => Placed::Main,
+                across => Placed::Lane { group, lane, across },
+            },
+            Seat::Main | Seat::Margin(_) => Placed::Main,
+        }
+    }
+
+    fn bounds(&self, prose: &Prose, piece: &Piece, depth: usize) -> Room {
+        let insets = &piece.insets[..depth.min(piece.insets.len())];
+        let (held, room) = match self.placed(prose, piece) {
+            Placed::Main => (0, Room { left: 0., measure: self.measure, wide: self.wide, full: piece.full }),
+            Placed::Side(_) => (0, Room { left: self.wide - self.margin, measure: self.margin, wide: self.margin, full: true }),
+            Placed::Lane { group, lane, across } => {
+                let group = &prose.groups[group];
+                let outside = &insets[..group.depth.min(insets.len())];
+                let (left, right) = (outside.iter().map(|inset| self.inset(inset)).sum::<f32>(), self.right(outside));
+                let between = group.spread.between() * self.body;
+                let width = ((self.wide - left - right - between * (across - 1) as f32) / across as f32).floor();
+                (group.depth, Room { left: left + (lane % across) as f32 * (width + between), measure: width, wide: width, full: true })
+            }
+        };
+        let inner = insets.get(held..).unwrap_or_default();
+        let left: f32 = inner.iter().map(|inset| self.inset(inset)).sum();
+        let taken = left + self.right(inner);
+        let least = LEAST * self.zoom;
+        let wide = (room.wide - taken).max(least);
+        Room { left: room.left + left, measure: (room.measure - taken).max(least).min(wide), wide, full: room.full }
+    }
+
+    pub(super) fn room(&self, prose: &Prose, piece: &Piece) -> Room {
+        self.bounds(prose, piece, usize::MAX)
+    }
+
+    pub(super) fn start(&self, prose: &Prose, piece: &Piece, depth: usize) -> f32 {
+        self.bounds(prose, piece, depth).left
+    }
+
+    pub(super) fn holds(&self, prose: &Prose, panel: &Panel) -> (f32, f32) {
+        let room = self.bounds(prose, &prose.pieces[panel.pieces.start], panel.depth);
+        (room.left, if panel.wide { room.wide } else { room.measure })
+    }
+
+    fn em(&self, part: f32) -> f32 {
+        (part * self.body).round()
+    }
+
+    pub(super) fn lead(&self, piece: &Piece) -> f32 {
+        self.em(piece.lead)
+    }
+
+    pub(super) fn tail(&self, piece: &Piece) -> f32 {
+        self.em(piece.tail)
     }
 
     fn gap(&self, piece: &Piece) -> f32 {
-        (piece.gap * self.body).round()
+        self.em(if self.margin > 0. { piece.near } else { piece.gap })
     }
 }
 
@@ -150,8 +262,11 @@ pub(super) struct Galley {
     laid: Vec<Option<Laid>>,
     heights: Vec<f32>,
     tops: Vec<f32>,
+    ends: Vec<f32>,
+    starts: Vec<f32>,
     grids: Vec<Option<Vec<f32>>>,
     turns: u64,
+    height: f32,
 }
 
 fn set(words: &Words, role: Role, x: f32, y: f32, width: f32, scale: &Scale, setter: &dyn Setter) -> Column {
@@ -165,10 +280,11 @@ fn lined(words: &Words, mut column: Column) -> Column {
     column
 }
 
-fn verbatim(words: &Words, role: Role, (left, lane, pad): (f32, f32, f32), scale: &Scale) -> Laid {
+fn verbatim(words: &Words, role: Role, (room, lane, pad): (Room, f32, f32), scale: &Scale) -> Laid {
     let longest = words.text.split('\n').map(|line| view::diff_cells(line, scale.tab)).max().unwrap_or(0);
-    let most = (scale.wide - left - lane - pad * 2.).max(LEAST * scale.zoom);
-    let least = (scale.measure - left - lane - pad * 2.).clamp(1., most);
+    let left = room.left;
+    let most = (room.wide - lane - pad * 2.).max(if room.full { 1. } else { LEAST * scale.zoom });
+    let least = if room.full { most } else { (room.measure - lane - pad * 2.).clamp(1., most) };
     let width = ((longest + 1) as f32 * scale.cell).clamp(least, most);
     let cells = ((width / scale.cell).floor() as usize).max(8);
     let (mut cuts, mut firsts, mut start) = (Vec::new(), Vec::new(), 0);
@@ -249,9 +365,11 @@ impl Galley {
             return;
         }
         let guess = |piece: &Piece| {
-            let left = scale.left(piece, usize::MAX);
+            let room = scale.room(prose, piece);
             match piece.form {
                 Form::Rule => scale.zoom,
+                Form::Opener => 3. * scale.zoom,
+                Form::Fact => scale.line(Role::Name) + scale.line(Role::Value),
                 Form::Code | Form::Excerpt | Form::Fixed => {
                     let lines = prose.text(piece.units.start).map_or(1, |text| text.matches('\n').count() + 1);
                     lines as f32 * scale.code_line + if piece.form == Form::Fixed { 0. } else { scale.pad() * 2. }
@@ -260,8 +378,7 @@ impl Galley {
                 Form::Text | Form::Lines | Form::Picture => {
                     let Some(unit) = prose.units.get(piece.units.start) else { return 0. };
                     let (length, size) = (unit.words.text.len() as f32, scale.size(unit.role));
-                    let width = (scale.measure - left).max(LEAST * scale.zoom);
-                    (length * size * 0.48 / width).ceil().max(if piece.form == Form::Lines { piece.lines.len() as f32 } else { 1. }) * scale.line(unit.role)
+                    (length * size * 0.48 / room.measure).ceil().max(if piece.form == Form::Lines { piece.lines.len() as f32 } else { 1. }) * scale.line(unit.role)
                 }
             }
         };
@@ -270,8 +387,11 @@ impl Galley {
             laid: vec![None; prose.pieces.len()],
             heights: prose.pieces.iter().map(guess).collect(),
             tops: Vec::new(),
+            ends: Vec::new(),
+            starts: Vec::new(),
             grids: vec![None; prose.grids.len()],
             turns: self.turns,
+            height: 0.,
         };
         self.stack(prose);
     }
@@ -290,18 +410,53 @@ impl Galley {
 
     fn stack(&mut self, prose: &Prose) {
         let scale = self.scale();
-        let mut y = 0.;
         self.turns += 1;
         self.tops.clear();
+        let (mut main, mut side, mut beside) = (0_f32, 0_f32, 0_f32);
+        let (mut last, mut origin, mut cursor) = (Placed::Main, 0_f32, 0_f32);
         for (piece, height) in prose.pieces.iter().zip(&self.heights) {
-            y += scale.gap(piece);
-            self.tops.push(y);
-            y += height;
+            let (gap, lead, tail) = (scale.gap(piece), scale.lead(piece), scale.tail(piece));
+            let placed = scale.placed(prose, piece);
+            let top = match placed {
+                Placed::Main => {
+                    let held = piece.clear && side > main;
+                    let top = if held { side.max(main + gap) + scale.em(SIDES).min(gap) } else { main + gap } + lead;
+                    (main, beside) = (top + height + tail, top);
+                    top
+                }
+                Placed::Side(_) => {
+                    let top = if placed == last { side + gap } else { beside.max(if side > 0. { side + scale.em(SIDES) } else { 0. }) } + lead;
+                    side = top + height + tail;
+                    top
+                }
+                Placed::Lane { group, lane, across } => {
+                    let within = matches!(last, Placed::Lane { group: held, .. } if held == group);
+                    if !within {
+                        (origin, cursor) = (main.max(side) + gap, 0.);
+                        main = origin;
+                    } else if placed != last && lane % across == 0 {
+                        (origin, cursor) = (main + scale.em(BESIDE), 0.);
+                    }
+                    let top = if placed == last { cursor + gap } else { origin } + lead;
+                    cursor = top + height + tail;
+                    main = main.max(cursor);
+                    top
+                }
+            };
+            last = placed;
+            self.tops.push(top);
         }
+        let mut reached = 0_f32;
+        let bottoms = self.tops.iter().zip(&self.heights).map(|(top, height)| top + height);
+        self.ends = bottoms.map(|bottom| { reached = reached.max(bottom); reached }).collect();
+        let mut least = f32::MAX;
+        self.starts = self.tops.iter().rev().map(|top| { least = least.min(*top); least }).collect();
+        self.starts.reverse();
+        self.height = main.max(side);
     }
 
     pub(super) fn height(&self) -> f32 {
-        self.tops.last().zip(self.heights.last()).map_or(0., |(top, height)| top + height)
+        self.height
     }
 
     pub(super) fn top(&self, piece: usize) -> f32 {
@@ -322,57 +477,85 @@ impl Galley {
         (laid.width > laid.room + 0.5).then_some((grid, laid.room))
     }
 
-    pub(super) fn at(&self, y: f32) -> usize {
-        let after = self.tops.partition_point(|&top| top <= y);
-        match after.checked_sub(1) {
-            Some(at) if y < self.tops[at] + self.heights[at] => at,
-            _ => after.min(self.tops.len().saturating_sub(1)),
-        }
+    fn beyond(&self, prose: &Prose, index: usize) -> bool {
+        self.scale().margin > 0. && matches!(prose.pieces[index].seat, Seat::Margin(_))
+    }
+
+    pub(super) fn at(&self, prose: &Prose, y: f32) -> usize {
+        let from = self.ends.partition_point(|&end| end <= y);
+        let to = self.starts.partition_point(|&start| start <= y);
+        let flowing = |index: &usize| !self.beyond(prose, *index);
+        let inside = (from..to).filter(flowing).find(|&index| self.tops[index] <= y && y < self.tops[index] + self.heights[index]);
+        let next = || (from..self.tops.len()).filter(flowing).find(|&index| self.tops[index] > y);
+        inside.or_else(next).unwrap_or(self.tops.len().saturating_sub(1))
+    }
+
+    pub(super) fn under(&self, x: f32, y: f32) -> Option<usize> {
+        let from = self.ends.partition_point(|&end| end <= y);
+        let to = self.starts.partition_point(|&start| start <= y);
+        let off = |index: usize| {
+            let laid = self.laid(index).filter(|_| self.tops[index] <= y && y < self.tops[index] + self.heights[index])?;
+            Some((laid.left - x).max(x - laid.left - laid.width).max(0.))
+        };
+        let near = (from..to).filter_map(|index| off(index).map(|off| (off, index)));
+        near.min_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, index)| index)
     }
 
     pub(super) fn within(&self, from: f32, to: f32) -> Range<usize> {
         if self.tops.is_empty() || to <= 0. || from >= self.height() {
             return 0..0;
         }
-        let start = self.at(from);
-        start..self.tops.partition_point(|&top| top < to).max(start)
+        let start = self.ends.partition_point(|&end| end <= from).min(self.tops.len() - 1);
+        start..self.starts.partition_point(|&start| start < to).max(start)
     }
 
     fn lay(&mut self, prose: &Prose, index: usize, setter: &dyn Setter) {
         let scale = self.scale();
         let piece = &prose.pieces[index];
-        let left = scale.left(piece, usize::MAX);
+        let room = scale.room(prose, piece);
+        let (left, width) = (room.left, room.measure);
         let units = &prose.units[piece.units.clone()];
-        let width = (scale.measure - left).max(LEAST * scale.zoom).min((scale.wide - left).max(LEAST * scale.zoom));
+        let width = if units.first().is_some_and(|unit| unit.role == Role::Title) { room.wide } else { width };
         let laid = match (piece.form, units.first()) {
+            (Form::Opener, _) => Laid { height: 3. * scale.zoom, left, width: room.wide, room: room.wide, ..Laid::default() },
             (Form::Rule, _) | (_, None) => Laid { height: scale.zoom, left, width, room: width, ..Laid::default() },
-            (Form::Code, Some(unit)) => verbatim(&unit.words, unit.role, (left, 0., scale.pad()), &scale),
-            (Form::Fixed, Some(unit)) => verbatim(&unit.words, unit.role, (left, 0., 0.), &scale),
+            (Form::Code, Some(unit)) => verbatim(&unit.words, unit.role, (room, 0., scale.pad()), &scale),
+            (Form::Fixed, Some(unit)) => verbatim(&unit.words, unit.role, (room, 0., 0.), &scale),
             (Form::Excerpt, Some(unit)) => {
                 let digits = prose.passages.get(&piece.units.start).map_or(1, |passage| scale.digits(passage));
-                verbatim(&unit.words, unit.role, (left, (digits + SIGN + 1) as f32 * scale.cell, scale.pad()), &scale)
+                verbatim(&unit.words, unit.role, (room, (digits + SIGN + 1) as f32 * scale.cell, scale.pad()), &scale)
             }
             (Form::Text | Form::Lines, Some(unit)) => {
                 let column = set(&unit.words, unit.role, left, 0., width, &scale, setter);
                 let column = if piece.form == Form::Lines { lined(&unit.words, column) } else { column };
                 Laid { height: column.height(), left, width, room: width, columns: vec![column], ..Laid::default() }
             }
+            (Form::Fact, Some(_)) => {
+                let mut y = 0.;
+                let columns = units.iter().map(|unit| {
+                    let column = set(&unit.words, unit.role, left, y, width, &scale, setter);
+                    y += column.height();
+                    column
+                });
+                let columns: Vec<Column> = columns.collect();
+                Laid { height: y, left, width, room: width, columns, ..Laid::default() }
+            }
             (Form::Picture, Some(unit)) => {
                 let (pad, icon) = (scale.pad(), ICON * scale.zoom);
                 let column = set(&unit.words, unit.role, left + pad + icon, pad, width - pad * 2. - icon, &scale, setter);
                 Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column], ..Laid::default() }
             }
-            (Form::Row { grid, .. }, Some(_)) => self.row(prose, index, grid, left, setter),
+            (Form::Row { grid, .. }, Some(_)) => self.row(prose, index, grid, room, setter),
         };
         self.heights[index] = laid.height;
         self.laid[index] = Some(laid);
     }
 
-    fn row(&mut self, prose: &Prose, index: usize, grid: usize, left: f32, setter: &dyn Setter) -> Laid {
+    fn row(&mut self, prose: &Prose, index: usize, grid: usize, within: Room, setter: &dyn Setter) -> Laid {
         let scale = self.scale();
         let (across, down) = (CELL.0 * scale.zoom, CELL.1 * scale.zoom);
         let aligned = &prose.grids[grid].aligned;
-        let room = (scale.wide - left).max(LEAST * scale.zoom);
+        let (left, room) = (within.left, within.wide);
         let widths = self.grids[grid].get_or_insert_with(|| {
             let rows = &prose.grids[grid].pieces;
             let head = &prose.units[prose.pieces[rows.start].units.clone()];
@@ -423,16 +606,24 @@ impl Galley {
         }
     }
 
+    fn part(&self, prose: &Prose, index: usize) -> f32 {
+        match self.scale().placed(prose, &prose.pieces[index]) {
+            Placed::Main => 1.,
+            Placed::Side(_) => 0.,
+            Placed::Lane { across, .. } => 1. / across as f32,
+        }
+    }
+
     pub(super) fn around(&mut self, prose: &Prose, piece: usize, height: f32, setter: &dyn Setter) {
         let last = prose.pieces.len();
         let (mut above, mut start) = (0., piece.min(last));
         while start > 0 && above < height {
             start -= 1;
-            above += self.settle(prose, start, setter);
+            above += self.settle(prose, start, setter) * self.part(prose, start);
         }
         let (mut below, mut end) = (0., piece);
         while end < last && below < height {
-            below += self.settle(prose, end, setter);
+            below += self.settle(prose, end, setter) * self.part(prose, end);
             end += 1;
         }
         self.stack(prose);
@@ -458,7 +649,7 @@ impl Galley {
     }
 
     pub(super) fn line_at(&self, prose: &Prose, y: f32) -> Option<u32> {
-        let index = self.at(y);
+        let index = self.at(prose, y);
         let piece = prose.pieces.get(index)?;
         let Some(column) = self.laid(index).and_then(|laid| laid.columns.first()) else { return Some(piece.lines.start) };
         if matches!(piece.form, Form::Row { .. }) || y < self.top(index) + column.y {

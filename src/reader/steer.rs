@@ -1,5 +1,6 @@
 use super::{
     article::Anchor,
+    brief::Format,
     flow::{self, Flow},
     chapters::Chapters,
     galley::Galley,
@@ -12,6 +13,7 @@ use super::{
     prose::{self, Press},
     state::{Open, State},
     trail::Mode,
+    walkthrough::Walkthrough,
 };
 use crate::{
     commands::Availability,
@@ -40,6 +42,10 @@ pub(super) const REST: f32 = 84.;
 const ROOM: f32 = 960.;
 const CELLS: f32 = 100.;
 const ARTICLE: f32 = 84.;
+const LARGER: f32 = 1.;
+const TOLD: f32 = 35.;
+const BESIDE: f32 = 15.5;
+const APART: f32 = 2.4;
 const SLIDE: f32 = 0.6;
 const WIDEST: f32 = 160.;
 const MARGIN: f32 = 16.;
@@ -97,6 +103,8 @@ pub(super) struct Frame {
     pub(super) cell: f32,
     pub(super) cells: Option<usize>,
     pub(super) measure: f32,
+    pub(super) margin: f32,
+    pub(super) larger: f32,
 }
 
 impl Frame {
@@ -109,13 +117,23 @@ impl Frame {
         let gutter = number + face.marker();
         let width = free.min(gutter + MARGIN + cell * if look.wrap { CELLS } else { WIDEST }).floor().max(1.);
         let cells = look.wrap.then(|| ((width - gutter - MARGIN) / cell).floor().max(8.) as usize);
-        Self { roomy, docked, width, number, gutter, cell, cells, measure: look.measure() }
+        Self { roomy, docked, width, number, gutter, cell, cells, measure: look.measure(), ..Self::default() }
     }
 
     fn article(window: f32, look: &Look, cell: f32) -> Self {
         let measure = look.message_measure();
         let width = (window - SIDE * 2.).min(measure.max(cell * ARTICLE) + MARGIN).floor().max(1.);
         Self { roomy: window >= ROOM, width, cell, measure, ..Self::default() }
+    }
+
+    fn telling(window: f32, look: &Look, cell: f32, designed: bool) -> Self {
+        let body = look.body().size + LARGER;
+        let measure = (body * TOLD).round();
+        let free = (window - SIDE * 2. - MARGIN).max(1.);
+        let sides = (measure + body * (BESIDE + APART)).round();
+        let margin = if designed && free >= sides { (body * BESIDE).round() } else { 0. };
+        let wide = if margin > 0. { sides } else { free.min(measure * if designed { 1.3 } else { 1.15 }) };
+        Self { roomy: window >= ROOM, width: (wide + MARGIN).floor(), cell, measure: measure.min(wide), margin, larger: LARGER, ..Self::default() }
     }
 }
 
@@ -298,7 +316,7 @@ impl Reading {
         let y = self.top() - self.sight.head;
         let resized = self.galley.holds(self.serial) && self.galley.scale() != scale;
         let held = (resized && reading).then(|| {
-            let piece = self.galley.at(y);
+            let piece = self.galley.at(cast.prose, y);
             (piece, (y - self.galley.top(piece)) / self.galley.tall(piece).max(1.))
         });
         self.galley.renew(cast.prose, self.serial, scale);
@@ -352,7 +370,7 @@ fn headed(page: &Page, print: u64) -> Option<Place> {
     Some(Place::at(prose.pieces[prose.named(print)?].lines.start, page.file.status == "Deleted"))
 }
 
-fn under_bar() -> f32 {
+pub(super) fn under_bar() -> f32 {
     f32::from(px(BAR + ABOUT + 8.))
 }
 
@@ -365,18 +383,23 @@ fn document<'a>(
     exact: Option<&'a Prose>,
     mode: Mode,
     page: Option<&'a Page>,
-    chapters: &'a Chapters,
+    chapters: (&'a Chapters, Option<&'a Prose>),
     shown: View,
 ) -> Option<(&'a Prose, Option<&'a DiffDoc>)> {
     match mode {
         _ if exact.is_some() => Some((exact?, None)),
         Mode::Files => page.and_then(|page| Some((page.prose(shown)?, Some(&page.text.as_ref().ok()?.doc)))),
-        Mode::Chapters => chapters.held.as_ref().map(|chapter| (&chapter.prose, None)),
+        Mode::Chapters if chapters.1.is_some() => Some((chapters.1?, None)),
+        Mode::Chapters => chapters.0.held.as_ref().map(|chapter| (&chapter.prose, None)),
     }
 }
 
 fn place_at(doc: Option<&DiffDoc>, line: u32) -> Option<Place> {
     doc.map_or(Some(Place::at(line, false)), |doc| places::place_of(doc, line as usize - 1))
+}
+
+fn told(telling: bool, walkthrough: &Option<Box<Walkthrough>>) -> Option<&Prose> {
+    walkthrough.as_ref().filter(|_| telling).map(|told| &told.prose)
 }
 
 impl Open {
@@ -395,7 +418,7 @@ impl Open {
 
     fn document(&self) -> Option<(&Prose, Option<&DiffDoc>)> {
         let exact = self.proposing().and_then(|proposal| proposal.exact.as_ref());
-        document(exact, self.mode, self.page.as_ref(), &self.chapters, self.shown())
+        document(exact, self.mode, self.page.as_ref(), (&self.chapters, told(self.telling, &self.walkthrough)), self.shown())
     }
 
     pub(super) fn goes_on(&self) -> bool {
@@ -436,6 +459,10 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     open.text.frame = match open.mode {
         _ if open.proposing().is_some() => Frame::article(unzoomed(size.width), look, cell),
         Mode::Files => Frame::fitting(unzoomed(size.width), look, *quiet, cell, &face, lines),
+        Mode::Chapters if open.tells() => {
+            let designed = open.walkthrough.as_ref().is_some_and(|told| told.format == Format::Html);
+            Frame::telling(unzoomed(size.width), look, cell, designed)
+        }
         Mode::Chapters => Frame::article(unzoomed(size.width), look, cell),
     };
     if open.text.frame.docked {
@@ -445,13 +472,14 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
         return;
     }
     let (shown, after, waiting) = (open.shown(), open.after(), open.reading);
-    let Open { page, text, mode, chapters, proposal, .. } = open;
+    let Open { page, text, mode, chapters, proposal, walkthrough, telling, .. } = open;
+    let told = told(*telling, walkthrough);
     let exact = proposal.as_ref().and_then(|proposal| proposal.exact.as_ref());
     let page = page.as_ref().filter(|_| *mode == Mode::Files && exact.is_none());
-    let there = exact.is_some() || page.is_some() || (*mode == Mode::Chapters && chapters.held.is_some());
+    let there = exact.is_some() || page.is_some() || (*mode == Mode::Chapters && (told.is_some() || chapters.held.is_some()));
     let doc = page.and_then(|page| doc(page, shown));
     let changes = page.map_or(&[][..], |page| page.changes.as_slice());
-    let cast = document(exact, *mode, page, chapters, shown).map(|(prose, doc)| {
+    let cast = document(exact, *mode, page, (chapters, told), shown).map(|(prose, doc)| {
         let scale = prose::scale(look, &face, &text.frame, MARGIN);
         (Cast { prose, press: Press::new(window, &face, scale), doc, changes, after }, scale)
     });
@@ -622,7 +650,16 @@ pub(super) fn promised(reader: &State) -> Landing {
 pub(super) fn entry(open: &Open, file: usize) -> Option<Landing> {
     let prose = open.prose()?;
     let owns = |piece: &super::pieces::Piece| piece.markers.iter().any(|(_, marker)| matches!(marker, Marker::File { file: held, .. } if *held == file));
-    let index = prose.pieces.iter().position(owns)?;
+    stay(open, prose.pieces.iter().position(owns)?)
+}
+
+pub(super) fn headed_by(piece: &super::pieces::Piece) -> Landing {
+    let place = Place::at(piece.lines.start, false);
+    Landing::Block { anchor: piece.anchor, into: 0, place, y: under_bar(), mark: Mark::default() }
+}
+
+pub(super) fn stay(open: &Open, index: usize) -> Option<Landing> {
+    let prose = open.prose()?;
     let y = open.text.sight.head + open.text.galley.top(index) - open.text.top();
     Some(anchored(open, (Place::at(prose.pieces[index].lines.start, false), y)))
 }
@@ -794,8 +831,8 @@ pub(crate) fn hang(ui: &Ui, row: usize, part: usize) -> Pixels {
 }
 
 pub(super) fn reading_piece(open: &Open) -> usize {
-    let text = &open.text;
-    text.galley.at((text.top() - text.sight.head).max(0.) + if text.top() > text.sight.head { under_bar() } else { 0. })
+    let (text, Some(prose)) = (&open.text, open.prose()) else { return 0 };
+    text.galley.at(prose, (text.top() - text.sight.head).max(0.) + if text.top() > text.sight.head { under_bar() } else { 0. })
 }
 
 pub(super) fn seen_at(open: &Open, row: usize, at: usize) -> bool {
@@ -825,9 +862,9 @@ pub(crate) fn from_view(ui: &Ui, row: usize, at: usize) -> bool {
 
 pub(super) fn uncover(open: &mut Open, unit: usize) {
     let shown = open.shown();
-    let Open { page, text, mode, chapters, proposal, .. } = open;
+    let Open { page, text, mode, chapters, proposal, walkthrough, telling, .. } = open;
     let exact = proposal.as_ref().and_then(|proposal| proposal.exact.as_ref());
-    if let Some((prose, _)) = document(exact, *mode, page.as_ref(), chapters, shown) {
+    if let Some((prose, _)) = document(exact, *mode, page.as_ref(), (chapters, told(*telling, walkthrough)), shown) {
         text.slide_to(prose, unit);
     }
 }
