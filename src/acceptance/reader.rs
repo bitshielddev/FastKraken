@@ -1433,6 +1433,37 @@ impl Replay<'_> {
         self.read_closed().await
     }
 
+    async fn hold_a_key_down(&mut self, atlas: &Atlas) -> Result<()> {
+        const COUNT: usize = 60;
+        let path = |index: usize| format!("sheets/{index:02}.txt");
+        let edits: Vec<_> = (0..COUNT).map(|index| Edit::write(path(index), format!("Sheet {index}\n").repeat(200))).collect();
+        let oid = atlas.commit(76, &[&atlas.lines], &edits, "Print every sheet")?;
+        self.read_action(Read::Open(Scope::Commit(oid.clone())))?;
+        self.landed("a commit with many files").await?;
+        let quiet = Duration::from_millis(250);
+        self.cx.background_executor().timer(quiet).await;
+        let mark = crate::activity::newest();
+        self.key("alt-right")?;
+        self.landed("the second of many files").await?;
+        self.cx.background_executor().timer(quiet).await;
+        let one = crate::activity::newest() - mark;
+        let mark = crate::activity::newest();
+        for _ in 2..COUNT {
+            self.key("alt-right")?;
+        }
+        self.landed("the last of many files").await?;
+        let last = path(COUNT - 1);
+        let shown = (self.chosen_file()?, self.page_text()?);
+        same("The file once the key is let go", &shown, &(Some(last.clone()), atlas.git(&["show", &format!("{oid}:{last}")])?))?;
+        self.cx.background_executor().timer(quiet).await;
+        let held = crate::activity::newest() - mark;
+        if one == 0 || held >= one * (COUNT as u64 - 2) {
+            return Err(format!("{one} commands read one file, and {held} ran while the key was held").into());
+        }
+        same("The file a moment later", &(self.chosen_file()?, crate::activity::newest() - mark), &(Some(last), held))?;
+        self.read_closed().await
+    }
+
     async fn colours_stay(&mut self, atlas: &Atlas) -> Result<()> {
         fn coloured(tab: &Tab) -> usize {
             tab.ui.reader.doc().map_or(0, |doc| doc.lines.iter().filter(|line| !line.syntax.is_empty()).count())
@@ -1466,6 +1497,7 @@ impl Replay<'_> {
         let long = self.atlas(dir, "long", Remote::Plain).await?;
         self.colours_stay(&long).await?;
         self.read_a_long_branch(&long).await?;
+        self.hold_a_key_down(&long).await?;
         let first = self.atlas(dir, "moving", Remote::Plain).await?;
         self.tab.update(self.cx, |tab, _, cx| {
             tab.ui.input.update(cx, |field, cx| field.set_text(subject, cx));

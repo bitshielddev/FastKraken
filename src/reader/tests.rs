@@ -407,6 +407,21 @@ fn a_push_is_still_offered_when_the_destination_cannot_be_read() {
 }
 
 #[test]
+fn a_page_nobody_waits_for_any_more_is_not_read() {
+    let sheet = Sheet::new(Remote::Absent);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let local = Local::of(&sheet.repo).stopped_by(stop.clone());
+    let commit = local.commits(std::slice::from_ref(&sheet.atlas.labels)).unwrap().pop().unwrap();
+    let group = local.group(&commit).unwrap();
+    assert!(Page::read(&local, &group.change, &group.files[0], false).readable());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let page = Page::read(&local, &group.change, &group.files[0], false);
+    assert!(page.text.is_err() && page.diff.is_err());
+    assert!(local.message(&commit.oid).is_err() && local.group(&commit).is_err());
+    assert!(local.file(&commit.oid, &group.files[0].path).is_err());
+}
+
+#[test]
 fn a_stopped_read_gives_up_on_putting_picks_in_order() {
     let sheet = Sheet::new(Remote::Absent);
     let atlas = &sheet.atlas;

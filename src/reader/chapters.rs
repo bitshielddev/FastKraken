@@ -77,6 +77,7 @@ pub(super) fn turn(tab: &mut Tab, oid: String, aim: Aim, cx: &mut Context<Tab>) 
     let Some(repo) = tab.repo.clone() else { return };
     let (epoch, colour) = (tab.epoch, tab.ui.syntax.on);
     let ticket = tab.ui.reader.turned();
+    let local = tab.ui.reader.page_reader(&repo);
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     (open.mode, open.telling) = (Mode::Chapters, false);
     open.chapters.at = Some(oid.clone());
@@ -92,7 +93,6 @@ pub(super) fn turn(tab: &mut Tab, oid: String, aim: Aim, cx: &mut Context<Tab>) 
         return;
     }
     (open.chapters.held, open.chapters.brush) = (None, Brush::default());
-    let local = Local::of(&repo);
     Tab::work(
         cx,
         move || Chapter::read(&local, &oid),

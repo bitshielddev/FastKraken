@@ -25,7 +25,7 @@ use crate::{
     navigate::{self, Move},
     notice::Notice,
     pull_request::Known,
-    repository::{ChangedFile, Commit},
+    repository::{ChangedFile, Commit, Repository},
     syntax,
     view::{self, Centre, Desk, Tone, Ui},
 };
@@ -346,6 +346,7 @@ pub(crate) struct State {
     pub(super) open: Option<Open>,
     ticket: u64,
     page_ticket: u64,
+    page_stop: Brush,
     listed: Option<Result<(), String>>,
     pub(super) picker: Picker,
     pub(super) message: inspection::Message,
@@ -367,6 +368,7 @@ impl State {
             open: None,
             ticket: 0,
             page_ticket: 0,
+            page_stop: Brush::default(),
             listed: None,
             picker: Picker::new(cx),
             message: inspection::Message::styled(cx, look.subject(), look.body()),
@@ -520,7 +522,12 @@ impl State {
 
     pub(super) fn turned(&mut self) -> u64 {
         self.page_ticket += 1;
+        self.page_stop = Brush::default();
         self.page_ticket
+    }
+
+    pub(super) fn page_reader(&self, repo: &Repository) -> Local {
+        Local::of(repo).stopped_by(self.page_stop.0.clone())
     }
 
     pub(super) fn still(&self, ticket: u64) -> bool {
@@ -533,7 +540,7 @@ impl State {
         }
         self.parked = progress::of(self).or(self.parked.take());
         self.ticket += 1;
-        self.page_ticket += 1;
+        self.turned();
         self.picker.close();
         self.quiet = false;
         self.looking = false;
@@ -1136,9 +1143,10 @@ fn trace(tab: &mut Tab, cx: &mut Context<Tab>) {
 fn introduce(tab: &mut Tab, oid: String, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
     let (epoch, ticket) = (tab.epoch, tab.ui.reader.page_ticket);
+    let local = tab.ui.reader.page_reader(&repo);
     Tab::work(
         cx,
-        move || Local::of(&repo).message(&oid).map(|message| (oid, message)),
+        move || local.message(&oid).map(|message| (oid, message)),
         move |tab, result, cx| {
             if tab.epoch != epoch || tab.ui.reader.page_ticket != ticket {
                 return;
@@ -1167,8 +1175,8 @@ pub(super) fn turn_to(tab: &mut Tab, at: At, aim: Option<Aim>, guest: Option<Cha
     let Some(repo) = tab.repo.clone() else { return };
     let epoch = tab.epoch;
     let state = &mut tab.ui.reader;
-    state.page_ticket += 1;
-    let ticket = state.page_ticket;
+    let ticket = state.turned();
+    let local = state.page_reader(&repo);
     let kept = steer::kept(state);
     let Some(open) = state.open.as_mut() else { return };
     let moved = open.at != at;
@@ -1213,7 +1221,6 @@ pub(super) fn turn_to(tab: &mut Tab, at: At, aim: Option<Aim>, guest: Option<Cha
         }
     };
     open.reading = true;
-    let local = Local::of(&repo);
     Tab::work(
         cx,
         move || {
@@ -1319,8 +1326,8 @@ fn fetch(tab: &mut Tab, aim: Aim, hunting: bool, cx: &mut Context<Tab>) {
     let colour = tab.ui.syntax.on;
     let state = &mut tab.ui.reader;
     let whole = state.look.whole;
-    state.page_ticket += 1;
-    let ticket = state.page_ticket;
+    let ticket = state.turned();
+    let local = state.page_reader(&repo);
     let Some(open) = state.open.as_mut() else { return };
     open.reading = false;
     let at = open.file_index();
@@ -1351,7 +1358,6 @@ fn fetch(tab: &mut Tab, aim: Aim, hunting: bool, cx: &mut Context<Tab>) {
         Some(Ok(touched)) if open.at == At::Together => touched.clone(),
         _ => Vec::new(),
     };
-    let local = Local::of(&repo);
     Tab::work(
         cx,
         move || {

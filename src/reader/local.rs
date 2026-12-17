@@ -3,7 +3,7 @@ use crate::{
     compare::Rev,
     file_view::{Contents, FILE_LIMIT},
     repository::{
-        ChangedFile, Commit, Diff, DiffOptions, Repository, Run, checked, git_error, parse_changed_files, patch_options, raw_path,
+        ChangedFile, Commit, Diff, DiffOptions, Repository, Run, STOPPED, checked, git_error, parse_changed_files, patch_options, raw_path,
         read_diff, validate_oid, validate_path,
     },
 };
@@ -13,7 +13,10 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const PAGE: usize = 200;
@@ -87,11 +90,17 @@ impl Local {
         &self.1
     }
 
+    fn wanted(&self) -> Result<(), Problem> {
+        if self.1.load(Ordering::Relaxed) { Err(Problem::Git(STOPPED.to_owned())) } else { Ok(()) }
+    }
+
     fn at<T>(&self, commit: &str, read: impl FnOnce(&Repository) -> Result<T, String>) -> Result<T, Problem> {
+        self.wanted()?;
         self.0.confined_at(commit).and_then(|repo| read(&repo)).map_err(|error| self.explain(error))
     }
 
     fn read(&self, command: &mut Command) -> Result<Vec<u8>, Problem> {
+        self.wanted()?;
         checked(command).map_err(|error| self.explain(error))
     }
 
@@ -270,6 +279,7 @@ impl Local {
     }
 
     pub(crate) fn file(&self, at: &str, path: &Path) -> Result<Found, Problem> {
+        self.wanted()?;
         validate_oid(at).and_then(|()| validate_path(path)).map_err(Problem::Git)?;
         let nothing = |folder| Problem::NoFile { path: path.to_path_buf(), at: at.to_owned(), folder };
         let listed = checked(self.0.read_command().args(["ls-tree", "--full-tree", "-z", at, "--"]).arg(path));
