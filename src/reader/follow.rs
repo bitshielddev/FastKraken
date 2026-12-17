@@ -1,10 +1,12 @@
 use super::{
-    Local, Problem, article,
-    page::{UNCHANGED, View},
+    Local, Problem,
+    article::{self, To},
+    page::UNCHANGED,
     places::Place,
     state::{self, List, Open, State},
     steer::{self, Landing},
     target::{self, Target},
+    trail::{self, Mode},
 };
 use crate::{
     Tab, handoff,
@@ -17,19 +19,6 @@ use std::{path::PathBuf, time::Duration};
 
 const KEPT: Duration = Duration::from_secs(20);
 const TOLD: usize = 200;
-
-pub(super) struct Guest {
-    pub(super) file: ChangedFile,
-    view: View,
-    plain: bool,
-    landing: Landing,
-}
-
-impl Guest {
-    pub(super) fn left(&self) -> (View, bool, Landing) {
-        (self.view, self.plain, self.landing)
-    }
-}
 
 pub(super) fn brief(text: &str) -> String {
     match text.char_indices().nth(TOLD) {
@@ -46,11 +35,15 @@ fn landing(spot: &target::Spot, height: f32, gone: bool) -> Landing {
     match spot {
         target::Spot::Start => Landing::Top,
         target::Spot::Heading(name) => Landing::Heading(article::print(&article::slug(name))),
-        target::Spot::Line(line) => Landing::Place { place: Place::at(*line, gone), y: height / 3. },
+        target::Spot::Line(line) => Landing::at(Place::at(*line, gone), height / 3.),
     }
 }
 
 pub(super) fn follow(tab: &mut Tab, to: &str, cx: &mut Context<Tab>) {
+    if tab.ui.reader.mode() != Some(Mode::Files) {
+        return;
+    }
+    let stop = trail::here(&mut tab.ui.reader);
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let Some(page) = open.page.as_ref() else { return };
     let height = open.text.sight.height;
@@ -73,6 +66,7 @@ pub(super) fn follow(tab: &mut Tab, to: &str, cx: &mut Context<Tab>) {
         if unnamed(open, aim) {
             return say(tab, "This heading is not in this file", brief(to));
         }
+        stop.into_iter().for_each(|stop| open.push(stop));
         open.text.aim(aim);
         return;
     }
@@ -86,6 +80,7 @@ pub(super) fn follow(tab: &mut Tab, to: &str, cx: &mut Context<Tab>) {
         }
         Some((index, file)) => {
             let aim = landing(&spot, height, file.status == "Deleted");
+            stop.into_iter().for_each(|stop| open.push(stop));
             open.pick(Some(file.path));
             open.rest();
             open.list = List::Text;
@@ -114,17 +109,14 @@ fn visit(tab: &mut Tab, revision: String, path: PathBuf, landing: Landing, cx: &
             if tab.epoch != epoch || !tab.ui.reader.still(ticket) {
                 return;
             }
-            let kept = steer::kept(&tab.ui.reader);
+            let stop = trail::here(&mut tab.ui.reader);
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
             open.reading = false;
             match found {
                 Ok(path) => {
                     let file = ChangedFile { path, status: UNCHANGED, from: None, submodule: None };
-                    let guest = match open.guest.take() {
-                        Some(guest) => Guest { file, ..guest },
-                        None => Guest { file, view: open.view, plain: open.plain, landing: kept },
-                    };
-                    open.guest = Some(guest);
+                    stop.into_iter().for_each(|stop| open.push(stop));
+                    open.guest = Some(file);
                     open.rest();
                     state::read(tab, landing, cx);
                 }
@@ -139,14 +131,6 @@ fn visit(tab: &mut Tab, revision: String, path: PathBuf, landing: Landing, cx: &
             cx.notify();
         },
     );
-}
-
-pub(super) fn home(tab: &mut Tab, cx: &mut Context<Tab>) {
-    let Some(open) = tab.ui.reader.open.as_mut() else { return };
-    let Some(guest) = open.guest.take() else { return };
-    let (view, plain, landing) = guest.left();
-    (open.view, open.plain) = (view, plain);
-    state::read(tab, landing, cx);
 }
 
 pub(super) fn next_link(open: &mut Open, forward: bool) {
@@ -172,13 +156,18 @@ pub(super) fn next_link(open: &mut Open, forward: bool) {
     steer::uncover(open, unit);
 }
 
-pub(super) fn chosen_link(open: &Open) -> Option<String> {
+pub(super) fn chosen_link(open: &Open) -> Option<To> {
     let (unit, link) = open.text.link?;
     Some(open.prose()?.units.get(unit)?.words.links.get(link)?.to.clone())
 }
 
 pub(super) fn copy_section(tab: &mut Tab, piece: Option<usize>, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_ref() else { return };
+    if let Some(chapter) = open.chapter() {
+        view::copy(chapter.whole(), cx);
+        tab.ui.notices.show(Notice::copied("message"));
+        return;
+    }
     let Some(prose) = open.prose() else { return };
     let piece = piece.unwrap_or_else(|| steer::reading_piece(open));
     let text = prose.section_text(piece);
@@ -189,10 +178,10 @@ pub(super) fn copy_section(tab: &mut Tab, piece: Option<usize>, cx: &mut Context
 
 impl State {
     pub(crate) fn guest(&self) -> Option<&PathBuf> {
-        Some(&self.open.as_ref()?.guest.as_ref()?.file.path)
+        Some(&self.open.as_ref()?.guest.as_ref()?.path)
     }
 
-    pub(crate) fn link(&self) -> Option<String> {
+    pub(crate) fn link(&self) -> Option<To> {
         chosen_link(self.open.as_ref()?)
     }
 }

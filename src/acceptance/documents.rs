@@ -106,7 +106,7 @@ impl Replay<'_> {
     }
 
     async fn link_says(&mut self, link: &str, title: &str, offers: &[&str]) -> Result<()> {
-        self.read_action(Read::Follow(link.to_owned()))?;
+        self.read_action(Read::Follow(link.into()))?;
         self.seen(link).await?;
         let notice = self.tab.read_with(self.cx, |tab, _| {
             let notice = tab.ui.notices.newest()?;
@@ -318,7 +318,7 @@ impl Replay<'_> {
         self.key("left")?;
         self.key("n")?;
         let link = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.link())?;
-        same("The first link", &link, &Some("legend.md#water".to_owned()))?;
+        same("The first link", &link, &Some("legend.md#water".into()))?;
         let before = self.top()?;
         self.key("enter")?;
         self.until("the legend", |tab| tab.ui.reader.settled() && tab.ui.reader.guest().is_some_and(|path| path == Path::new("docs/legend.md"))).await?;

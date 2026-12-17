@@ -15,6 +15,7 @@ use crate::{
     syntax,
     view::{self, Selection},
 };
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const POINTER_LIMIT: u64 = 1024;
@@ -23,7 +24,7 @@ pub(crate) const UNCHANGED: &str = "Unchanged";
 const AS_IT_WAS: &str = "These changes leave this file as it was.";
 const UNMARKED: &str = "The diff of this file is larger than 1 MiB, so only the changes in its first part are marked.";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum View {
     #[default]
     File,
@@ -200,6 +201,11 @@ fn compared(doc: DiffDoc, file: &ChangedFile, image: Option<image_diff::Request>
         });
     }
     Sheet { doc, said, warnings, partial, image }
+}
+
+pub(super) fn difference(local: &Local, change: &Change, file: &ChangedFile) -> Result<(DiffDoc, Option<String>), Problem> {
+    let sheet = compared(document(local, change, file, false)?, file, None, None);
+    Ok((sheet.doc, sheet.said))
 }
 
 fn mode_note(diff: &DiffDoc) -> Option<String> {

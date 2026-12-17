@@ -364,6 +364,7 @@ impl Tab {
                 tab.status_dirty = false;
                 tab.refs_dirty = false;
                 tab.follow = Follow::Head;
+                reader::remember(tab, cx);
                 tab.ui = Ui::new(cx);
                 tab.ui.root = repo.root.clone();
                 tab.ui.repo = repo
@@ -470,6 +471,7 @@ impl Tab {
         self.refs_dirty = false;
         self.follow = Follow::Nothing;
         self.stale = None;
+        reader::remember(self, cx);
         self.ui = Ui::new(cx);
         cx.notify();
     }
@@ -1655,6 +1657,7 @@ impl Desk for Tab {
             cx.notify();
         }
         reader::settle(&mut self.ui);
+        reader::unpark(self, cx);
     }
 }
 
@@ -2298,6 +2301,7 @@ fn main() {
         engine::apply_saved(cx);
         cx.on_app_quit(|cx| {
             overview::remember(cx);
+            tabs::remember_reading(cx);
             settings::flush(cx);
             repository::stop_running();
             askpass::stop();

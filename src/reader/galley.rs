@@ -17,6 +17,8 @@ const THINNEST: f32 = 44.;
 const READABLE: f32 = 200.;
 const LONGEST: f32 = 0.6;
 const LEAST: f32 = 120.;
+pub(super) const RAIL: f32 = 12.;
+pub(super) const SIGN: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Scale {
@@ -36,15 +38,15 @@ impl Scale {
             * match role {
                 Role::Heading(level) => HEADINGS[(level as usize).clamp(1, 6) - 1],
                 Role::Body | Role::Caption => 1.,
-                Role::Label | Role::Head | Role::Cell => 13. / 14.,
-                Role::Code | Role::Raw => return self.code,
+                Role::Label | Role::Head | Role::Cell | Role::Aside => 13. / 14.,
+                Role::Code | Role::Raw | Role::Fixed => return self.code,
             }
     }
 
     pub(super) fn line(&self, role: Role) -> f32 {
         let tall = match role {
             Role::Heading(_) => 1.35,
-            Role::Code | Role::Raw => return self.code_line,
+            Role::Code | Role::Raw | Role::Fixed => return self.code_line,
             Role::Head | Role::Cell => 1.5,
             _ => 1.6,
         };
@@ -133,6 +135,7 @@ pub(super) struct Laid {
     pub(super) left: f32,
     pub(super) width: f32,
     pub(super) room: f32,
+    pub(super) rail: f32,
     pub(super) columns: Vec<Column>,
 }
 
@@ -151,11 +154,16 @@ fn set(words: &Words, role: Role, x: f32, y: f32, width: f32, scale: &Scale, set
     Column { x, y, width, line: scale.line(role), cuts, ..Column::default() }
 }
 
-fn verbatim(words: &Words, role: Role, left: f32, scale: &Scale) -> Laid {
-    let pad = scale.pad();
+fn lined(words: &Words, mut column: Column) -> Column {
+    let starts = |row: &usize| row.checked_sub(1).is_none_or(|before| words.text.as_bytes().get(column.cuts[before].at - 1) == Some(&b'\n'));
+    column.firsts = (0..column.rows()).filter(starts).collect();
+    column
+}
+
+fn verbatim(words: &Words, role: Role, (left, lane, pad): (f32, f32, f32), scale: &Scale) -> Laid {
     let longest = words.text.split('\n').map(|line| view::diff_cells(line, scale.tab)).max().unwrap_or(0);
-    let most = (scale.wide - left - pad * 2.).max(LEAST * scale.zoom);
-    let least = (scale.measure - left - pad * 2.).clamp(1., most);
+    let most = (scale.wide - left - lane - pad * 2.).max(LEAST * scale.zoom);
+    let least = (scale.measure - left - lane - pad * 2.).clamp(1., most);
     let width = ((longest + 1) as f32 * scale.cell).clamp(least, most);
     let cells = ((width / scale.cell).floor() as usize).max(8);
     let (mut cuts, mut firsts, mut start) = (Vec::new(), Vec::new(), 0);
@@ -168,9 +176,9 @@ fn verbatim(words: &Words, role: Role, left: f32, scale: &Scale) -> Laid {
         cuts.extend(inner.into_iter().map(|at| Cut { at: start + at, hang: hang as f32 * scale.cell }));
         start += line.len() + 1;
     }
-    let column = Column { x: left + pad, y: pad, width, line: scale.line(role), cuts, firsts, align: Align::Left };
-    let width = width + pad * 2.;
-    Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column] }
+    let column = Column { x: left + pad + lane, y: pad, width, line: scale.line(role), cuts, firsts, align: Align::Left };
+    let width = width + lane + pad * 2.;
+    Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column], ..Laid::default() }
 }
 
 pub(super) fn shared(natural: &[f32], words: &[f32], room: f32, zoom: f32) -> Vec<f32> {
@@ -239,13 +247,16 @@ impl Galley {
             let left = scale.left(piece, usize::MAX);
             match piece.form {
                 Form::Rule => scale.zoom,
-                Form::Code => prose.text(piece.units.start).map_or(1, |text| text.matches('\n').count() + 1) as f32 * scale.code_line + scale.pad() * 2.,
+                Form::Code | Form::Excerpt | Form::Fixed => {
+                    let lines = prose.text(piece.units.start).map_or(1, |text| text.matches('\n').count() + 1);
+                    lines as f32 * scale.code_line + if piece.form == Form::Fixed { 0. } else { scale.pad() * 2. }
+                }
                 Form::Row { .. } => scale.line(Role::Cell) + CELL.1 * scale.zoom * 2.,
-                Form::Text | Form::Picture => {
+                Form::Text | Form::Lines | Form::Picture => {
                     let Some(unit) = prose.units.get(piece.units.start) else { return 0. };
                     let (length, size) = (unit.words.text.len() as f32, scale.size(unit.role));
                     let width = (scale.measure - left).max(LEAST * scale.zoom);
-                    (length * size * 0.48 / width).ceil().max(1.) * scale.line(unit.role)
+                    (length * size * 0.48 / width).ceil().max(if piece.form == Form::Lines { piece.lines.len() as f32 } else { 1. }) * scale.line(unit.role)
                 }
             }
         };
@@ -329,16 +340,22 @@ impl Galley {
         let units = &prose.units[piece.units.clone()];
         let width = (scale.measure - left).max(LEAST * scale.zoom).min((scale.wide - left).max(LEAST * scale.zoom));
         let laid = match (piece.form, units.first()) {
-            (Form::Rule, _) | (_, None) => Laid { height: scale.zoom, left, width, room: width, columns: Vec::new() },
-            (Form::Code, Some(unit)) => verbatim(&unit.words, unit.role, left, &scale),
-            (Form::Text, Some(unit)) => {
+            (Form::Rule, _) | (_, None) => Laid { height: scale.zoom, left, width, room: width, ..Laid::default() },
+            (Form::Code, Some(unit)) => verbatim(&unit.words, unit.role, (left, 0., scale.pad()), &scale),
+            (Form::Fixed, Some(unit)) => verbatim(&unit.words, unit.role, (left, 0., 0.), &scale),
+            (Form::Excerpt, Some(unit)) => {
+                let digits = prose.passages.get(&piece.units.start).map_or(1, |passage| passage.digits());
+                verbatim(&unit.words, unit.role, (left, (digits + SIGN + 1) as f32 * scale.cell, scale.pad()), &scale)
+            }
+            (Form::Text | Form::Lines, Some(unit)) => {
                 let column = set(&unit.words, unit.role, left, 0., width, &scale, setter);
-                Laid { height: column.height(), left, width, room: width, columns: vec![column] }
+                let column = if piece.form == Form::Lines { lined(&unit.words, column) } else { column };
+                Laid { height: column.height(), left, width, room: width, columns: vec![column], ..Laid::default() }
             }
             (Form::Picture, Some(unit)) => {
                 let (pad, icon) = (scale.pad(), ICON * scale.zoom);
                 let column = set(&unit.words, unit.role, left + pad + icon, pad, width - pad * 2. - icon, &scale, setter);
-                Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column] }
+                Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column], ..Laid::default() }
             }
             (Form::Row { grid, .. }, Some(_)) => self.row(prose, index, grid, left, setter),
         };
@@ -372,7 +389,9 @@ impl Galley {
             x += width;
         }
         let tallest = columns.iter().map(Column::height).fold(0., f32::max);
-        Laid { height: tallest + down * 2., left, width: x - left, room: room.min(x - left), columns }
+        let overflows = index + 1 == prose.grids[grid].pieces.end && x - left > room + 0.5;
+        let rail = if overflows { RAIL * scale.zoom } else { 0. };
+        Laid { height: tallest + down * 2. + rail, left, width: x - left, room: room.min(x - left), rail, columns }
     }
 
     fn settle(&mut self, prose: &Prose, index: usize, setter: &dyn Setter) -> f32 {
@@ -424,7 +443,7 @@ impl Galley {
         if matches!(piece.form, Form::Row { .. }) || line <= piece.lines.start {
             return 0.;
         }
-        if piece.form == Form::Code {
+        if piece.form.lined() {
             let nth = line.saturating_sub(piece.from) as usize;
             let row = column.firsts.get(nth).copied().unwrap_or(column.rows() - 1);
             return column.y + row as f32 * column.line;
@@ -441,7 +460,7 @@ impl Galley {
             return Some(piece.lines.start);
         }
         let row = column.row_at(y - self.top(index));
-        if piece.form == Form::Code {
+        if piece.form.lined() {
             let (nth, _) = column.line_of(row);
             return Some((piece.from + nth as u32).min(piece.lines.end - 1));
         }

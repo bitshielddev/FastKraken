@@ -1,13 +1,16 @@
 use super::{
     article::Anchor,
     flow::{self, Flow},
+    chapters::Chapters,
     galley::Galley,
     look::Look,
+    mark::Mark,
     page::{Page, View},
-    pieces::{Prose, Role},
+    pieces::{Marker, Prose, Role},
     places::{self, Place},
     prose::{self, Press},
     state::{Open, State},
+    trail::Mode,
 };
 use crate::{
     commands::Availability,
@@ -34,6 +37,8 @@ pub(super) const END: f32 = 96.;
 pub(super) const REST: f32 = 84.;
 const ROOM: f32 = 960.;
 const CELLS: f32 = 100.;
+const ARTICLE: f32 = 84.;
+const SLIDE: f32 = 0.6;
 const WIDEST: f32 = 160.;
 const MARGIN: f32 = 16.;
 const NUMBER: f32 = 14.;
@@ -45,11 +50,36 @@ pub(super) enum Landing {
     Top,
     First,
     Change(usize),
-    Place { place: Place, y: f32 },
+    Place { place: Place, y: f32, mark: Mark },
     Row { row: usize, at: usize },
     Heading(u64),
-    Block { anchor: Anchor, into: u32, place: Place, y: f32 },
+    Block { anchor: Anchor, into: u32, place: Place, y: f32, mark: Mark },
     Back { top: f32, spot: Option<Spot> },
+}
+
+impl Landing {
+    pub(super) fn at(place: Place, y: f32) -> Self {
+        Self::Place { place, y, mark: Mark::default() }
+    }
+
+    pub(super) fn settled(self, page: &Page) -> Self {
+        let Ok(doc) = page.text.as_ref().map(|sheet| &sheet.doc) else { return self };
+        let moved = |place: Place, mark: Mark| {
+            let place = mark.moved(doc, place);
+            (place, Mark::of(doc, place))
+        };
+        match self {
+            Self::Place { place, y, mark } => {
+                let (place, mark) = moved(place, mark);
+                Self::Place { place, y, mark }
+            }
+            Self::Block { anchor, into, place, y, mark } => {
+                let (place, mark) = moved(place, mark);
+                Self::Block { anchor, into, place, y, mark }
+            }
+            _ => self,
+        }
+    }
 }
 
 pub(super) type Spot = (Place, f32);
@@ -63,6 +93,7 @@ pub(super) struct Frame {
     pub(super) gutter: f32,
     pub(super) cell: f32,
     pub(super) cells: Option<usize>,
+    pub(super) measure: f32,
 }
 
 impl Frame {
@@ -75,7 +106,13 @@ impl Frame {
         let gutter = number + face.marker();
         let width = free.min(gutter + MARGIN + cell * if look.wrap { CELLS } else { WIDEST }).floor().max(1.);
         let cells = look.wrap.then(|| ((width - gutter - MARGIN) / cell).floor().max(8.) as usize);
-        Self { roomy, docked, width, number, gutter, cell, cells }
+        Self { roomy, docked, width, number, gutter, cell, cells, measure: look.measure() }
+    }
+
+    fn article(window: f32, look: &Look, cell: f32) -> Self {
+        let measure = look.message_measure();
+        let width = (window - SIDE * 2.).min(measure.max(cell * ARTICLE) + MARGIN).floor().max(1.);
+        Self { roomy: window >= ROOM, width, cell, measure, ..Self::default() }
     }
 }
 
@@ -199,7 +236,7 @@ impl Reading {
                 self.jumped = Some(index);
                 self.stops.get(index).map_or(0., |&stop| sight.centred(stop))
             }
-            Landing::Place { place, y } | Landing::Block { place, y, .. } => {
+            Landing::Place { place, y, .. } | Landing::Block { place, y, .. } => {
                 let row = doc.and_then(|doc| places::row_of(doc, place));
                 placed(row.and_then(|row| self.flow.first(row)), y)
             }
@@ -212,8 +249,8 @@ impl Reading {
 
     fn alight(&mut self, cast: &Cast, landing: Landing) -> f32 {
         let (sight, prose) = (self.sight, cast.prose);
-        let line_of = |place: Place| places::row_of(cast.doc, place).map(|row| row as u32 + 1);
-        let changed = |index: usize| cast.changes.get(index).and_then(|change| places::start_of(cast.doc, *change)).map(|row| row as u32 + 1);
+        let line_of = |place: Place| cast.doc.map_or(Some(place.line), |doc| places::row_of(doc, place).map(|row| row as u32 + 1));
+        let changed = |index: usize| cast.changes.get(index).and_then(|change| places::start_of(cast.doc?, *change)).map(|row| row as u32 + 1);
         let mut reach = |line: Option<u32>| {
             let piece = prose.piece_at(line?)?;
             self.galley.around(prose, piece, sight.height, &cast.press);
@@ -232,8 +269,8 @@ impl Reading {
                 self.jumped = Some(index);
                 y.map_or(0., |y| sight.centred(y))
             }
-            Landing::Place { place, y } => reach(line_of(place)).map_or(0., |line| sight.placed(line, y)),
-            Landing::Block { anchor, into, place, y } => {
+            Landing::Place { place, y, .. } => reach(line_of(place)).map_or(0., |line| sight.placed(line, y)),
+            Landing::Block { anchor, into, place, y, .. } => {
                 reach(prose.line_of(anchor, into).or_else(|| line_of(place))).map_or(0., |line| sight.placed(line, y))
             }
             Landing::Heading(print) => {
@@ -259,7 +296,7 @@ impl Reading {
         });
         self.galley.renew(cast.prose, self.serial, scale);
         if let (true, Some(Landing::Back { spot: Some((place, y)), .. })) = (resized, self.landing) {
-            self.landing = Some(Landing::Place { place, y });
+            self.landing = Some(Landing::at(place, y));
         }
         let (piece, part) = held?;
         self.galley.around(cast.prose, piece, self.sight.height.max(1.), &cast.press);
@@ -277,9 +314,8 @@ impl Reading {
             over(&mut self.galley, now);
         }
         if self.stacked != Some(self.galley.turns()) {
-            let lines = cast.changes.iter().filter_map(|change| places::start_of(cast.doc, *change));
             self.stops.clear();
-            for row in lines {
+            for row in cast.doc.map(|doc| places::starts(doc, cast.changes)).unwrap_or_default() {
                 let y = self.galley.line_y(cast.prose, row as u32 + 1).unwrap_or(0.) as usize;
                 self.stops.push(y.max(self.stops.last().copied().unwrap_or(0)));
             }
@@ -299,7 +335,7 @@ impl Reading {
 struct Cast<'a> {
     prose: &'a Prose,
     press: Press<'a>,
-    doc: &'a DiffDoc,
+    doc: Option<&'a DiffDoc>,
     changes: &'a [Place],
     after: f32,
 }
@@ -318,9 +354,20 @@ fn doc(page: &Page, view: View) -> Option<&DiffDoc> {
     (matches!(view, View::File | View::Diff) && sheet.said.is_none() && sheet.image.is_none() && !sheet.doc.lines.is_empty()).then_some(&sheet.doc)
 }
 
+fn document<'a>(mode: Mode, page: Option<&'a Page>, chapters: &'a Chapters, shown: View) -> Option<(&'a Prose, Option<&'a DiffDoc>)> {
+    match mode {
+        Mode::Files => page.and_then(|page| Some((page.prose(shown)?, Some(&page.text.as_ref().ok()?.doc)))),
+        Mode::Chapters => chapters.held.as_ref().map(|chapter| (&chapter.prose, None)),
+    }
+}
+
+fn place_at(doc: Option<&DiffDoc>, line: u32) -> Option<Place> {
+    doc.map_or(Some(Place::at(line, false)), |doc| places::place_of(doc, line as usize - 1))
+}
+
 impl Open {
     pub(super) fn lines(&self) -> Option<&DiffDoc> {
-        doc(self.page.as_ref()?, self.shown())
+        doc(self.page.as_ref().filter(|_| self.mode == Mode::Files)?, self.shown())
     }
 
     pub(super) fn partial(&self) -> bool {
@@ -363,17 +410,22 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     let cell = unzoomed(view::diff_shaped(window, &face, "0").width).max(1.);
     let size = window.viewport_size();
     let lines = open.page.as_ref().map_or(0, lines_of);
-    open.text.frame = Frame::fitting(unzoomed(size.width), look, *quiet, cell, &face, lines);
+    open.text.frame = match open.mode {
+        Mode::Files => Frame::fitting(unzoomed(size.width), look, *quiet, cell, &face, lines),
+        Mode::Chapters => Frame::article(unzoomed(size.width), look, cell),
+    };
     if open.text.frame.docked {
         *contents = false;
     }
-    let (shown, after) = (open.shown(), open.after());
-    let Open { page, text, .. } = open;
-    let doc = page.as_ref().and_then(|page| doc(page, shown));
-    let cast = page.as_ref().and_then(|page| {
+    let (shown, after, waiting) = (open.shown(), open.after(), open.reading);
+    let Open { page, text, mode, chapters, .. } = open;
+    let page = page.as_ref().filter(|_| *mode == Mode::Files);
+    let there = page.is_some() || (*mode == Mode::Chapters && chapters.held.is_some());
+    let doc = page.and_then(|page| doc(page, shown));
+    let changes = page.map_or(&[][..], |page| page.changes.as_slice());
+    let cast = document(*mode, page, chapters, shown).map(|(prose, doc)| {
         let scale = prose::scale(look, &face, &text.frame, MARGIN);
-        let cast = Cast { prose: page.prose(shown)?, press: Press::new(window, &face, scale), doc: &page.text.as_ref().ok()?.doc, changes: &page.changes, after };
-        Some((cast, scale))
+        (Cast { prose, press: Press::new(window, &face, scale), doc, changes, after }, scale)
     });
     text.pace = f32::from(if cast.is_some() { px(look.body().line) } else { whole_px(face.line()) });
     let line = if cast.is_some() { 1. } else { text.pace };
@@ -398,8 +450,7 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
             code.map(|code| view::diff_cells(code, face.tab)).max().unwrap_or(0)
         };
         text.widest = doc.filter(|_| text.frame.cells.is_none()).map_or(0, cells);
-        let changes = page.as_ref().map_or(&[][..], |page| page.changes.as_slice());
-        let rows = doc.map(|doc| changes.iter().filter_map(|change| places::start_of(doc, *change)).collect::<Vec<_>>());
+        let rows = doc.map(|doc| places::starts(doc, changes));
         text.stops = rows.unwrap_or_default().into_iter().filter_map(|row| text.flow.first(row)).collect();
         text.rows = text.flow.rows();
         text.stacked = None;
@@ -427,15 +478,15 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
         top = match (&cast, landing) {
             (Some((cast, _)), landing) => text.alight(cast, landing),
             (None, landing) => {
-                let named = if let Landing::Heading(print) = landing { page.as_ref().and_then(|page| headed(page, print)) } else { None };
+                let named = if let Landing::Heading(print) = landing { page.and_then(|page| headed(page, print)) } else { None };
                 text.land(doc, named, landing)
             }
         };
         text.set_top(top);
-        if page.is_none() {
+        if !there && !waiting {
             text.landing = None;
             text.jumped = None;
-        } else if text.drawn && head == before.head && height == before.height {
+        } else if there && text.drawn && head == before.head && height == before.height {
             text.landing = None;
             if let Some(crossed) = text.crossed.as_mut().filter(|crossed| crossed.landed.is_nan()) {
                 crossed.landed = landed;
@@ -451,28 +502,29 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
             text.set_top(top);
         }
     }
-    text.drawn = page.is_some();
+    text.drawn = there;
     text.sight.top = top;
 }
 
 pub(super) fn spot(reader: &State) -> Option<Spot> {
     let open = reader.open.as_ref()?;
-    let (text, prose) = (&open.text, open.prose());
-    let doc = match prose {
-        Some(_) => &open.page.as_ref()?.text.as_ref().ok()?.doc,
-        None => open.lines()?,
+    let text = &open.text;
+    let written = document(open.mode, open.page.as_ref(), &open.chapters, open.shown());
+    let doc = match written {
+        Some((_, doc)) => doc,
+        None => Some(open.lines()?),
     };
-    let start = |piece: usize| Some(prose?.pieces.get(piece)?.lines.start as usize - 1);
+    let start = |piece: usize| Some(written?.0.pieces.get(piece)?.lines.start);
     match text.landing {
-        Some(Landing::Place { place, y } | Landing::Block { place, y, .. }) => return Some((place, y)),
+        Some(Landing::Place { place, y, .. } | Landing::Block { place, y, .. }) => return Some((place, y)),
         Some(Landing::Heading(print)) => {
             return Some((headed(open.page.as_ref()?, print)?, under_bar()));
         }
-        Some(Landing::Row { row, .. }) if prose.is_some() => {
-            return Some((places::place_of(doc, start(prose?.units.get(row)?.piece)?)?, text.sight.height / 2.));
+        Some(Landing::Row { row, .. }) if written.is_some() => {
+            return Some((place_at(doc, start(written?.0.units.get(row)?.piece)?)?, text.sight.height / 2.));
         }
         Some(Landing::Back { spot, .. }) => return spot,
-        Some(Landing::Row { row, .. }) => return Some((places::place_of(doc, row)?, text.sight.height / 2.)),
+        Some(Landing::Row { row, .. }) => return Some((places::place_of(doc?, row)?, text.sight.height / 2.)),
         Some(Landing::Top) => return None,
         Some(Landing::First | Landing::Change(_)) | None => {}
     }
@@ -482,49 +534,63 @@ pub(super) fn spot(reader: &State) -> Option<Spot> {
     }
     let sight = flow::View { top: text.top(), ..text.sight };
     let seen = sight.seen(text.rows());
-    if let Some(prose) = prose {
+    if let Some((prose, doc)) = written {
         return passage(open, prose, doc, &seen, &sight);
     }
     let jumped = text.jumped.and_then(|index| text.stops.get(index)).filter(|stop| seen.contains(stop));
     let within = text.stops.iter().find(|stop| seen.contains(stop));
     let visual = *jumped.or(within).unwrap_or(&(seen.start + seen.len() * 2 / 5));
     let (row, _) = text.flow.at(visual.min(text.flow.rows().checked_sub(1)?))?;
-    Some((places::place_of(doc, row)?, sight.y(text.flow.first(row)?)))
+    Some((places::place_of(doc?, row)?, sight.y(text.flow.first(row)?)))
 }
 
-fn passage(open: &Open, prose: &Prose, doc: &DiffDoc, seen: &Range<usize>, sight: &flow::View) -> Option<Spot> {
-    let (text, page) = (&open.text, open.page.as_ref()?);
+fn passage(open: &Open, prose: &Prose, doc: Option<&DiffDoc>, seen: &Range<usize>, sight: &flow::View) -> Option<Spot> {
+    let text = &open.text;
     let jumped = text.jumped.filter(|&index| text.stops.get(index).is_some_and(|stop| seen.contains(stop)));
     let within = text.stops.partition_point(|stop| *stop < seen.start);
     let within = Some(within).filter(|&index| text.stops.get(index).is_some_and(|stop| seen.contains(stop)));
     if let Some(index) = jumped.or(within) {
-        return Some((*page.changes.get(index)?, sight.y(text.stops[index])));
+        return Some((*open.page.as_ref()?.changes.get(index)?, sight.y(text.stops[index])));
     }
     let line = text.galley.line_at(prose, (seen.start + seen.len() * 2 / 5) as f32)?;
     let y = text.galley.line_y(prose, line)?;
-    Some((places::place_of(doc, line as usize - 1)?, sight.y(y as usize)))
+    Some((place_at(doc, line)?, sight.y(y as usize)))
 }
 
-fn anchored(open: &Open, spot: Spot) -> Option<Landing> {
-    let (prose, (place, y)) = (open.prose()?, spot);
-    let line = places::row_of(&open.page.as_ref()?.text.as_ref().ok()?.doc, place)? as u32 + 1;
-    let (anchor, into) = prose.anchor_at(line)?;
-    Some(Landing::Block { anchor, into, place, y })
+fn anchored(open: &Open, (place, y): Spot) -> Landing {
+    let text = open.page.as_ref().filter(|_| open.mode == Mode::Files).and_then(|page| page.text.as_ref().ok()).map(|sheet| &sheet.doc);
+    let mark = text.map(|doc| Mark::of(doc, place)).unwrap_or_default();
+    let block = || {
+        let (prose, doc) = document(open.mode, open.page.as_ref(), &open.chapters, open.shown())?;
+        let line = doc.map_or(Some(place.line), |doc| places::row_of(doc, place).map(|row| row as u32 + 1))?;
+        prose.anchor_at(line)
+    };
+    match block() {
+        Some((anchor, into)) => Landing::Block { anchor, into, place, y, mark },
+        None => Landing::Place { place, y, mark },
+    }
 }
 
 pub(super) fn kept(reader: &State) -> Landing {
-    let Some(text) = reader.open.as_ref().map(|open| &open.text) else { return Landing::Top };
-    let anchored = |spot| anchored(reader.open.as_ref()?, spot);
-    match (text.landing, spot(reader)) {
+    let Some(open) = reader.open.as_ref() else { return Landing::Top };
+    match (open.text.landing, spot(reader)) {
         (Some(landing), _) => landing,
-        (None, Some((place, y))) => anchored((place, y)).unwrap_or(Landing::Place { place, y }),
-        (None, None) => Landing::Back { top: text.top(), spot: None },
+        (None, Some(spot)) => anchored(open, spot),
+        (None, None) => Landing::Back { top: open.text.top(), spot: None },
     }
+}
+
+pub(super) fn entry(open: &Open, file: usize) -> Option<Landing> {
+    let prose = open.prose()?;
+    let owns = |piece: &super::pieces::Piece| piece.markers.iter().any(|(_, marker)| matches!(marker, Marker::File { file: held, .. } if *held == file));
+    let index = prose.pieces.iter().position(owns)?;
+    let y = open.text.sight.head + open.text.galley.top(index) - open.text.top();
+    Some(anchored(open, (Place::at(prose.pieces[index].lines.start, false), y)))
 }
 
 pub(super) fn cross(ui: &mut Ui, view: View) {
     let spot = spot(&ui.reader);
-    let Some(open) = ui.reader.open.as_mut() else { return };
+    let Some(open) = ui.reader.open.as_mut().filter(|open| open.mode == Mode::Files) else { return };
     let from = open.shown();
     open.choose(view);
     let view = open.shown();
@@ -545,7 +611,7 @@ pub(super) fn cross(ui: &mut Ui, view: View) {
     text.aim(match (text.landing, back, spot) {
         (Some(landing @ (Landing::First | Landing::Change(_) | Landing::Heading(_) | Landing::Block { .. })), ..) => landing,
         (_, Some(crossed), _) => Landing::Back { top: crossed.top, spot },
-        (_, _, Some((place, y))) => Landing::Place { place, y },
+        (_, _, Some((place, y))) => Landing::at(place, y),
         (_, _, None) => Landing::Top,
     });
     text.crossed = leaving.map(|top| Crossing { from, top, landed: f32::NAN });
@@ -554,6 +620,7 @@ pub(super) fn cross(ui: &mut Ui, view: View) {
 pub(crate) fn change_offered(ui: &Ui, forward: bool) -> Availability {
     let Some(open) = ui.reader.open.as_ref() else { return Availability::Hidden };
     let refused = match open.text.step(forward) {
+        _ if open.mode == Mode::Chapters => Some("Changes are stepped through in Files"),
         Some(_) => None,
         None if open.text.stops.is_empty() => Some("No changes are marked in this file"),
         None if forward => Some("This is the last change in this file"),
@@ -593,7 +660,7 @@ pub(crate) fn scroll_to(ui: &Ui, part: f32) {
 }
 
 pub(crate) fn image(ui: &Ui) -> Option<crate::image_diff::Request> {
-    let open = ui.reader.open.as_ref().filter(|_| super::showing(ui))?;
+    let open = ui.reader.open.as_ref().filter(|open| super::showing(ui) && open.mode == Mode::Files)?;
     open.page.as_ref()?.image(open.shown()).cloned()
 }
 
@@ -609,8 +676,49 @@ pub(crate) fn code_at(ui: &Ui, unit: usize) -> Option<&str> {
     prose(ui)?.text(unit)
 }
 
+pub(crate) fn run(ui: &Ui, unit: usize) -> Range<usize> {
+    prose(ui).map_or(unit..unit + 1, |prose| prose.run(unit))
+}
+
 pub(crate) fn verbatim(ui: &Ui, unit: usize) -> bool {
-    prose(ui).and_then(|prose| prose.units.get(unit)).is_some_and(|unit| matches!(unit.role, Role::Code | Role::Raw))
+    prose(ui).and_then(|prose| prose.units.get(unit)).is_some_and(|unit| matches!(unit.role, Role::Code | Role::Raw | Role::Fixed))
+}
+
+pub(crate) fn breaks(ui: &Ui, unit: usize) -> usize {
+    prose(ui).and_then(|prose| prose.pieces.get(prose.units.get(unit)?.piece)).map_or(1, |piece| piece.breaks)
+}
+
+fn table(open: &Open) -> Option<(usize, f32, f32)> {
+    let (prose, text) = (open.prose()?, &open.text);
+    let from = text.top() - text.sight.head;
+    let held = text.link.and_then(|(unit, _)| prose.units.get(unit)).map(|unit| unit.piece);
+    let mut seen = held.into_iter().chain(text.galley.within(from, from + text.sight.height));
+    seen.find_map(|piece| {
+        let (grid, room) = text.galley.slid(prose, piece)?;
+        Some((grid, room, text.galley.laid(piece)?.width))
+    })
+}
+
+pub(crate) fn slides(ui: &Ui) -> bool {
+    let Some(open) = ui.reader.open.as_ref() else { return false };
+    if open.lines().is_some() { open.text.frame.cells.is_none() && f32::from(open.text.pan.max_offset().width) > 0. } else { table(open).is_some() }
+}
+
+pub(crate) fn slide(ui: &mut Ui, right: bool) {
+    let Some(open) = ui.reader.open.as_mut() else { return };
+    let table = if open.lines().is_some() { None } else { table(open) };
+    let (handle, room, most) = match table {
+        Some((grid, room, width)) => (open.text.slides.entry(grid).or_default().clone(), room, width - room),
+        None if open.lines().is_some() => {
+            let pan = open.text.pan.clone();
+            let (room, most) = (f32::from(pan.bounds().size.width), f32::from(pan.max_offset().width));
+            (pan, room, most)
+        }
+        None => return,
+    };
+    let by = if right { room * SLIDE } else { -room * SLIDE };
+    let wanted = (by - f32::from(handle.offset().x)).clamp(0., most.max(0.));
+    handle.set_offset(point(Pixels::from(-wanted), handle.offset().y));
 }
 
 pub(crate) fn units(ui: &Ui) -> usize {
@@ -677,8 +785,8 @@ pub(crate) fn from_view(ui: &Ui, row: usize, at: usize) -> bool {
 
 pub(super) fn uncover(open: &mut Open, unit: usize) {
     let shown = open.shown();
-    let Open { page, text, .. } = open;
-    if let Some(prose) = page.as_ref().and_then(|page| page.prose(shown)) {
+    let Open { page, text, mode, chapters, .. } = open;
+    if let Some((prose, _)) = document(*mode, page.as_ref(), chapters, shown) {
         text.slide_to(prose, unit);
     }
 }

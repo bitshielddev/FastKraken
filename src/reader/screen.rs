@@ -4,6 +4,7 @@ use super::{
     sheet,
     state::{At, List, Open, listing, subject},
     steer::COLUMN,
+    trail::Mode,
 };
 use crate::{
     kit,
@@ -13,7 +14,7 @@ use crate::{
 };
 use crate::theme::px;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, Window, div, prelude::*, relative, rgb, uniform_list,
+    AnyElement, Context, Div, FontWeight, MouseButton, Stateful, Window, div, prelude::*, relative, rgb, uniform_list,
 };
 use std::ops::Range;
 
@@ -59,6 +60,9 @@ impl Open {
     }
 
     pub(super) fn unread(&self) -> Option<String> {
+        if self.mode == Mode::Chapters {
+            return self.chapter_trouble();
+        }
         if let Some(problem) = &self.leaf_problem {
             return Some(match &self.at {
                 At::Commit(oid) => format!("Could not list the files of commit {}. {}", short(oid), problem.text()),
@@ -81,7 +85,7 @@ impl Open {
             return Vec::new();
         }
         let scope = self.resolved.iter().flat_map(|found| found.notes.iter());
-        let leaf = self.leaf.iter().flat_map(|leaf| leaf.notes.iter());
+        let leaf = self.leaf.iter().filter(|_| self.mode == Mode::Files).flat_map(|leaf| leaf.notes.iter());
         let mut texts: Vec<String> = Vec::new();
         for note in scope.chain(leaf) {
             let text = note.text();
@@ -89,7 +93,10 @@ impl Open {
                 texts.push(text);
             }
         }
-        texts.extend(self.lost.as_ref().map(|path| format!("{} is no longer part of these changes.", path.display())));
+        texts.extend(match self.mode {
+            Mode::Files => self.lost.as_ref().map(|path| format!("{} is no longer part of these changes.", path.display())),
+            Mode::Chapters => self.chapters.lost.as_ref().map(|oid| format!("Commit {} is no longer part of these changes.", short(oid))),
+        });
         texts
     }
 }
@@ -113,6 +120,7 @@ impl super::State {
         let found = open.resolved.as_ref()?;
         match found.empty() {
             Some(Empty::Commits) => Some(Empty::Commits.text().to_owned()),
+            _ if open.mode == Mode::Chapters => None,
             _ if open.leaf.is_some() && open.files().is_empty() => {
                 let empty = if open.at == At::Together { Empty::Files } else { Empty::Unchanged };
                 Some(empty.text().to_owned())
@@ -130,7 +138,9 @@ fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         kit::item(id, label).check(look.on(choice)).enabled(ui.reader.applies(choice)).on(view::Action::Reader(action), cx)
     };
     let roomy = ui.reader.open.as_ref().is_some_and(|open| open.text.frame.roomy);
+    let chapters = ui.reader.mode() == Some(Mode::Chapters);
     let column = match roomy {
+        _ if chapters => kit::item("reader-lists", "Contents").check(ui.reader.contents).on(view::Action::Reader(Action::ToggleContents), cx),
         true => row("reader-column", "Column of commits and files", Choice::Column, cx),
         false => kit::item("reader-lists", "Commits and files").check(ui.reader.contents).on(view::Action::Reader(Action::ToggleContents), cx),
     };
@@ -176,8 +186,17 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let whole = size.as_ref().map_or_else(|| open.title(), |size| format!("{} · {size}", open.title()));
     let rule = || div().w(px(1.)).h(px(18.)).mx_1().flex_shrink_0().bg(rgb(palette().line_strong));
     let reader = |action| view::Action::Reader(action);
+    let chapters = open.mode == Mode::Chapters;
+    let mode = |id: &'static str, label: &'static str, mode: Mode, tip: &'static str, cx: &mut Context<T>| {
+        kit::segment(id, label, None, open.mode == mode, reader(Action::Read(mode)), cx).tooltip(kit::tip(tip))
+    };
     bar.when(!quiet, |d| {
-        let tip = if listed { "Hide the commits and files (C)" } else { "Show the commits and files (C)" };
+        let tip = match (chapters, listed) {
+            (true, false) => "Contents: every chapter here (C)",
+            (true, true) => "Hide the contents (C)",
+            (false, true) => "Hide the commits and files (C)",
+            (false, false) => "Show the commits and files (C)",
+        };
         d.child(kit::btn("reader-contents", "").ghost().icon("list").selected(listed).tip(tip).on(reader(Action::ToggleContents), cx))
     })
     .child(kit::icon("book").ml(px(6.)).size(px(15.)).flex_shrink_0().text_color(rgb(palette().accent)))
@@ -207,6 +226,15 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         )
         .when(open.resolving, |d| d.child(kit::spinner("reader-resolving")))
         .child(kit::grow())
+        .when(!quiet && open.resolved.as_ref().is_some_and(|found| !found.commits.is_empty()), |d| {
+            d.child(
+                kit::segmented()
+                    .flex_shrink_0()
+                    .mr_1()
+                    .child(mode("reader-files", "Files", Mode::Files, "Read file by file (B)", cx))
+                    .child(mode("reader-chapters", "Chapters", Mode::Chapters, "Read the commits in order, one chapter each (B)", cx)),
+            )
+        })
         .when(branch, |d| {
             d.child(
                 view::held(
@@ -357,14 +385,11 @@ pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>)
 }
 
 fn lists<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
-    div()
-        .w(px(COLUMN))
-        .max_w(relative(0.8))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .bg(rgb(palette().panel))
+    let panel = div().w(px(COLUMN)).max_w(relative(0.8)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(palette().panel));
+    if open.mode == Mode::Chapters {
+        return panel.child(chapter_list(open, cx));
+    }
+    panel
         .when(open.commit_lines() > 1, |d| d.child(commit_list(open, cx)))
         .child(file_list(open, cx))
 }
@@ -410,6 +435,54 @@ fn commit_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
         .child(kit::scrollbar("reader-commits-scrollbar", &open.commit_scroll))
 }
 
+fn read(seen: bool) -> Option<gpui::Svg> {
+    seen.then(|| kit::icon("check").size(px(12.)).text_color(rgb(palette().text_off)))
+}
+
+fn chapter_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
+    let list = uniform_list(
+        "reader-chapter-list",
+        open.chapter_lines(),
+        cx.processor(|app, range: Range<usize>, _, cx| {
+            let Some(open) = app.ui().reader.open.as_ref() else { return Vec::new() };
+            range.map(|index| chapter_row(open, index, cx)).collect()
+        }),
+    )
+    .track_scroll(open.commit_scroll.clone())
+    .flex_1()
+    .min_h_0();
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(heading("Contents".to_owned()))
+        .child(list)
+        .child(kit::scrollbar("reader-chapters-scrollbar", &open.commit_scroll))
+}
+
+fn chapter_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyElement {
+    let line = |chosen: bool| kit::row(("reader-chapter", index), chosen).h(whole_px(ROW)).pl(px(10.)).pr_2().gap_2();
+    let Some(row) = open.rows.get(index) else { return more(open, line(false), cx) };
+    let (oid, named, clipped) = (row.oid.clone(), subject(&row.subject).to_owned(), kit::Clipped::default());
+    let chosen = open.chapters.at.as_ref() == Some(&oid);
+    line(chosen)
+        .child(div().w(px(22.)).flex_shrink_0().text_size(px(TEXT_SMALL)).text_color(rgb(palette().text_3)).child((index + 1).to_string()))
+        .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
+        .children(read(!chosen && open.seen_chapter(&oid)))
+        .tooltip(kit::tip_when_clipped(named, &clipped))
+        .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Commit(oid.clone())), w, cx)))
+        .into_any_element()
+}
+
+fn more<T: Desk>(open: &Open, line: Stateful<Div>, cx: &mut Context<T>) -> AnyElement {
+    let left = open.resolved.as_ref().map_or(0, |found| found.commits.len()).saturating_sub(open.rows.len());
+    line.when(open.paging, |d| d.child(kit::spinner("reader-more-spinner")))
+        .child(kit::fit(format!("Show more ({left} not listed yet)")).size(12.5).color(palette().accent).grow())
+        .on_click(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Reader(Action::MoreCommits), w, cx)))
+        .into_any_element()
+}
+
 fn commit_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyElement {
     let together = usize::from(open.together());
     let active = open.list == List::Commits;
@@ -422,14 +495,7 @@ fn commit_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyEle
             .on_click(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Reader(Action::Together), w, cx)))
             .into_any_element();
     }
-    let Some(row) = open.rows.get(index - together) else {
-        let left = open.resolved.as_ref().map_or(0, |found| found.commits.len()).saturating_sub(open.rows.len());
-        return line(false)
-            .when(open.paging, |d| d.child(kit::spinner("reader-more-spinner")))
-            .child(kit::fit(format!("Show more ({left} not listed yet)")).size(12.5).color(palette().accent).grow())
-            .on_click(cx.listener(|app, _, w, cx| app.dispatch(view::Action::Reader(Action::MoreCommits), w, cx)))
-            .into_any_element();
-    };
+    let Some(row) = open.rows.get(index - together) else { return more(open, line(false), cx) };
     let (oid, named, clipped) = (row.oid.clone(), subject(&row.subject).to_owned(), kit::Clipped::default());
     line(open.at == At::Commit(oid.clone()))
         .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
@@ -464,6 +530,7 @@ fn file_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
                             .pr_2()
                             .gap_2()
                             .child(kit::file_label(("reader-file-label", index), file.status, &file.path, file.from.as_deref()))
+                            .children(read(!chosen && open.seen_file(index)))
                             .on_click(cx.listener(move |app, _, w, cx| {
                                 app.dispatch(view::Action::Reader(Action::File(path.clone())), w, cx)
                             })),

@@ -1,5 +1,5 @@
 use super::{
-    Action, Choice, Empty,
+    Action, Choice, Empty, Scope,
     flow::Flow,
     look::Look,
     page::{Page, UNCHANGED, View},
@@ -7,6 +7,7 @@ use super::{
     screen::{ALL, centred, sentence},
     state::{At, Open, subject},
     steer::{ABOUT, BAR, END, REST, SIDE},
+    trail::Mode,
 };
 use crate::{
     diff_doc::{DiffDoc, Kind, Line},
@@ -28,6 +29,7 @@ const SPARE: usize = 12;
 const LISTED: usize = 8;
 const WAIT: Duration = Duration::from_millis(600);
 const PICTURE: f32 = 420.;
+const EARLIER: &str = "The file as this commit left it. Later commits here may change it again.";
 
 fn remark(text: String) -> Div {
     div()
@@ -102,6 +104,16 @@ impl Open {
         }
     }
 
+    pub(super) fn copied(&self) -> &'static str {
+        if self.mode == Mode::Chapters { "Copy the whole message (⇧⌘C)" } else { "Copy section (⇧⌘C)" }
+    }
+
+    fn before_the_tip(&self) -> bool {
+        let At::Commit(oid) = &self.at else { return false };
+        let branch = matches!(self.scope, Scope::Branch { .. } | Scope::Pushed { .. });
+        branch && self.resolved.as_ref().and_then(|found| found.commits.last()).is_some_and(|last| last != oid)
+    }
+
     pub(super) fn hidden(&self) -> usize {
         self.page.as_ref().map_or(0, |page| page.hidden(self.shown()))
     }
@@ -127,6 +139,14 @@ impl super::State {
     pub(crate) fn counted(&self) -> Option<String> {
         self.open.as_ref().map(Open::counted)
     }
+
+    pub(crate) fn before_the_tip(&self) -> bool {
+        self.open.as_ref().is_some_and(Open::before_the_tip)
+    }
+
+    pub(crate) fn back_to(&self) -> Option<&'static str> {
+        self.open.as_ref()?.back_to().map(|(label, _)| label)
+    }
 }
 
 fn message<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
@@ -147,7 +167,7 @@ fn message<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .max_w(px(look.measure()))
+            .max_w(px(look.message_measure()))
             .children(label.map(|label| kit::label(label).mb(px(2.))))
             .child(words.subject.clone())
             .child(div().text_size(px(look.size as f32 - 1.)).text_color(rgb(palette().text_3)).child(about))
@@ -160,7 +180,7 @@ fn message<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
     )
 }
 
-fn said_by(commit: &crate::repository::Commit) -> String {
+pub(super) fn said_by(commit: &crate::repository::Commit) -> String {
     format!("{} · {} · {}", commit.author, view::when(commit.time, &commit.date, view::now()), short(&commit.oid))
 }
 
@@ -206,7 +226,8 @@ fn revisions<T: Desk>(open: &Open, cx: &mut Context<T>) -> Option<Div> {
         let named = open.rows.iter().find(|row| row.oid == touch.oid).map_or("Not listed yet", |row| subject(&row.subject)).to_owned();
         let here = open.at == At::Commit(touch.oid.clone());
         let clipped = kit::Clipped::default();
-        kit::row(("reader-revision", index), here)
+        let action = view::Action::Reader(Action::Revision(touch.clone()));
+        kit::pressable(kit::row(("reader-revision", index), here).focusable().focus(kit::ring_clear), action, cx)
             .h(px(TARGET))
             .px(px(8.))
             .gap_2()
@@ -215,10 +236,6 @@ fn revisions<T: Desk>(open: &Open, cx: &mut Context<T>) -> Option<Div> {
             .child(kit::fit(named.clone()).size(TEXT_BASE).clipped(&clipped).grow())
             .tooltip(kit::tip_when_clipped(named, &clipped))
             .child(kit::fit(short(&touch.oid).to_owned()).mono().size(TEXT_TINY).color(palette().text_3))
-            .on_click({
-                let touch = touch.clone();
-                cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Revision(touch.clone())), w, cx))
-            })
             .into_any_element()
     });
     Some(
@@ -291,7 +308,6 @@ fn about<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) ->
 
 fn bar<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> Option<Stateful<Div>> {
     let file = open.current()?;
-    let home = open.file.as_ref().filter(|_| open.guest.is_some()).map(|path| path.display().to_string());
     let path = file.path.to_string_lossy().into_owned();
     let clipped = kit::Clipped::default();
     let told = (stuck || quiet).then(|| about(open, stuck, quiet, cx));
@@ -324,16 +340,20 @@ fn bar<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> O
                 _ => "Changed kind",
             }))
         })
-        .when(home.is_some(), |d| d.child(kit::muted("Not changed here").flex_shrink_0().whitespace_nowrap()))
+        .when(open.guest.is_some(), |d| d.child(kit::muted("Not changed here").flex_shrink_0().whitespace_nowrap()))
+        .when(open.before_the_tip(), |d| {
+            let chip = kit::chip(kit::Chip::Plain, "Before the tip").id(("reader-earlier", usize::from(stuck)));
+            d.child(chip.tooltip(kit::tip(EARLIER)))
+        })
         .children(open.page.as_ref().and_then(|page| page.kind).map(|kind| kit::chip(kit::Chip::Plain, kind)))
         .when(open.partial(), |d| d.child(kit::chip(kit::Chip::Plain, "First 1 MiB only")))
         .child(kit::grow())
-        .children(home.map(|path| {
-            kit::btn(("reader-home", usize::from(stuck)), "Back")
+        .children(open.back_to().map(|(label, tip)| {
+            kit::btn(("reader-home", usize::from(stuck)), label)
                 .small()
                 .ghost()
                 .icon("chevron-left")
-                .tip(format!("Back to {path} (Esc)"))
+                .tip(tip)
                 .on(view::Action::Reader(Action::Return), cx)
         }))
         .children(open.page.as_ref().map(|page| switch(open, page, stuck, cx)));
@@ -572,8 +592,63 @@ fn marks(open: &Open, look: &Look) -> Vec<Mark> {
     open.marked(look).into_iter().map(|at| Mark { at, color: palette().modified }).collect()
 }
 
+fn unread<T: Desk>(open: &Open, text: String, cx: &Context<T>) -> Div {
+    told([
+        kit::icon("alert").size(px(20.)).text_color(rgb(palette().modified)).into_any_element(),
+        sentence(text),
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .children(open.chapter_beside(true).map(|_| {
+                kit::btn("reader-chapter-after", "Next chapter").on(view::Action::Reader(Action::NextFile(true)), cx)
+            }))
+            .child(kit::btn("reader-read-again", "Try again").on(view::Action::Reader(Action::Retry), cx))
+            .into_any_element(),
+    ])
+}
+
+fn ended<T: Desk>(open: &Open, cx: &Context<T>) -> Option<Div> {
+    let failed = open.chapter()?.group.is_err();
+    let next = open.chapter_beside(true);
+    if next.is_none() && !failed {
+        return None;
+    }
+    let named = next.map(|oid| open.rows.iter().find(|row| row.oid == *oid).map_or("Next chapter", |row| subject(&row.subject)).to_owned());
+    Some(
+        div()
+            .mt(px(36.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(rgb(palette().line))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .when(failed, |d| d.child(kit::btn("reader-read-again", "Try again").on(view::Action::Reader(Action::Retry), cx)))
+            .children(named.map(|named| {
+                let next = view::Action::Reader(Action::NextFile(true));
+                div().flex().flex_col().items_start().child(kit::label("Next chapter")).child(kit::link("reader-onwards", named, next, cx))
+            })),
+    )
+}
+
+fn chapter<T: Desk>(ui: &Ui, open: &Open, window: &Window, cx: &mut Context<T>) -> Div {
+    if let Some(text) = open.chapter_trouble() {
+        return unread(open, text, cx);
+    }
+    let Some(prose) = open.prose() else { return told([waiting()]) };
+    let text = prose::body(ui, open, prose, window, cx);
+    div().flex().flex_col().child(text.flex_shrink_0()).children(ended(open, cx))
+}
+
 pub(super) fn render<T: Desk>(app: &T, open: &Open, window: &Window, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
+    if open.mode == Mode::Chapters {
+        let body = chapter(ui, open, window, cx);
+        return page(ui, open, div().flex_shrink_0().h(px(36.)), None, body, cx);
+    }
     let (quiet, text) = (ui.reader.quiet, &open.text);
     let warnings = open.page.as_ref().and_then(|page| page.sheet(open.shown()).ok()).map(|sheet| sheet.warnings.clone()).unwrap_or_default();
     let gutter = text.frame.gutter;
@@ -601,9 +676,14 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, window: &Window, cx: &mut Co
     let stuck = (text.sight.head > 0. && top > text.sight.head - f32::from(px(if quiet { BAR + ABOUT } else { BAR })) && open.page.is_some())
         .then(|| bar(open, true, quiet, cx))
         .flatten();
+    let body = body(ui, open, window, cx);
+    page(ui, open, head, stuck, body, cx)
+}
+
+fn page<T: Desk>(ui: &Ui, open: &Open, head: Div, stuck: Option<Stateful<Div>>, body: Div, cx: &mut Context<T>) -> Div {
+    let text = &open.text;
     let (measured, pending, desk) = (text.head.clone(), text.landing.is_some(), cx.entity().downgrade());
     let (wheel, press) = (text.steered.clone(), text.steered.clone());
-    let body = body(ui, open, window, cx);
     let pan = (!ui.reader.look.wrap && open.lines().is_some()).then(|| kit::scrollbar("reader-sideways", &text.pan).within(&text.scroll).horizontal());
     div()
         .flex_1()
@@ -643,7 +723,29 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, window: &Window, cx: &mut Co
         .children(pan)
 }
 
+fn footing() -> Div {
+    div().h(px(40.)).flex_shrink_0().px_3().flex().items_center().gap_1().bg(rgb(palette().panel)).border_t_1().border_color(rgb(palette().line))
+}
+
+fn turning<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
+    let there = |forward| open.chapter_beside(forward).is_some();
+    let action = |forward| view::Action::Reader(Action::NextFile(forward));
+    footing()
+        .child(
+            step("reader-previous-chapter", "Previous chapter", "Previous chapter (⌥←)", "chevron-left", false, false)
+                .enabled(there(false))
+                .on(action(false), cx),
+        )
+        .child(kit::grow())
+        .child(kit::muted(open.numbered()))
+        .child(kit::grow())
+        .child(step("reader-next-chapter", "Next chapter", "Next chapter (⌥→)", "chevron-right", true, true).enabled(there(true)).on(action(true), cx))
+}
+
 pub(super) fn foot<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
+    if open.mode == Mode::Chapters {
+        return turning(open, cx);
+    }
     let text = &open.text;
     let offer = |forward| text.step(forward).is_some();
     let place = open.counted();
@@ -656,16 +758,7 @@ pub(super) fn foot<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
     let next_change = step("reader-next-change", label("Next change", "Next"), "Next change (⌥↓)", "chevron-down", true, forward);
     let next_file = step("reader-next-file", label("Next file", "Next"), "Next file (⌥→)", "chevron-right", true, beyond && !forward);
     let said = |text: String| div().min_w(px(86.)).flex().justify_center().child(kit::muted(text));
-    div()
-        .h(px(40.))
-        .flex_shrink_0()
-        .px_3()
-        .flex()
-        .items_center()
-        .gap_1()
-        .bg(rgb(palette().panel))
-        .border_t_1()
-        .border_color(rgb(palette().line))
+    footing()
         .child(
             step("reader-previous-change", label("Previous change", "Previous"), "Previous change (⌥↑)", "chevron-up", false, false)
                 .enabled(offer(false))

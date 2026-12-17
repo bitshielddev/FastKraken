@@ -206,6 +206,10 @@ pub(crate) trait Lines {
     fn lined(&self, _: Column, _: usize) -> bool {
         false
     }
+
+    fn breaks(&self, _: Column, _: usize) -> usize {
+        1
+    }
 }
 
 impl Lines for DiffDoc {
@@ -273,6 +277,10 @@ impl Lines for Ui {
     fn lined(&self, column: Column, row: usize) -> bool {
         column == Column::Prose && crate::reader::verbatim(self, row)
     }
+
+    fn breaks(&self, column: Column, row: usize) -> usize {
+        if column == Column::Prose { crate::reader::breaks(self, row) } else { 1 }
+    }
 }
 
 pub(crate) fn span(ui: &Ui, row: usize, column: Column) -> Option<Range<usize>> {
@@ -299,7 +307,7 @@ pub(crate) fn text(doc: &impl Lines, column: Column, start: Spot, end: Spot) -> 
         let from = if row == start.row { boundary(code, start.at) } else { 0 };
         let to = if row == end.row { boundary(code, end.at) } else { code.len() };
         if !first {
-            copied.push('\n');
+            copied.extend(std::iter::repeat_n('\n', doc.breaks(column, row)));
         }
         first = false;
         copied.push_str(&code[from..to.max(from)]);
@@ -378,7 +386,9 @@ fn fingerprint(ui: &Ui, selection: &Selection) -> u64 {
 }
 
 fn whole(ui: &Ui, unit: usize) -> (Spot, Spot) {
-    (Spot { row: unit, at: 0 }, Spot { row: unit, at: ui.code_at(Column::Prose, unit).map_or(0, str::len) })
+    let run = crate::reader::run(ui, unit);
+    let last = run.end - 1;
+    (Spot { row: run.start, at: 0 }, Spot { row: last, at: ui.code_at(Column::Prose, last).map_or(0, str::len) })
 }
 
 fn line_within(code: &str, spot: Spot) -> (Spot, Spot) {
@@ -506,7 +516,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: 
             }
             let unit = Unit::of(clicks);
             let kept = held(&tab.ui).filter(|chosen| chosen.column == column).map(|chosen| chosen.anchor);
-            let kept = kept.filter(|anchor| column != Column::Prose || anchor.row == spot.row);
+            let kept = kept.filter(|anchor| column != Column::Prose || crate::reader::run(&tab.ui, anchor.row).contains(&spot.row));
             let (anchor, head, origin) = match kept {
                 Some(anchor) if extend && unit == Unit::Character => {
                     let (at, _) = unit_at(&tab.ui, column, spot, unit);

@@ -2,14 +2,15 @@ use crate::{
     diff_doc::{DiffDoc, Kind, Run, runs},
     file_view::Version,
 };
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Side {
     Old,
     New,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Place {
     pub(crate) side: Side,
     pub(crate) line: u32,
@@ -43,26 +44,51 @@ pub(crate) fn place_of(doc: &DiffDoc, row: usize) -> Option<Place> {
     (row..doc.lines.len()).find_map(at).or_else(|| (0..row.min(doc.lines.len())).rev().find_map(at))
 }
 
+pub(super) fn file_row(doc: &DiffDoc, place: Place) -> Option<usize> {
+    let line = match (version(doc)?, place.side) {
+        (Version::Before, Side::New) => return None,
+        (Version::Before, Side::Old) | (_, Side::New) => place.line,
+        (_, Side::Old) => place.beside,
+    };
+    Some((line as usize).saturating_sub(1))
+}
+
+pub(super) fn shifted(doc: &DiffDoc, place: Place, by: i64) -> Place {
+    let by = |line: u32| u32::try_from(i64::from(line) + by).unwrap_or(1).max(1);
+    let line = if place.side == Side::Old && version(doc) != Some(Version::Before) { place.line } else { by(place.line) };
+    Place { line, beside: by(place.beside), ..place }
+}
+
+struct Numbers {
+    old: Vec<(u32, usize)>,
+    new: Vec<(u32, usize)>,
+    first: usize,
+}
+
+impl Numbers {
+    fn of(doc: &DiffDoc) -> Self {
+        let rows = || doc.lines.iter().enumerate().filter(|(_, line)| line.kind.is_code());
+        Self {
+            old: rows().filter_map(|(row, line)| Some((line.old?, row))).collect(),
+            new: rows().filter_map(|(row, line)| Some((line.new?, row))).collect(),
+            first: rows().next().map_or(0, |(row, _)| row),
+        }
+    }
+
+    fn nearest(&self, place: Place) -> usize {
+        let held = if place.side == Side::Old { &self.old } else { &self.new };
+        let after = held.partition_point(|(line, _)| *line < place.line);
+        let beside = held[after.saturating_sub(1)..].iter().take(2);
+        beside.min_by_key(|(line, row)| (line.abs_diff(place.line), *row)).map_or(self.first, |(_, row)| *row)
+    }
+}
+
 pub(crate) fn row_of(doc: &DiffDoc, place: Place) -> Option<usize> {
     let last = doc.lines.len().checked_sub(1)?;
-    if let Some(version) = version(doc) {
-        let line = match (version, place.side) {
-            (Version::Before, Side::New) => return None,
-            (Version::Before, Side::Old) | (_, Side::New) => place.line,
-            (_, Side::Old) => place.beside,
-        };
-        return Some((line as usize).saturating_sub(1).min(last));
+    if doc.file.is_some() {
+        return file_row(doc, place).map(|row| row.min(last));
     }
-    let number = |row: usize| {
-        let line = &doc.lines[row];
-        match place.side {
-            Side::Old => line.old,
-            Side::New => line.new,
-        }
-    };
-    let rows = || (0..doc.lines.len()).filter(|&row| doc.lines[row].kind.is_code());
-    let near = rows().filter_map(|row| Some((number(row)?.abs_diff(place.line), row))).min();
-    near.map(|(_, row)| row).or_else(|| rows().next()).or(Some(0))
+    Some(Numbers::of(doc).nearest(place))
 }
 
 pub(crate) fn changes(doc: &DiffDoc) -> Vec<Place> {
@@ -80,14 +106,23 @@ pub(crate) fn beyond(doc: &DiffDoc, place: Place) -> bool {
     doc.file.as_ref().is_some_and(|shown| shown.cut) && line as usize > doc.lines.len()
 }
 
+fn start(doc: &DiffDoc, row: usize) -> usize {
+    let changed = |row: usize| matches!(doc.lines[row].kind, Kind::Added | Kind::Deleted);
+    (0..=row).rev().take_while(|&row| changed(row)).last().unwrap_or(row)
+}
+
 pub(crate) fn start_of(doc: &DiffDoc, change: Place) -> Option<usize> {
     if beyond(doc, change) {
         return None;
     }
     let row = row_of(doc, change)?;
-    if doc.file.is_some() {
-        return Some(row);
+    Some(if doc.file.is_some() { row } else { start(doc, row) })
+}
+
+pub(crate) fn starts(doc: &DiffDoc, changes: &[Place]) -> Vec<usize> {
+    if doc.file.is_some() || doc.lines.is_empty() {
+        return changes.iter().filter_map(|change| start_of(doc, *change)).collect();
     }
-    let changed = |row: usize| matches!(doc.lines[row].kind, Kind::Added | Kind::Deleted);
-    Some((0..=row).rev().take_while(|&row| changed(row)).last().unwrap_or(row))
+    let numbers = Numbers::of(doc);
+    changes.iter().map(|change| start(doc, numbers.nearest(*change))).collect()
 }

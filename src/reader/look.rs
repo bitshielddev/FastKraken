@@ -1,8 +1,10 @@
 use crate::diff_text::Face;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const SMALLEST: u32 = 11;
 pub(crate) const LARGEST: u32 = 22;
 const SIZE: u32 = 13;
+const LETTERS: f32 = 37.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
@@ -14,7 +16,8 @@ pub(crate) enum Choice {
     Whole,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Look {
     pub(crate) size: u32,
     pub(crate) wrap: bool,
@@ -32,6 +35,10 @@ impl Default for Look {
 }
 
 impl Look {
+    pub(crate) fn sanitized(self) -> Self {
+        Self { size: self.size.clamp(SMALLEST, LARGEST), ..self }
+    }
+
     pub(crate) fn on(&self, choice: Choice) -> bool {
         match choice {
             Choice::Wrap => self.wrap,
@@ -75,5 +82,9 @@ impl Look {
 
     pub(crate) fn measure(&self) -> f32 {
         ((self.size as f32 + 1.) * 33.).round()
+    }
+
+    pub(super) fn message_measure(&self) -> f32 {
+        (self.body().size * LETTERS).round()
     }
 }

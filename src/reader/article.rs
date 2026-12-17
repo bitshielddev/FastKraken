@@ -1,6 +1,8 @@
+use crate::diff_doc;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Anchor {
     pub(super) print: u64,
     under: u64,
@@ -20,9 +22,22 @@ pub(crate) struct Style {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum To {
+    Written(String),
+    Fold(usize),
+    Source(usize),
+}
+
+impl From<&str> for To {
+    fn from(written: &str) -> Self {
+        Self::Written(written.to_owned())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
     pub(crate) range: Range<usize>,
-    pub(crate) to: String,
+    pub(crate) to: To,
     pub(crate) picture: bool,
 }
 
@@ -86,9 +101,27 @@ pub(crate) struct Row {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Passage {
+    pub(crate) file: usize,
+    pub(crate) text: Arc<str>,
+    pub(crate) rows: Vec<(diff_doc::Kind, Option<u32>)>,
+}
+
+impl Passage {
+    pub(super) fn digits(&self) -> usize {
+        self.rows.iter().filter_map(|(_, number)| *number).max().map_or(1, |most| most.max(1).ilog10() as usize + 1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Heading { level: u8, words: Words },
     Paragraph(Words),
+    Plain { words: Words, fixed: bool, blanks: u32 },
+    Aside(Words),
+    Label(Words),
+    Entry { file: usize, status: &'static str, open: bool, words: Words, blocks: Vec<Block> },
+    Excerpt(Arc<Passage>),
     List { first: Option<u64>, loose: bool, items: Vec<Item> },
     Quote { note: Option<Note>, blocks: Vec<Block> },
     Code { language: Option<String>, from: u32, text: Arc<str> },
@@ -143,6 +176,14 @@ impl Block {
             Kind::Picture(words) => mixed(mixed(SEED, &[7]), words.text.as_bytes()),
             Kind::Source(text) => mixed(mixed(SEED, &[8]), text.as_bytes()),
             Kind::Rule => mixed(SEED, &[9]),
+            Kind::Plain { words, .. } => mixed(mixed(SEED, &[10]), words.text.as_bytes()),
+            Kind::Aside(words) => mixed(mixed(SEED, &[11]), words.text.as_bytes()),
+            Kind::Label(words) => mixed(mixed(SEED, &[12]), words.text.as_bytes()),
+            Kind::Entry { words, blocks, .. } => {
+                within(0, blocks, seen);
+                mixed(mixed(SEED, &[13]), words.text.as_bytes())
+            }
+            Kind::Excerpt(passage) => mixed(mixed(SEED, &[14]), passage.text.as_bytes()),
         };
         let nth = seen.entry((print, under)).or_default();
         self.anchor = Anchor { print, under, nth: *nth };

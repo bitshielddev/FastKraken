@@ -422,6 +422,13 @@ pub(crate) fn strip(cx: &App) -> Option<&Strip> {
     cx.try_global::<Strip>()
 }
 
+pub(crate) fn remember_reading(cx: &mut App) {
+    let Some(desk) = strip(cx).and_then(|strip| strip.desk.as_ref()).and_then(|(_, desk)| desk.upgrade()) else { return };
+    for tab in desk.read(cx).tabs.clone() {
+        tab.update(cx, crate::reader::remember);
+    }
+}
+
 pub(crate) fn count(cx: &App) -> usize {
     strip(cx).map_or(1, |strip| strip.tabs.len().max(1))
 }
@@ -1152,8 +1159,9 @@ impl Workspace {
 
     fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         let tab = self.tabs[index].clone();
-        let closed = tab.update(cx, |tab, _| {
+        let closed = tab.update(cx, |tab, cx| {
             autofetch::stop(tab);
+            crate::reader::remember(tab, cx);
             tab.tab_root().map(|root| (root.to_owned(), tab.name.clone()))
         });
         if let Some((root, name)) = closed {

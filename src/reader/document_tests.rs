@@ -1,5 +1,5 @@
 use super::{
-    article::{self, Article, Block, Kind, Note, Style, Words},
+    article::{self, Article, Block, Kind, Link, Note, Style, To, Words},
     atlas::{Atlas, Edit, GUIDE_LABELLED, Remote},
     breaks,
     galley::{self, Column, Galley, Scale, Setter},
@@ -38,6 +38,11 @@ impl Setter for Even {
         let lines = words.text.split('\n').map(|line| (line.chars().count() as f32 * CELL, breaks::longest(line, &even(line))));
         lines.fold((0., 0.), |most, held| (most.0.max(held.0), most.1.max(held.1)))
     }
+}
+
+fn written(link: &Link) -> &str {
+    let To::Written(to) = &link.to else { panic!("{:?} does not lead to a document", link.to) };
+    to
 }
 
 fn even(line: &str) -> Vec<f32> {
@@ -97,7 +102,7 @@ fn a_document_becomes_blocks_that_hold_blocks() {
     assert_eq!(&*words.text, "Plain bold code gone a link.");
     let styled: Vec<_> = words.styles.iter().map(|(range, style)| (&words.text[range.clone()], style.strong, style.code, style.struck)).collect();
     assert_eq!(styled, [("bold", true, false, false), ("code", false, true, false), ("gone", false, false, true)]);
-    assert_eq!((&words.text[words.links[0].range.clone()], words.links[0].to.as_str()), ("a link", "b.md"));
+    assert_eq!((&words.text[words.links[0].range.clone()], written(&words.links[0])), ("a link", "b.md"));
     let Kind::Quote { note: None, blocks } = &article.blocks[2].kind else { panic!("{:?}", article.blocks[2]) };
     let Kind::List { first: None, items, .. } = &blocks[1].kind else { panic!("{:?}", blocks[1]) };
     let Kind::Code { language, from, text } = &items[1].blocks[1].kind else { panic!("{:?}", items[1].blocks) };
@@ -108,7 +113,7 @@ fn a_document_becomes_blocks_that_hold_blocks() {
     assert_eq!((aligned.as_slice(), rows.len()), (&[article::Align::Centre, article::Align::Right][..], 2));
     assert_eq!(article.blocks[5].kind, Kind::Rule);
     let Kind::Picture(words) = &article.blocks[6].kind else { panic!("{:?}", article.blocks[6]) };
-    assert_eq!((&*words.text, words.links[0].to.as_str()), ("A hill", "hill.png"));
+    assert_eq!((&*words.text, written(&words.links[0])), ("A hill", "hill.png"));
 }
 
 #[test]
@@ -153,7 +158,7 @@ fn html_is_shown_as_written_and_pictures_by_their_words() {
         (Role::Raw, "<!-- a note -->"),
         (Role::Raw, "<details>\n<summary>More</summary>\n</details>"),
     ]);
-    let links: Vec<_> = prose.links().map(|(unit, link)| prose.units[unit].words.links[link].to.as_str()).collect();
+    let links: Vec<_> = prose.links().map(|(unit, link)| written(&prose.units[unit].words.links[link])).collect();
     assert_eq!(links, ["https://img.example.invalid/a/b.svg?x=1", "https://ci.example.invalid/"]);
 }
 
@@ -499,13 +504,13 @@ fn a_web_address_in_the_text_is_a_link() {
         "<b>https://f.example</b>.\n\n## https://g.example/\n\n| [https://h.example](i.md) | https://j.example |\n|---|---|\n",
     );
     let prose = prose(source);
-    let links: Vec<_> = prose.links().map(|(unit, link)| &prose.units[unit].words.links[link]).map(|link| link.to.as_str()).collect();
+    let links: Vec<_> = prose.links().map(|(unit, link)| &prose.units[unit].words.links[link]).map(written).collect();
     assert_eq!(links, [
         "https://a.example/b_c?d=1", "http://b.example/x_(y)", "https://c.example", "https://f.example", "https://g.example/", "i.md", "https://j.example",
     ]);
-    for (unit, link) in prose.links().filter(|(unit, link)| prose.units[*unit].words.links[*link].to != "i.md") {
+    for (unit, link) in prose.links().filter(|(unit, link)| written(&prose.units[*unit].words.links[*link]) != "i.md") {
         let words = &prose.units[unit].words;
-        assert_eq!(words.text[words.links[link].range.clone()], words.links[link].to);
+        assert_eq!(&words.text[words.links[link].range.clone()], written(&words.links[link]));
     }
 }
 

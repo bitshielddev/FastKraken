@@ -1,4 +1,4 @@
-use super::article::{self, Align, Anchor, Article, Block, Kind, Note, Words};
+use super::article::{self, Align, Anchor, Article, Block, Kind, Note, Passage, Words};
 use crate::{file_view::Touch, syntax::Spans};
 use std::{
     collections::HashMap,
@@ -13,6 +13,8 @@ const UNDER_HEADING: f32 = 0.5;
 const OVER_HEADING: [f32; 6] = [2.2, 2., 1.7, 1.4, 1.3, 1.3];
 const BULLET: f32 = 1.6;
 const DIGIT: f32 = 0.6;
+const ENTRY: f32 = 3.2;
+const BLANK: f32 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -24,6 +26,8 @@ pub(crate) enum Role {
     Cell,
     Code,
     Raw,
+    Fixed,
+    Aside,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +35,7 @@ pub(crate) enum Marker {
     Bullet,
     Number(u64),
     Done(bool),
+    File { file: usize, status: &'static str, open: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,10 +47,19 @@ pub(crate) enum Inset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
     Text,
+    Lines,
+    Fixed,
     Code,
+    Excerpt,
     Picture,
     Rule,
     Row { grid: usize, row: usize },
+}
+
+impl Form {
+    pub(super) fn lined(self) -> bool {
+        matches!(self, Self::Lines | Self::Fixed | Self::Code | Self::Excerpt)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +80,7 @@ pub(crate) struct Piece {
     pub(crate) joined: usize,
     pub(crate) markers: Vec<(usize, Marker)>,
     pub(crate) gap: f32,
+    pub(crate) breaks: usize,
     pub(crate) mark: Option<Touch>,
 }
 
@@ -97,6 +112,7 @@ pub(crate) struct Prose {
     pub(crate) grids: Vec<Grid>,
     pub(crate) fences: Vec<Fence>,
     pub(crate) colours: HashMap<usize, Vec<Spans>>,
+    pub(crate) passages: HashMap<usize, Arc<Passage>>,
     pub(crate) cut: bool,
     sections: Vec<Section>,
     names: HashMap<u64, usize>,
@@ -146,8 +162,8 @@ impl Composer<'_> {
             },
         };
         self.below = match form {
-            Form::Text | Form::Row { .. } => 0.,
-            Form::Code | Form::Picture | Form::Rule => APART,
+            Form::Text | Form::Lines | Form::Fixed | Form::Row { .. } => 0.,
+            Form::Code | Form::Excerpt | Form::Picture | Form::Rule => APART,
         };
         self.prose.pieces.push(Piece {
             anchor,
@@ -160,8 +176,27 @@ impl Composer<'_> {
             joined,
             markers: std::mem::take(&mut self.markers),
             gap,
+            breaks: 1,
         });
         at
+    }
+
+    fn plain(&mut self, at: (Anchor, &Range<u32>), words: &Words, fixed: bool, blanks: u32) {
+        let (form, role) = if fixed { (Form::Fixed, Role::Fixed) } else { (Form::Lines, Role::Body) };
+        let above = if blanks == 0 { 0. } else { TEXT + (blanks - 1) as f32 * BLANK };
+        let piece = self.add(at, form, vec![(role, words.clone())], above);
+        self.prose.pieces[piece].breaks = blanks as usize + 1;
+    }
+
+    fn entry(&mut self, at: (Anchor, &Range<u32>), marker: Marker, words: &Words, blocks: &[Block]) {
+        self.markers.push((self.insets.len(), marker));
+        self.insets.push(Inset::List(ENTRY));
+        let tight = std::mem::replace(&mut self.tight, true);
+        self.add(at, Form::Text, vec![(Role::Body, words.clone())], TIGHT);
+        self.blocks(blocks, false);
+        self.tight = tight;
+        self.insets.pop();
+        self.below = if blocks.is_empty() { 0. } else { APART };
     }
 
     fn text(&mut self) -> f32 {
@@ -196,6 +231,22 @@ impl Composer<'_> {
             Kind::Paragraph(words) => {
                 let above = self.text();
                 self.add(at, Form::Text, vec![(Role::Body, words.clone())], above);
+            }
+            Kind::Plain { words, fixed, blanks } => self.plain(at, words, *fixed, *blanks),
+            Kind::Aside(words) => {
+                let above = self.text();
+                self.add(at, Form::Text, vec![(Role::Aside, words.clone())], above);
+            }
+            Kind::Label(words) => {
+                self.add(at, Form::Text, vec![(Role::Label, words.clone())], OVER_HEADING[0]);
+            }
+            Kind::Entry { file, status, open, words, blocks } => {
+                self.entry(at, Marker::File { file: *file, status, open: *open }, words, blocks);
+            }
+            Kind::Excerpt(passage) => {
+                let unit = self.prose.units.len();
+                self.add(at, Form::Excerpt, vec![(Role::Code, Words::plain(&passage.text))], TIGHT * 2.);
+                self.prose.passages.insert(unit, passage.clone());
             }
             Kind::Picture(words) => {
                 self.add(at, Form::Picture, vec![(Role::Caption, words.clone())], APART);
@@ -315,6 +366,18 @@ impl Prose {
 
     pub(crate) fn text(&self, unit: usize) -> Option<&str> {
         self.units.get(unit).map(|unit| &*unit.words.text)
+    }
+
+    pub(crate) fn run(&self, unit: usize) -> Range<usize> {
+        let written = |unit: &&Unit| {
+            let piece = &self.pieces[unit.piece];
+            matches!(piece.form, Form::Lines | Form::Fixed) && piece.insets.is_empty()
+        };
+        if !self.units.get(unit).as_ref().is_some_and(written) {
+            return unit..unit + 1;
+        }
+        let before = self.units[..unit].iter().rev().take_while(written).count();
+        unit - before..unit + self.units[unit..].iter().take_while(written).count()
     }
 
     pub(crate) fn links(&self) -> impl Iterator<Item = (usize, usize)> {

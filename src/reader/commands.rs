@@ -1,5 +1,5 @@
 use super::{
-    Action, At, Base, Choice, Problem, Scope, View,
+    Action, At, Base, Choice, Mode, Problem, Scope, View,
     look::{LARGEST, SMALLEST},
     push::LOCALLY,
     refusal,
@@ -59,13 +59,24 @@ fn open(ui: &Ui, target: &Target) -> bool {
     *target == Target::Repo && super::showing(ui)
 }
 
+fn filed(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
+    let elsewhere = ui.reader.mode() == Some(Mode::Chapters);
+    offered(ui, target, if elsewhere { Some("Switch to Files for this") } else { refused })
+}
+
 fn offered(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
     if open(ui, target) { Availability::unless(refused.map(str::to_owned)) } else { Availability::Hidden }
 }
 
 fn file_offered(ui: &Ui, target: &Target, forward: bool) -> Availability {
-    let beside = ui.reader.open.as_ref().is_some_and(|open| open.beside(forward).is_some());
-    let end = if forward { "This is the last file" } else { "This is the first file" };
+    let chapters = ui.reader.mode() == Some(Mode::Chapters);
+    let beside = ui.reader.open.as_ref().is_some_and(|open| if chapters { open.chapter_beside(forward).is_some() } else { open.beside(forward).is_some() });
+    let end = match (chapters, forward) {
+        (true, true) => "This is the last chapter",
+        (true, false) => "This is the first chapter",
+        (false, true) => "This is the last file",
+        (false, false) => "This is the first file",
+    };
     offered(ui, target, (!beside).then_some(end))
 }
 
@@ -77,7 +88,11 @@ fn link_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
 fn revision_offered(ui: &Ui, target: &Target, earlier: bool) -> Availability {
     let there = ui.reader.open.as_ref().is_some_and(|open| open.revision(earlier).is_some());
     let end = if earlier { "No earlier commit here changes this file" } else { "No later commit here changes this file" };
-    offered(ui, target, (!there).then_some(end))
+    filed(ui, target, (!there).then_some(end))
+}
+
+fn slide_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
+    offered(ui, target, (!super::steer::slides(ui)).then_some("Nothing here is wider than the page"))
 }
 
 pub(crate) const COMMANDS: &[Command] = &[
@@ -124,6 +139,31 @@ pub(crate) const COMMANDS: &[Command] = &[
     .words(&["reader", "read changes", "review commits"])
     .icon("book"),
     Command::new(
+        "reader.chapters",
+        Group::Reader,
+        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Read file by file" } else { "Read the commits as chapters" }.into(),
+        |ui, target, _| {
+            let there = ui.reader.resolved().is_some_and(|found| !found.commits.is_empty());
+            offered(ui, target, (!there).then_some("There are no commits to read"))
+        },
+        |ui, _| {
+            let mode = if ui.reader.mode() == Some(Mode::Chapters) { Mode::Files } else { Mode::Chapters };
+            Some(view::Action::Reader(Action::Read(mode)))
+        },
+    )
+    .words(&["reader", "original commits", "messages", "story", "files"])
+    .icon("book")
+    .scope(KEYED)
+    .keys("b"),
+    Command::new(
+        "reader.return",
+        Group::Reader,
+        |ui, _| ui.reader.back_to().unwrap_or("Back").into(),
+        |ui, target, _| offered(ui, target, (ui.reader.steps_back() == 0).then_some("You have not followed a link")),
+        |_, _| Some(view::Action::Reader(Action::Return)),
+    )
+    .words(&["reader", "return", "link", "paragraph"]),
+    Command::new(
         "reader.view",
         Group::Reader,
         |ui, _| match ui.reader.view() {
@@ -132,7 +172,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             _ => "Show the diff",
         }
         .into(),
-        |ui, target, _| offered(ui, target, ui.reader.page().is_none().then_some("No file is open in Reader")),
+        |ui, target, _| filed(ui, target, ui.reader.page().is_none().then_some("No file is open in Reader")),
         |ui, _| {
             Some(view::Action::Reader(Action::Show(if ui.reader.view() == Some(View::Diff) { ui.reader.reading_view() } else { View::Diff })))
         },
@@ -144,7 +184,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "reader.preview",
         Group::Reader,
         |ui, _| if ui.reader.view() == Some(View::Preview) { "Show the source" } else { "Show the preview" }.into(),
-        |ui, target, _| offered(ui, target, (!ui.reader.prose_there()).then_some("This file has no preview")),
+        |ui, target, _| filed(ui, target, (!ui.reader.prose_there()).then_some("This file has no preview")),
         |ui, _| {
             let wanted = if ui.reader.view() == Some(View::Preview) { View::File } else { View::Preview };
             Some(view::Action::Reader(Action::Show(wanted)))
@@ -176,8 +216,11 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.copy-section",
         Group::Reader,
-        |_, _| "Copy section".into(),
-        |ui, target, _| offered(ui, target, (ui.reader.view() != Some(View::Preview)).then_some("Sections are copied from the preview of a document")),
+        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Copy the whole message" } else { "Copy section" }.into(),
+        |ui, target, _| {
+            let there = ui.reader.mode() == Some(Mode::Chapters) || ui.reader.view() == Some(View::Preview);
+            offered(ui, target, (!there).then_some("Sections are copied from the preview of a document"))
+        },
         |_, _| Some(view::Action::Reader(Action::CopySection(None))),
     )
     .words(&["reader", "clipboard", "markdown", "heading"])
@@ -185,9 +228,29 @@ pub(crate) const COMMANDS: &[Command] = &[
     .scope(KEYED)
     .keys("shift-cmd-c"),
     Command::new(
+        "reader.slide-right",
+        Group::Reader,
+        |_, _| "Slide a wide table right".into(),
+        slide_offered,
+        |_, _| Some(view::Action::Reader(Action::Slide(true))),
+    )
+    .words(&["reader", "scroll sideways", "long lines"])
+    .scope(KEYED)
+    .keys("shift-right"),
+    Command::new(
+        "reader.slide-left",
+        Group::Reader,
+        |_, _| "Slide a wide table left".into(),
+        slide_offered,
+        |_, _| Some(view::Action::Reader(Action::Slide(false))),
+    )
+    .words(&["reader", "scroll sideways", "long lines"])
+    .scope(KEYED)
+    .keys("shift-left"),
+    Command::new(
         "reader.next-file",
         Group::Reader,
-        |_, _| "Next file".into(),
+        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Next chapter" } else { "Next file" }.into(),
         |ui, target, _| file_offered(ui, target, true),
         |_, _| Some(view::Action::Reader(Action::NextFile(true))),
     )
@@ -197,7 +260,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.previous-file",
         Group::Reader,
-        |_, _| "Previous file".into(),
+        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Previous chapter" } else { "Previous file" }.into(),
         |ui, target, _| file_offered(ui, target, false),
         |_, _| Some(view::Action::Reader(Action::NextFile(false))),
     )
@@ -235,7 +298,7 @@ pub(crate) const COMMANDS: &[Command] = &[
                 Some(At::Together) => Some("All changes are already shown"),
                 _ => None,
             };
-            offered(ui, target, refused)
+            filed(ui, target, refused)
         },
         |_, _| Some(view::Action::Reader(Action::Together)),
     )
@@ -248,7 +311,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         |ui, _| if ui.reader.look().body { "Fold the commit message" } else { "Read the whole commit message" }.into(),
         |ui, target, _| {
             let refused = (!ui.reader.message_drawn()).then_some("No commit message is shown here");
-            offered(ui, target, refused)
+            filed(ui, target, refused)
         },
         |ui, _| Some(view::Action::Reader(Action::Set(Choice::Body, !ui.reader.look().body))),
     )
@@ -268,7 +331,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.contents",
         Group::Reader,
-        |_, _| "Show or hide files and commits".into(),
+        |ui, _| if ui.reader.mode() == Some(Mode::Chapters) { "Show or hide the contents" } else { "Show or hide files and commits" }.into(),
         |ui, target, _| offered(ui, target, None),
         |_, _| Some(view::Action::Reader(Action::ToggleContents)),
     )

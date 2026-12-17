@@ -1,14 +1,15 @@
 use super::{
     Action, Look,
-    article::{Align, Note, Style, Words},
+    article::{Align, Note, Passage, Style, To, Words},
     breaks::{self, Cluster},
-    galley::{Column, Scale, Setter},
+    galley::{Column, Galley, Laid, SIGN, Scale, Setter},
     pieces::{Form, Inset, Marker, Piece, Prose, Role},
     state::Open,
     steer::Frame,
     target::{self, Target},
 };
 use crate::{
+    diff_doc::Kind,
     diff_select::{self, Edge, Spot, Unit},
     diff_text::{Face, expanded, shown_runs, stored_at},
     file_view::Touch,
@@ -37,7 +38,7 @@ pub(super) fn scale(look: &Look, face: &Face, frame: &Frame, margin: f32) -> Sca
         code_line: (face.line() * zoom).round(),
         cell: frame.cell * zoom,
         tab: face.tab,
-        measure: (look.measure() * zoom).min(wide),
+        measure: (frame.measure * zoom).min(wide),
         wide,
         zoom,
     }
@@ -73,7 +74,7 @@ impl<'a> Press<'a> {
 
     fn font(&self, role: Role, style: Style) -> Font {
         let mut font = self.font.clone();
-        if style.code || style.raw || matches!(role, Role::Code | Role::Raw) {
+        if style.code || style.raw || matches!(role, Role::Code | Role::Raw | Role::Fixed) {
             font.family = self.mono.clone();
         }
         if matches!(role, Role::Heading(_) | Role::Head | Role::Label) {
@@ -286,7 +287,7 @@ impl<'a> Row<'a> {
     }
 }
 
-fn told(to: &str, from: &std::path::Path) -> String {
+fn written(to: &str, from: &std::path::Path) -> String {
     let whole = match target::of(to, from) {
         Target::File { path, .. } => match to.split_once('#') {
             Some((_, name)) if !name.is_empty() => format!("{}#{name}", path.display()),
@@ -296,6 +297,16 @@ fn told(to: &str, from: &std::path::Path) -> String {
         Target::Here(_) | Target::Refused(_) => to.to_owned(),
     };
     super::follow::brief(&whole)
+}
+
+impl Open {
+    fn told(&self, to: &To) -> String {
+        match to {
+            To::Written(to) => written(to, self.page.as_ref().map_or(std::path::Path::new(""), |page| &page.file.path)),
+            To::Fold(file) => self.chapter().map(|chapter| chapter.fold_tip(*file)).unwrap_or_default(),
+            To::Source(source) => self.chapter().and_then(|chapter| chapter.source_tip(*source)).unwrap_or_default(),
+        }
+    }
 }
 
 struct Sheet<'a> {
@@ -315,7 +326,7 @@ impl Sheet<'_> {
         match role {
             Role::Label => quoted.flatten().map_or(palette().text_2, note_ink),
             Role::Heading(6) | Role::Caption => palette().text_2,
-            Role::Raw => palette().text_3,
+            Role::Raw | Role::Aside => palette().text_3,
             Role::Body if quoted.is_some() => palette().text_2,
             _ => palette().text,
         }
@@ -375,11 +386,37 @@ impl Sheet<'_> {
         }
     }
 
-    fn link<T: Desk>(&self, part: Part, to: &str, cx: &mut Context<T>) -> AnyElement {
+    fn passage(&self, unit: usize, passage: &Passage, laid: &Laid, top: f32, drawn: &mut Drawn) {
+        let (Some(column), scale) = (laid.columns.first(), &self.press.scale) else { return };
+        let digits = passage.digits();
+        for row in column.row_at(self.seen.start - top)..=column.row_at(self.seen.end - top) {
+            let (nth, start) = column.line_of(row);
+            let Some((kind, number)) = passage.rows.get(nth) else { continue };
+            let y = top + column.y + row as f32 * column.line;
+            if let Some(ground) = view::diff_background(*kind) {
+                drawn.under.push(plate(laid.left + scale.zoom, y, laid.width - scale.zoom * 2., column.line, ground));
+            }
+            if column.range(&self.prose.units[unit].words.text, row).start != start {
+                continue;
+            }
+            let sign = match kind {
+                Kind::Added => "+",
+                Kind::Deleted => "−",
+                _ => " ",
+            };
+            let number = number.map(|number| number.to_string()).unwrap_or_default();
+            let words = Words::plain(&format!("{number:>digits$} {sign}"));
+            let inks = Inks { base: palette().text_3, focus: &[], colours: None };
+            let line = self.press.line(&words, Role::Code, 0..words.text.len(), Some(&inks));
+            let x = column.x - (digits + SIGN + 1) as f32 * scale.cell;
+            drawn.written.push(Written { at: point(gpui::px(x), gpui::px(y)), height: column.line, line });
+        }
+    }
+
+    fn link<T: Desk>(&self, part: Part, to: &To, cx: &mut Context<T>) -> AnyElement {
         let ((unit, nth), (row, span)) = (part.id, part.place);
         let chosen = self.open.text.link == Some(part.id);
-        let path = self.open.page.as_ref().map(|page| page.file.path.clone()).unwrap_or_default();
-        let (pressed, activated) = (to.to_owned(), to.to_owned());
+        let (pressed, activated) = (to.clone(), to.clone());
         div()
             .id(SharedString::from(format!("reader-link-{unit}-{nth}-{row}-{span}")))
             .absolute()
@@ -396,7 +433,7 @@ impl Sheet<'_> {
             .focus(kit::ring)
             .key_context("DeskButton")
             .tab_stop(part.first)
-            .tooltip(kit::tip(told(to, &path)))
+            .tooltip(kit::tip(self.open.told(to)))
             .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
                 if !event.is_keyboard() && diff_select::current(app.ui()).is_none() {
                     app.dispatch(view::Action::Reader(Action::Follow(pressed.clone())), w, cx);
@@ -408,7 +445,7 @@ impl Sheet<'_> {
             .into_any_element()
     }
 
-    fn markers(&self, piece: &Piece, top: f32, drawn: &mut Drawn) {
+    fn markers<T: Desk>(&self, piece: &Piece, top: f32, drawn: &mut Drawn, cx: &mut Context<T>) {
         let scale = &self.press.scale;
         let line = scale.line(Role::Body);
         for (depth, marker) in &piece.markers {
@@ -431,6 +468,23 @@ impl Sheet<'_> {
                 Marker::Done(done) => {
                     let side = 14. * scale.zoom;
                     let mark = kit::checkbox(*done).absolute().left(gpui::px(end - scale.body * 0.5 - side)).top(gpui::px(top + ((line - side) / 2.).round()));
+                    drawn.over.push(mark.into_any_element());
+                }
+                Marker::File { file, status, open } => {
+                    let fold = view::Action::Reader(Action::Follow(To::Fold(*file)));
+                    let mark = div()
+                        .id(("reader-fold-file", *file))
+                        .absolute()
+                        .left(gpui::px(start))
+                        .top(gpui::px(top))
+                        .h(gpui::px(line))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .child(kit::icon(if *open { "chevron-down" } else { "chevron-right" }).size(px(14.)).text_color(rgb(palette().text_3)))
+                        .child(kit::badge(status))
+                        .on_click(cx.listener(move |app, _, w, cx| app.dispatch(fold.clone(), w, cx)));
                     drawn.over.push(mark.into_any_element());
                 }
             }
@@ -465,7 +519,7 @@ impl Sheet<'_> {
         let (top, height, zoom) = (galley.top(index), laid.height, self.press.scale.zoom);
         self.mark(piece, top, height, page);
         self.bars(piece, top, height, page);
-        self.markers(piece, top, page);
+        self.markers(piece, top, page, cx);
         let drawn = match galley.slid(self.prose, index) {
             Some((grid, room)) => {
                 let whole = Bounds::new(point(gpui::px(laid.left), gpui::px(top)), size(gpui::px(laid.width), gpui::px(0.)));
@@ -477,21 +531,24 @@ impl Sheet<'_> {
         };
         let raw = self.prose.units.get(piece.units.start).is_some_and(|unit| unit.role == Role::Raw);
         match piece.form {
-            Form::Text => {}
+            Form::Text | Form::Lines | Form::Fixed => {}
             Form::Rule => drawn.under.push(plate(laid.left, top, laid.width, height, palette().line_strong)),
-            Form::Code | Form::Picture => {
+            Form::Code | Form::Excerpt | Form::Picture => {
                 let ground = plate(laid.left, top, laid.width, height, if raw { palette().canvas } else { palette().panel });
                 drawn.under.push(Plate { border: Some(palette().line), radius: RADIUS * zoom, ..ground });
             }
             Form::Row { row, .. } => {
                 let line = if row == 0 { palette().line_strong } else { palette().line };
-                drawn.under.push(plate(laid.left, top + height - zoom, laid.width, zoom, line));
+                drawn.under.push(plate(laid.left, top + height - laid.rail - zoom, laid.width, zoom, line));
             }
         }
         if piece.form == Form::Picture {
             let side = 14. * zoom;
             let icon = kit::icon("file").absolute().left(gpui::px(laid.left + 12. * zoom)).top(gpui::px(top + ((height - side) / 2.).round()));
             drawn.over.push(icon.into_any_element());
+        }
+        if let Some(passage) = self.prose.passages.get(&piece.units.start).filter(|_| piece.form == Form::Excerpt) {
+            self.passage(piece.units.start, passage, laid, top, drawn);
         }
         for (column, unit) in laid.columns.iter().zip(piece.units.clone()) {
             self.unit(unit, piece, top, column, drawn, cx);
@@ -519,7 +576,7 @@ impl Sheet<'_> {
             .items_center()
             .group("reader-section")
             .child(
-                kit::icon_btn(("reader-section-copy", index), "copy", "Copy section (⇧⌘C)", copy, cx)
+                kit::icon_btn(("reader-section-copy", index), "copy", self.open.copied(), copy, cx)
                     .opacity(0.)
                     .group_hover("reader-section", |s| s.opacity(1.))
                     .focus(|s| kit::ring_clear(s.opacity(1.))),
@@ -649,7 +706,7 @@ pub(crate) fn overrun(ui: &Ui, window: &Window) -> Option<String> {
     let open = ui.reader.open.as_ref()?;
     let (prose, galley) = (open.prose()?, &open.text.galley);
     let press = Press::new(window, &super::face(ui), galley.scale());
-    let units = prose.units.iter().enumerate().filter(|(_, unit)| !matches!(unit.role, Role::Code | Role::Raw));
+    let units = prose.units.iter().enumerate().filter(|(_, unit)| !matches!(unit.role, Role::Code | Role::Raw | Role::Fixed));
     let columns = units.filter_map(|(index, unit)| Some((unit, galley.laid(unit.piece)?.columns.get(index - prose.pieces[unit.piece].units.start)?)));
     let mut rows = columns.flat_map(|(unit, column)| (0..column.rows()).map(move |row| (unit, column, column.range(&unit.words.text, row))));
     rows.find_map(|(unit, column, range)| {
@@ -709,34 +766,51 @@ fn hit(ui: &Ui, window: &Window, position: Point<Pixels>, only: Option<usize>, b
     Some(Spot { row, at: words.text.floor_char_boundary(at.min(whole)) })
 }
 
+fn unit_in(prose: &Prose, galley: &Galley, unit: usize, y: f32) -> usize {
+    let run = prose.run(unit);
+    if run.len() == 1 {
+        return unit;
+    }
+    let piece = galley.at(y).clamp(prose.units[run.start].piece, prose.units[run.end - 1].piece);
+    prose.pieces[piece].units.start
+}
+
 pub(crate) fn dragged(ui: &Ui, window: &Window, position: Point<Pixels>, unit: usize) -> Option<(Spot, Edge)> {
-    let view = ui.reader.open.as_ref()?.text.scroll.bounds();
+    let open = ui.reader.open.as_ref()?;
+    let view = open.text.scroll.bounds();
     let edge = match position.y {
         y if y < view.top() => Edge::Above,
         y if y >= view.bottom() => Edge::Below,
         _ => Edge::Inside,
     };
     let inside = point(position.x, position.y.max(view.top()).min(view.bottom() - px(1.)));
+    let unit = unit_in(open.prose()?, &open.text.galley, unit, f32::from(inside.y - open.text.origin.get().y));
     Some((hit(ui, window, inside, Some(unit), Unit::Character)?, edge))
 }
 
 pub(crate) fn rolled(ui: &Ui, unit: usize, edge: Edge) -> Option<Spot> {
     let open = ui.reader.open.as_ref()?;
     let (prose, text) = (open.prose()?, &open.text);
-    let held = prose.units.get(unit)?;
-    let (piece, galley) = (held.piece, &text.galley);
-    let column = galley.laid(piece)?.columns.get(unit - prose.pieces[piece].units.start)?;
-    let (start, height) = (text.sight.head + galley.top(piece) + column.y, text.sight.height);
-    let top = text.top();
+    let galley = &text.galley;
+    let column = |unit: usize| {
+        let piece = prose.units.get(unit)?.piece;
+        let column = galley.laid(piece)?.columns.get(unit - prose.pieces[piece].units.start)?;
+        Some((text.sight.head + galley.top(piece), column))
+    };
+    let (line, run) = (column(unit).map_or(text.sight.line, |(_, column)| column.line), prose.run(unit));
+    let first = column(run.start).map_or(0., |(start, column)| start + column.y);
+    let last = column(run.end - 1).map_or(f32::MAX, |(start, column)| start + column.y + column.height());
+    let (top, height) = (text.top(), text.sight.height);
     let wanted = match edge {
-        Edge::Above if start < top => top - column.line,
-        Edge::Below if start + column.height() > top + height => top + column.line,
+        Edge::Above if first < top => top - line,
+        Edge::Below if last > top + height => top + line,
         _ => return None,
     };
     let wanted = wanted.clamp(0., f32::from(text.scroll.max_offset().height));
     text.set_top(wanted);
     let reached = if edge == Edge::Above { wanted } else { wanted + height - 1. };
-    let row = column.row_at(reached - start + column.y);
-    let range = column.range(&held.words.text, row);
+    let unit = unit_in(prose, galley, unit, reached - text.sight.head);
+    let (start, column) = column(unit)?;
+    let range = column.range(&prose.units[unit].words.text, column.row_at(reached - start));
     Some(Spot { row: unit, at: if edge == Edge::Above { range.start } else { range.end } })
 }

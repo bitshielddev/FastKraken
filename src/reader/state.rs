@@ -1,13 +1,17 @@
 use super::{
     Base, Change, Group, Local, Message, Note, Problem, Resolved, Scope,
+    article::To,
     bases::Picker,
-    follow::{self, Guest},
+    chapters::{self, Chapters},
+    follow,
     look::{Choice, Look},
     page::{Page, Plain, View},
     pieces::Prose,
     places::Place,
+    progress::{self, Progress},
     steer::{self, Landing, Reading},
     touches::Touch,
+    trail::{self, Aim, Mode, Stop},
 };
 use crate::{
     Tab,
@@ -55,7 +59,9 @@ pub(crate) enum Action {
     ToggleContents,
     Message,
     ReadFirst,
-    Follow(String),
+    Read(Mode),
+    Slide(bool),
+    Follow(To),
     NextLink(bool),
     CopySection(Option<usize>),
     Return,
@@ -82,6 +88,7 @@ pub(super) struct Leaf {
     pub(super) notes: Vec<Note>,
 }
 
+#[derive(Clone)]
 pub(super) struct Return {
     path: PathBuf,
     view: View,
@@ -91,7 +98,7 @@ pub(super) struct Return {
 }
 
 #[derive(Default)]
-struct Brush(Arc<AtomicBool>);
+pub(super) struct Brush(pub(super) Arc<AtomicBool>);
 
 impl Drop for Brush {
     fn drop(&mut self) {
@@ -117,7 +124,13 @@ pub(super) struct Open {
     pub(super) reading: bool,
     pub(super) view: View,
     pub(super) plain: bool,
-    pub(super) guest: Option<Guest>,
+    pub(super) guest: Option<ChangedFile>,
+    pub(super) mode: Mode,
+    pub(super) chapters: Chapters,
+    pub(super) trail: Vec<Stop>,
+    pub(super) stale: bool,
+    pub(super) resume: Option<Progress>,
+    pub(super) seen: progress::Seen,
     pub(super) unfolded: bool,
     pub(super) touched: Option<Result<Vec<Vec<Touch>>, Problem>>,
     pub(super) returning: Option<Return>,
@@ -125,6 +138,7 @@ pub(super) struct Open {
     pub(super) list: List,
     pub(super) commit_scroll: UniformListScrollHandle,
     pub(super) file_scroll: UniformListScrollHandle,
+    pub(super) root: PathBuf,
     stop: Arc<AtomicBool>,
     brush: Brush,
     focus: Option<FocusHandle>,
@@ -132,7 +146,7 @@ pub(super) struct Open {
 }
 
 impl Open {
-    fn new(scope: Scope, hidden: usize, focus: Option<FocusHandle>, under: [bool; 14]) -> Self {
+    pub(super) fn new(scope: Scope, hidden: usize, focus: Option<FocusHandle>, under: [bool; 14]) -> Self {
         Self {
             scope,
             hidden,
@@ -152,6 +166,12 @@ impl Open {
             view: View::File,
             plain: false,
             guest: None,
+            mode: Mode::default(),
+            chapters: Chapters::default(),
+            trail: Vec::new(),
+            stale: false,
+            resume: None,
+            seen: progress::Seen::default(),
             unfolded: false,
             touched: None,
             returning: None,
@@ -159,6 +179,7 @@ impl Open {
             list: List::Text,
             commit_scroll: UniformListScrollHandle::new(),
             file_scroll: UniformListScrollHandle::new(),
+            root: PathBuf::new(),
             stop: Arc::default(),
             brush: Brush::default(),
             focus,
@@ -184,6 +205,14 @@ impl Open {
         self.files().iter().position(|file| file.path == *wanted)
     }
 
+    pub(super) fn first(&self) -> At {
+        let first = self.resolved.as_ref().and_then(|found| found.commits.first());
+        match first {
+            Some(oid) if !self.together() => At::Commit(oid.clone()),
+            _ => At::Together,
+        }
+    }
+
     fn clear(&mut self, landing: Landing) {
         self.page = None;
         self.reading = false;
@@ -197,6 +226,7 @@ impl Open {
         if let Some(back) = self.returning.as_mut().filter(|_| self.at != At::Together) {
             back.strayed = true;
         }
+        self.retrace();
     }
 
     pub(super) fn beside(&self, forward: bool) -> Option<&ChangedFile> {
@@ -224,12 +254,15 @@ impl Open {
     }
 
     pub(super) fn prose(&self) -> Option<&Prose> {
-        self.page.as_ref()?.prose(self.shown())
+        match self.mode {
+            Mode::Files => self.page.as_ref()?.prose(self.shown()),
+            Mode::Chapters => self.chapter().map(|chapter| &chapter.prose),
+        }
     }
 
     pub(super) fn current(&self) -> Option<&ChangedFile> {
         match &self.guest {
-            Some(guest) => Some(&guest.file),
+            Some(guest) => Some(guest),
             None => self.files().get(self.file_index()?),
         }
     }
@@ -296,21 +329,24 @@ pub(crate) struct State {
     pub(super) quiet: bool,
     pub(super) looking: bool,
     pub(super) contents: bool,
+    pub(super) parked: Option<Progress>,
 }
 
 impl State {
     pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
+        let look = crate::settings::settings(cx).reader;
         Self {
             open: None,
             ticket: 0,
             page_ticket: 0,
             listed: None,
             picker: Picker::new(cx),
-            message: inspection::Message::styled(cx, Look::default().subject(), Look::default().body()),
-            look: Look::default(),
+            message: inspection::Message::styled(cx, look.subject(), look.body()),
+            look,
             quiet: false,
             looking: false,
             contents: false,
+            parked: None,
         }
     }
 
@@ -347,7 +383,7 @@ impl State {
     }
 
     pub(crate) fn view(&self) -> Option<View> {
-        self.open.as_ref().map(Open::shown)
+        self.open.as_ref().filter(|open| open.mode == Mode::Files).map(Open::shown)
     }
 
     pub(crate) fn doc(&self) -> Option<&DiffDoc> {
@@ -387,6 +423,9 @@ impl State {
 
     pub(crate) fn applies(&self, choice: Choice) -> bool {
         let Some(open) = &self.open else { return false };
+        if open.mode == Mode::Chapters {
+            return false;
+        }
         match choice {
             Choice::Wrap | Choice::Numbers => open.lines().is_some(),
             Choice::Marks => open.prose().is_some() || (open.lines().is_some() && open.shown() == View::File),
@@ -405,7 +444,7 @@ impl State {
     }
 
     pub(crate) fn message_drawn(&self) -> bool {
-        let open = self.open.as_ref().filter(|_| !self.quiet);
+        let open = self.open.as_ref().filter(|open| !self.quiet && open.mode == Mode::Files);
         open.is_some_and(|open| match &open.at {
             At::Together => open.page.as_ref().is_some_and(|page| page.latest.is_some()),
             At::Commit(_) => open.commit.is_some(),
@@ -457,6 +496,7 @@ impl State {
     }
 
     fn close(&mut self) -> Option<Open> {
+        self.parked = progress::of(self).or(self.parked.take());
         self.ticket += 1;
         self.page_ticket += 1;
         self.picker.close();
@@ -582,6 +622,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
             if let Scope::Branch { base, .. } = &mut open.scope {
                 *base = chosen;
+                open.resume = None;
                 load(tab, cx);
             }
         }
@@ -596,7 +637,12 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if let Some(open) = tab.ui.reader.open.as_mut().filter(|_| listing) {
                 open.list = List::Commits;
             }
-            commit(tab, oid, cx);
+            if tab.ui.reader.mode() == Some(Mode::Chapters) {
+                tab.ui.reader.contents = false;
+                chapters::choose(tab, oid, cx);
+            } else {
+                commit(tab, oid, cx);
+            }
         }
         Action::ReadFirst => {
             let first = tab.ui.reader.resolved().and_then(|found| found.commits.first()).cloned();
@@ -619,6 +665,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::MoreCommits => more_commits(tab, cx),
         Action::File(path) => {
+            trail::switch(tab, Mode::Files, window, cx);
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
             if open.files().iter().any(|file| file.path == path) {
                 open.pick(Some(path));
@@ -627,6 +674,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 read(tab, Landing::First, cx);
             }
         }
+        Action::NextFile(forward) if tab.ui.reader.mode() == Some(Mode::Chapters) => chapters::step(tab, forward, cx),
         Action::NextFile(forward) => {
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
             let Some(path) = open.beside(forward).map(|file| file.path.clone()) else { return };
@@ -657,16 +705,23 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::ToggleContents => {
             let reader = &mut tab.ui.reader;
             let Some(open) = reader.open.as_mut() else { return };
+            let chapters = open.mode == Mode::Chapters;
             if reader.quiet {
                 reader.quiet = false;
-            } else if !open.text.frame.roomy {
+                reader.contents = chapters;
+            } else if chapters || !open.text.frame.roomy {
                 reader.contents = !reader.contents;
                 reader.looking = false;
             } else {
                 reader.look.column = !reader.look.column;
             }
-            let listed = reader.contents || (open.text.frame.roomy && reader.look.column);
-            open.list = if listed { List::Files } else { List::Text };
+            let listed = reader.contents || (!chapters && open.text.frame.roomy && reader.look.column);
+            open.list = match listed {
+                true if chapters => List::Commits,
+                true => List::Files,
+                false => List::Text,
+            };
+            remember_look(tab, cx);
         }
         Action::Message => {
             let reader = &mut tab.ui.reader;
@@ -675,7 +730,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 open.text.aim(Landing::Top);
             }
         }
-        Action::Follow(to) => follow::follow(tab, &to, cx),
+        Action::Read(mode) => trail::switch(tab, mode, window, cx),
+        Action::Slide(right) => steer::slide(&mut tab.ui, right),
+        Action::Follow(To::Written(to)) => follow::follow(tab, &to, cx),
+        Action::Follow(to) => chapters::follow(tab, &to, cx),
         Action::NextLink(forward) => {
             let reader = &mut tab.ui.reader;
             if let Some(open) = reader.open.as_mut() {
@@ -684,10 +742,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         }
         Action::CopySection(piece) => follow::copy_section(tab, piece, cx),
-        Action::Return => follow::home(tab, cx),
+        Action::Return => trail::back(tab, window, cx),
         Action::Back => back(tab, window, cx),
         Action::Close => close(tab, window, cx),
     }
+    progress::remember(tab, cx);
     cx.notify();
 }
 
@@ -708,8 +767,8 @@ fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
         diff_select::dispatch(tab, diff_select::Action::Clear, window, cx);
     } else if tab.ui.reader.open.as_mut().is_some_and(|open| open.prose().is_some() && open.text.link.take().is_some()) {
         view::focus(&tab.ui, window);
-    } else if tab.ui.reader.open.as_ref().is_some_and(|open| open.guest.is_some()) {
-        follow::home(tab, cx);
+    } else if tab.ui.reader.open.as_ref().is_some_and(|open| !open.trail.is_empty()) {
+        trail::back(tab, window, cx);
     } else if tab.ui.reader.quiet {
         tab.ui.reader.quiet = false;
     } else {
@@ -727,15 +786,32 @@ fn set(tab: &mut Tab, choice: Choice, on: bool, cx: &mut Context<Tab>) {
         let landing = steer::kept(reader);
         read(tab, landing, cx);
     }
+    remember_look(tab, cx);
+}
+
+fn remember_look(tab: &Tab, cx: &mut Context<Tab>) {
+    let look = tab.ui.reader.look;
+    if crate::settings::settings(cx).reader != look {
+        crate::settings::Settings::update(cx, |settings| settings.reader = look);
+    }
+}
+
+fn restyle(reader: &mut State, look: Look, cx: &mut Context<Tab>) {
+    let sized = reader.look.size != look.size;
+    reader.look = look;
+    if sized {
+        let (subject, body) = (look.subject(), look.body());
+        reader.message.subject.update(cx, |field, cx| field.restyle(subject, cx));
+        reader.message.body.update(cx, |field, cx| field.restyle(body, cx));
+    }
 }
 
 fn resize(tab: &mut Tab, by: i32, cx: &mut Context<Tab>) {
     let reader = &mut tab.ui.reader;
     let Some(size) = reader.look.resized(by) else { return };
-    reader.look.size = size;
-    let (subject, body) = (reader.look.subject(), reader.look.body());
-    reader.message.subject.update(cx, |field, cx| field.restyle(subject, cx));
-    reader.message.body.update(cx, |field, cx| field.restyle(body, cx));
+    let look = Look { size, ..reader.look };
+    restyle(reader, look, cx);
+    remember_look(tab, cx);
 }
 
 fn commit(tab: &mut Tab, oid: String, cx: &mut Context<Tab>) {
@@ -758,7 +834,11 @@ fn depart(reader: &mut State) {
     let kept = steer::kept(reader);
     let Some(open) = reader.open.as_mut().filter(|open| open.at == At::Together) else { return };
     if let Some(path) = open.file.clone() {
-        let (view, plain, kept) = open.guest.as_ref().map_or((open.view, open.plain, kept), Guest::left);
+        let left = open.trail.iter().rev().find_map(|stop| match stop {
+            Stop::File(left) if open.guest.is_some() && left.is(&open.at, Some(&path)) => Some((left.view, left.plain, left.aim.landing)),
+            _ => None,
+        });
+        let (view, plain, kept) = left.unwrap_or((open.view, open.plain, kept));
         let landing = open.page.is_some().then_some(kept);
         open.returning = Some(Return { path, view, plain, landing, strayed: false });
     }
@@ -778,6 +858,7 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
     if tab.ui.activity.open() {
         tab.ui.activity.close();
     }
+    progress::remember(tab, cx);
     let hidden = match &scope {
         Scope::Commits(picks) => crate::compare::out_of_sight(&tab.ui, picks.iter().map(String::as_str)),
         _ => 0,
@@ -787,7 +868,10 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
         None => window.focused(cx),
     };
     let under = covered(&tab.ui);
+    let look = crate::settings::settings(cx).reader;
+    restyle(&mut tab.ui.reader, look, cx);
     tab.ui.reader.open = Some(Open::new(scope, hidden, focus, under));
+    progress::resume(tab, cx);
     view::focus(&tab.ui, window);
     load(tab, cx);
 }
@@ -806,7 +890,11 @@ fn retry(tab: &mut Tab, cx: &mut Context<Tab>) {
         tab.ui.reader.listed = None;
         load(tab, cx);
         crate::refs::refresh(tab, cx);
-    } else if open.problem.is_some() || open.resolved.as_ref().is_none_or(|found| found.lost.is_some() && open.at == At::Together) {
+    } else if open.problem.is_some() || open.resolved.is_none() {
+        load(tab, cx);
+    } else if open.mode == Mode::Chapters {
+        chapters::retry(tab, cx);
+    } else if open.resolved.as_ref().is_some_and(|found| found.lost.is_some() && open.at == At::Together) {
         load(tab, cx);
     } else if open.leaf.is_none() {
         let at = open.at.clone();
@@ -889,7 +977,8 @@ fn load(tab: &mut Tab, cx: &mut Context<Tab>) {
 fn landed(tab: &mut Tab, found: Resolved, rows: Vec<Commit>, touched: Option<Result<Vec<Vec<Touch>>, Problem>>, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let fresh = open.resolved.is_none();
-    let same = open.resolved.as_ref() == Some(&found) && open.leaf.is_some();
+    let chapters = open.mode == Mode::Chapters;
+    let same = open.resolved.as_ref() == Some(&found) && (open.leaf.is_some() || chapters);
     open.problem = None;
     open.rows = rows;
     let one = matches!(open.scope, Scope::Commit(_));
@@ -905,14 +994,25 @@ fn landed(tab: &mut Tab, found: Resolved, rows: Vec<Commit>, touched: Option<Res
         At::Together => !fresh && (found.net.is_some() || found.lost.is_some()),
     };
     let first = found.commits.first().cloned();
+    let before = open.resolved.replace(found).map(|before| before.commits).unwrap_or_default();
     open.touched = touched;
-    open.resolved = Some(found);
+    open.prune();
     let at = match first {
         _ if kept => open.at.clone(),
         Some(oid) if one || !open.together() => At::Commit(oid),
         _ => At::Together,
     };
-    turn(tab, at, cx);
+    let resumed = if fresh { open.resume.take() } else { None };
+    match resumed {
+        Some(progress) => progress::land(tab, progress, at, cx),
+        None if chapters => {
+            open.stale = true;
+            if let Some((oid, aim)) = open.resettle(&before) {
+                chapters::turn(tab, oid, aim, cx);
+            }
+        }
+        None => turn(tab, at, cx),
+    }
     if untraced {
         trace(tab, cx);
     }
@@ -937,6 +1037,7 @@ fn trace(tab: &mut Tab, cx: &mut Context<Tab>) {
             }
             let Some(open) = tab.ui.reader.open.as_mut() else { return };
             open.touched = touched;
+            open.note_file();
             let latest = open.touches().last().map(|touch| touch.oid.clone()).filter(|_| open.at == At::Together);
             if let Some(oid) = latest.filter(|_| open.page.as_ref().is_some_and(|page| page.latest.is_none())) {
                 introduce(tab, oid, cx);
@@ -973,6 +1074,10 @@ fn speak(words: &inspection::Message, message: &Message, cx: &mut Context<Tab>) 
 }
 
 fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
+    turn_to(tab, at, None, None, cx);
+}
+
+pub(super) fn turn_to(tab: &mut Tab, at: At, aim: Option<Aim>, guest: Option<ChangedFile>, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
     let epoch = tab.epoch;
     let state = &mut tab.ui.reader;
@@ -981,20 +1086,24 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
     let kept = steer::kept(state);
     let Some(open) = state.open.as_mut() else { return };
     let moved = open.at != at;
+    (open.mode, open.stale) = (Mode::Files, false);
+    if aim.is_some() {
+        open.guest = guest.clone();
+    }
     if moved {
         open.commit = None;
         open.leaf = None;
         open.lost = None;
-        open.guest = None;
+        open.guest = guest;
         open.page = None;
         open.file_scroll = UniformListScrollHandle::new();
     }
     let settled = open.page.is_some() || open.leaf.as_ref().is_some_and(|leaf| leaf.files.is_empty());
-    let landing = match at {
-        _ if !moved && settled => kept,
-        At::Together => Landing::First,
-        At::Commit(_) => Landing::Top,
-    };
+    let aim = aim.unwrap_or_else(|| match at {
+        _ if !moved && settled => Aim { firm: false, ..kept.into() },
+        At::Together => Landing::First.into(),
+        At::Commit(_) => Landing::Top.into(),
+    });
     open.at = at.clone();
     open.leaf_problem = None;
     if let Some(index) = open.commit_index() {
@@ -1003,13 +1112,14 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
     let oid = match at {
         At::Commit(oid) => oid,
         At::Together => {
-            let landing = arrive(open).unwrap_or(landing);
+            let back = arrive(open);
+            let aim = back.map_or(aim, Aim::from);
             let net = open.resolved.as_ref().and_then(|found| found.net.clone());
             match net {
-                Some(net) => show(tab, Leaf { change: net.change, files: net.files, notes: Vec::new() }, landing, cx),
+                Some(net) => show(tab, Leaf { change: net.change, files: net.files, notes: Vec::new() }, aim, cx),
                 None => {
                     open.leaf = None;
-                    open.clear(landing);
+                    open.clear(aim.landing);
                     open.leaf_problem = open.resolved.as_ref().and_then(|found| found.lost.clone());
                 }
             }
@@ -1039,10 +1149,10 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
                 group
             });
             match group {
-                Ok(Group { change, files, notes, .. }) => show(tab, Leaf { change, files, notes }, landing, cx),
+                Ok(Group { change, files, notes, .. }) => show(tab, Leaf { change, files, notes }, aim, cx),
                 Err(problem) => {
                     open.leaf = None;
-                    open.clear(landing);
+                    open.clear(aim.landing);
                     open.leaf_problem = Some(problem);
                 }
             }
@@ -1076,15 +1186,18 @@ fn followed(files: &[ChangedFile], wanted: &Path) -> Option<usize> {
     named.or_else(|| files.iter().position(|file| file.from.as_deref() == Some(wanted)))
 }
 
-fn show(tab: &mut Tab, leaf: Leaf, landing: Landing, cx: &mut Context<Tab>) {
+fn show(tab: &mut Tab, leaf: Leaf, mut aim: Aim, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let refreshed = open.leaf.is_some();
-    if let Some(guest) = open.guest.take_if(|guest| leaf.files.iter().any(|file| file.path == guest.file.path)) {
-        open.file = Some(guest.file.path);
+    if let Some(guest) = open.guest.take_if(|guest| leaf.files.iter().any(|file| file.path == guest.path)) {
+        open.file = Some(guest.path);
     }
     let was = open.file_index();
     let before = open.file.take();
     let found = before.as_ref().and_then(|path| followed(&leaf.files, path));
+    if found.is_none() && before.is_some() && open.guest.is_none() && matches!(aim.landing, Landing::Place { .. } | Landing::Block { .. }) {
+        aim = Landing::First.into();
+    }
     let last = leaf.files.len().checked_sub(1);
     let index = found.or_else(|| last.map(|last| was.unwrap_or(0).min(last)));
     if refreshed && found.is_none() && before.is_some() {
@@ -1095,11 +1208,11 @@ fn show(tab: &mut Tab, leaf: Leaf, landing: Landing, cx: &mut Context<Tab>) {
     if let Some(index) = index {
         open.file_scroll.scroll_to_item(index, ScrollStrategy::Center);
     }
-    fetch(tab, landing, before.is_none(), cx);
+    fetch(tab, aim, before.is_none(), cx);
 }
 
-pub(super) fn read(tab: &mut Tab, landing: Landing, cx: &mut Context<Tab>) {
-    fetch(tab, landing, false, cx);
+pub(super) fn read(tab: &mut Tab, aim: impl Into<Aim>, cx: &mut Context<Tab>) {
+    fetch(tab, aim.into(), false, cx);
 }
 
 fn first_readable(local: &Local, change: &Change, files: &[ChangedFile], whole: bool) -> Option<Page> {
@@ -1114,7 +1227,7 @@ fn first_readable(local: &Local, change: &Change, files: &[ChangedFile], whole: 
     first
 }
 
-fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) {
+fn fetch(tab: &mut Tab, aim: Aim, hunting: bool, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
     let epoch = tab.epoch;
     let colour = tab.ui.syntax.on;
@@ -1127,15 +1240,16 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
     let at = open.file_index();
     let (guest, chosen) = (open.guest.is_some(), open.current().cloned());
     let (Some(leaf), Some(file)) = (open.leaf.as_ref(), chosen) else {
-        open.clear(landing);
+        open.clear(aim.landing);
         return;
     };
     let change = leaf.change.clone();
     let read = open.page.as_ref().is_some_and(|page| page.change == change && page.file == file && page.whole == whole);
     let latest = open.touches().last().map(|touch| touch.oid.clone()).filter(|_| open.at == At::Together);
     if read && open.page.as_ref().and_then(|page| page.latest.as_ref()).map(|(oid, _)| oid) == latest.as_ref() && !failed(open) {
-        if landing == Landing::First {
-            open.text.aim(landing);
+        if aim.firm {
+            open.text.aim(aim.landing);
+            open.text.link = aim.link.or(open.text.link);
         }
         return;
     }
@@ -1176,14 +1290,18 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
                 speak(words, message, cx);
             }
             let named = page.file.path.display().to_string();
+            let landing = aim.landing.settled(&page);
             open.text.renew(landing);
+            open.text.link = aim.link;
             open.page = Some(page);
+            open.note_file();
             let unnamed = follow::unnamed(open, landing);
             if unnamed {
                 let notice = Notice::new(Tone::Info, "The heading this link leads to is not in this file", named);
                 tab.ui.notices.show(notice);
             }
             paint(tab, plain, cx);
+            progress::remember(tab, cx);
             cx.notify();
         },
     );
@@ -1232,6 +1350,7 @@ fn paint(tab: &mut Tab, plain: Plain, cx: &mut Context<Tab>) {
 }
 
 pub(crate) fn recolour(tab: &mut Tab, cx: &mut Context<Tab>) {
+    chapters::recolour(tab, cx);
     let on = tab.ui.syntax.on;
     let Some(page) = tab.ui.reader.open.as_mut().and_then(|open| open.page.as_mut()) else { return };
     if on {
@@ -1284,7 +1403,7 @@ fn rows_in_view(handle: &UniformListScrollHandle, row: f32) -> usize {
 }
 
 pub(crate) fn listing(reader: &State) -> bool {
-    !reader.quiet && (reader.contents || reader.open.as_ref().is_some_and(|open| open.text.frame.docked))
+    !reader.quiet && (reader.contents || reader.open.as_ref().is_some_and(|open| open.text.frame.docked && open.mode == Mode::Files))
 }
 
 pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
@@ -1303,8 +1422,13 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
             return;
         }
         (Key::Choose, List::Text) if follow::chosen_link(open).is_some() => {
-            let to = follow::chosen_link(open).unwrap_or_default();
-            return dispatch(tab, Action::Follow(to), window, cx);
+            let to = follow::chosen_link(open);
+            return to.into_iter().for_each(|to| dispatch(tab, Action::Follow(to), window, cx));
+        }
+        (Key::Left, List::Text) if open.mode == Mode::Chapters => open.list = List::Commits,
+        (Key::Left | Key::Right, List::Commits) if open.mode == Mode::Chapters => {
+            open.list = List::Text;
+            tab.ui.reader.contents = false;
         }
         (Key::Left, List::Text) => open.list = List::Files,
         (Key::Left, _) if !one => open.list = List::Commits,
@@ -1318,6 +1442,7 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
         (Key::Step(_) | Key::First | Key::Last, _) => {
             let Some(step) = navigate::how(action, rows_in_view(&open.file_scroll, crate::theme::FILE_ROW)) else { return };
             match list {
+                List::Commits if open.mode == Mode::Chapters => chapters::step_row(tab, step, window, cx),
                 List::Commits => step_commit(tab, step, window, cx),
                 _ => step_file(tab, step, cx),
             }

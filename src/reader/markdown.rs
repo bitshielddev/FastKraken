@@ -1,4 +1,4 @@
-use super::article::{Align, Article, Block, Item, Kind, Link, Note, Row, Style, Words};
+use super::article::{Align, Article, Block, Item, Kind, Link, Note, Row, Style, To, Words};
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, OffsetIter, Options, Parser, Tag, TagEnd,
 };
@@ -178,7 +178,7 @@ fn addressed(words: &mut Words) {
         let to = &rest[..address(&rest[..room])];
         if Url::parse(to).is_ok_and(|url| url.has_host()) && words.links.len() + found.len() < STYLES {
             past = at + to.len();
-            found.push(Link { range: at..past, to: to.to_owned(), picture: false });
+            found.push(Link { range: at..past, to: To::from(to), picture: false });
         }
     }
     if !found.is_empty() {
@@ -270,7 +270,7 @@ impl<'a> Scribe<'a> {
                         pictures = pictures.saturating_sub(1);
                     }
                     if links.is_empty() && draft.text.len() > from {
-                        draft.words.links.push(Link { range: from..draft.text.len(), to, picture });
+                        draft.words.links.push(Link { range: from..draft.text.len(), to: To::Written(to), picture });
                     }
                 }
                 _ => {}

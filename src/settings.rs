@@ -104,6 +104,8 @@ pub(crate) struct Settings {
     pub(crate) label_highlight: bool,
     pub(crate) check_updates: bool,
     pub(crate) check_spelling: bool,
+    #[serde(deserialize_with = "storage::lenient")]
+    pub(crate) reader: crate::reader::Look,
 }
 
 impl Settings {
@@ -174,6 +176,7 @@ impl Default for Settings {
             label_highlight: true,
             check_updates: false,
             check_spelling: true,
+            reader: crate::reader::Look::default(),
         }
     }
 }
@@ -220,6 +223,8 @@ pub(crate) struct Memory {
     pub(crate) fetched: Vec<crate::overview::fetch::Fetched>,
     #[serde(deserialize_with = "storage::lenient_list")]
     pub(crate) activity: Vec<crate::repos::activity::Saved>,
+    #[serde(deserialize_with = "storage::lenient_list")]
+    pub(crate) reading: Vec<crate::reader::progress::Progress>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -568,10 +573,12 @@ pub(crate) fn load(dir: Option<PathBuf>, cx: &mut App) {
 fn read(dir: &Path) -> (Settings, Memory, Option<String>) {
     let (mut settings, first) = storage::load_or_set_aside::<Settings>(dir, SETTINGS);
     settings.graph_columns = settings.graph_columns.sanitized();
+    settings.reader = settings.reader.sanitized();
     let (mut memory, second) = storage::load_or_set_aside::<Memory>(dir, MEMORY);
     memory.columns = memory.columns.map(ColumnWidths::sanitized);
     memory.overview_sides = memory.overview_sides.map(crate::repos::table::Sides::sanitized);
     memory.collections = crate::collections::sanitized(std::mem::take(&mut memory.collections));
+    memory.reading = crate::reader::progress::sanitized(std::mem::take(&mut memory.reading));
     let notice = match (first, second) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (a, b) => a.or(b),
@@ -752,6 +759,7 @@ fn merged<T: Serialize>(
             ("repositories", Some(theirs)) => repositories(&value, before, theirs),
             ("collections", Some(theirs)) => crate::collections::merged(&value, before, theirs),
             ("fetched", Some(theirs)) => crate::overview::fetch::merged(&value, theirs),
+            ("reading", Some(theirs)) => crate::reader::progress::merged(&value, theirs),
             ("activity", Some(theirs)) => crate::repos::activity::merged(&value, theirs),
             (_, Some(theirs)) if before == Some(&value) => theirs.clone(),
             _ => value,
@@ -835,6 +843,7 @@ mod tests {
                 noted: 1_795_000_160,
             }],
             activity: Vec::new(),
+            reading: Vec::new(),
         };
         crate::collections::make(&mut memory.collections, 7, "Cedar platform", Some(Path::new("/tmp/cedar")), &[PathBuf::from("/tmp/cedar/api")]).unwrap();
         memory.add_recent(Path::new("/tmp/Oak"), 1_795_000_000);
@@ -917,6 +926,7 @@ mod tests {
             label_highlight: false,
             check_updates: true,
             check_spelling: false,
+            reader: crate::reader::Look { size: 17, wrap: false, numbers: false, marks: false, body: false, column: false, whole: true },
         };
         let memory = sample_memory();
         write_files(&folder.0, &settings, &memory, None).unwrap();
