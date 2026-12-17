@@ -218,7 +218,7 @@ fn a_renamed_file_and_a_deleted_one_are_cited_where_they_were() {
 #[test]
 fn files_without_text_are_left_out_with_a_reason_and_their_names_are_not_sent() {
     let desk = Desk::new();
-    let edits = [Edit::write("src/long.rs", "const HEIGHT: f32 = 20.0;\n".repeat(11_000)), Edit::write("src/longest.rs", "const HEIGHT: f32 = 20.0;\n".repeat(50_000))];
+    let edits = [Edit::write("src/long.rs", "const HEIGHT: f32 = 20.0;\n".repeat(24_000)), Edit::write("src/longest.rs", "const HEIGHT: f32 = 20.0;\n".repeat(50_000))];
     let assets = desk.atlas.assets().unwrap();
     let long = desk.atlas.commit(60, &[&assets], &edits, "Add long files").unwrap();
     desk.atlas.branch("feature/assets", &long).unwrap();
