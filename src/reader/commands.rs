@@ -69,6 +69,11 @@ fn file_offered(ui: &Ui, target: &Target, forward: bool) -> Availability {
     offered(ui, target, (!beside).then_some(end))
 }
 
+fn link_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
+    let there = ui.reader.open.as_ref().and_then(|open| open.prose()).is_some_and(|prose| prose.links().next().is_some());
+    offered(ui, target, (!there).then_some("There are no links to follow here"))
+}
+
 fn revision_offered(ui: &Ui, target: &Target, earlier: bool) -> Availability {
     let there = ui.reader.open.as_ref().is_some_and(|open| open.revision(earlier).is_some());
     let end = if earlier { "No earlier commit here changes this file" } else { "No later commit here changes this file" };
@@ -121,16 +126,64 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.view",
         Group::Reader,
-        |ui, _| if ui.reader.view() == Some(View::Diff) { "Show the file" } else { "Show the diff" }.into(),
+        |ui, _| match ui.reader.view() {
+            Some(View::Diff) if ui.reader.prose_there() => "Leave the diff",
+            Some(View::Diff) => "Show the file",
+            _ => "Show the diff",
+        }
+        .into(),
         |ui, target, _| offered(ui, target, ui.reader.page().is_none().then_some("No file is open in Reader")),
         |ui, _| {
-            let wanted = if ui.reader.view() == Some(View::Diff) { View::File } else { View::Diff };
-            Some(view::Action::Reader(Action::Show(wanted)))
+            Some(view::Action::Reader(Action::Show(if ui.reader.view() == Some(View::Diff) { ui.reader.reading_view() } else { View::Diff })))
         },
     )
     .words(&["reader", "unified", "diff", "whole file"])
     .scope(KEYED)
     .keys("v"),
+    Command::new(
+        "reader.preview",
+        Group::Reader,
+        |ui, _| if ui.reader.view() == Some(View::Preview) { "Show the source" } else { "Show the preview" }.into(),
+        |ui, target, _| offered(ui, target, (!ui.reader.prose_there()).then_some("This file has no preview")),
+        |ui, _| {
+            let wanted = if ui.reader.view() == Some(View::Preview) { View::File } else { View::Preview };
+            Some(view::Action::Reader(Action::Show(wanted)))
+        },
+    )
+    .words(&["reader", "markdown", "rendered", "source", "formatted"])
+    .scope(KEYED)
+    .keys("p"),
+    Command::new(
+        "reader.next-link",
+        Group::Reader,
+        |_, _| "Next link in the document".into(),
+        link_offered,
+        |_, _| Some(view::Action::Reader(Action::NextLink(true))),
+    )
+    .words(&["reader", "follow", "reference", "markdown"])
+    .scope(KEYED)
+    .keys("n"),
+    Command::new(
+        "reader.previous-link",
+        Group::Reader,
+        |_, _| "Previous link in the document".into(),
+        link_offered,
+        |_, _| Some(view::Action::Reader(Action::NextLink(false))),
+    )
+    .words(&["reader", "follow", "reference", "markdown"])
+    .scope(KEYED)
+    .keys("shift-n"),
+    Command::new(
+        "reader.copy-section",
+        Group::Reader,
+        |_, _| "Copy section".into(),
+        |ui, target, _| offered(ui, target, (ui.reader.view() != Some(View::Preview)).then_some("Sections are copied from the preview of a document")),
+        |_, _| Some(view::Action::Reader(Action::CopySection(None))),
+    )
+    .words(&["reader", "clipboard", "markdown", "heading"])
+    .icon("copy")
+    .scope(KEYED)
+    .keys("shift-cmd-c"),
     Command::new(
         "reader.next-file",
         Group::Reader,

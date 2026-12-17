@@ -12,7 +12,7 @@ pub(super) struct Flow {
     rows: usize,
 }
 
-fn hung(code: &str, cells: usize, tab: usize) -> (Vec<usize>, usize) {
+pub(super) fn hung(code: &str, cells: usize, tab: usize) -> (Vec<usize>, usize) {
     let cuts = view::diff_breaks(code, cells, tab);
     let Some(&first) = cuts.first() else { return (cuts, 0) };
     let indent = code.len() - code.trim_start().len();

@@ -1,8 +1,10 @@
 use super::{
     Base, Change, Group, Local, Message, Note, Problem, Resolved, Scope,
     bases::Picker,
+    follow::{self, Guest},
     look::{Choice, Look},
-    page::{Page, View},
+    page::{Page, Plain, View},
+    pieces::Prose,
     places::Place,
     steer::{self, Landing, Reading},
     touches::Touch,
@@ -20,6 +22,7 @@ use crate::{
 };
 use gpui::{Context, FocusHandle, ScrollStrategy, UniformListScrollHandle, Window};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -52,6 +55,10 @@ pub(crate) enum Action {
     ToggleContents,
     Message,
     ReadFirst,
+    Follow(String),
+    NextLink(bool),
+    CopySection(Option<usize>),
+    Return,
     Back,
     Close,
 }
@@ -78,6 +85,7 @@ pub(super) struct Leaf {
 pub(super) struct Return {
     path: PathBuf,
     view: View,
+    plain: bool,
     landing: Option<Landing>,
     strayed: bool,
 }
@@ -108,6 +116,8 @@ pub(super) struct Open {
     pub(super) page: Option<Page>,
     pub(super) reading: bool,
     pub(super) view: View,
+    pub(super) plain: bool,
+    pub(super) guest: Option<Guest>,
     pub(super) unfolded: bool,
     pub(super) touched: Option<Result<Vec<Vec<Touch>>, Problem>>,
     pub(super) returning: Option<Return>,
@@ -140,6 +150,8 @@ impl Open {
             page: None,
             reading: false,
             view: View::File,
+            plain: false,
+            guest: None,
             unfolded: false,
             touched: None,
             returning: None,
@@ -178,8 +190,9 @@ impl Open {
         self.text.renew(landing);
     }
 
-    fn pick(&mut self, path: Option<PathBuf>) {
+    pub(super) fn pick(&mut self, path: Option<PathBuf>) {
         self.lost = None;
+        self.guest = None;
         self.file = path;
         if let Some(back) = self.returning.as_mut().filter(|_| self.at != At::Together) {
             back.strayed = true;
@@ -192,11 +205,37 @@ impl Open {
     }
 
     pub(super) fn shown(&self) -> View {
-        self.page.as_ref().map_or(self.view, |page| page.shown(self.view))
+        self.page.as_ref().map_or(self.view, |page| page.shown(self.view, self.plain))
+    }
+
+    pub(super) fn written(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| page.prose.is_some())
+    }
+
+    pub(super) fn choose(&mut self, view: View) {
+        if self.written() && matches!(view, View::File | View::Preview) {
+            self.plain = view == View::File;
+        }
+        self.view = if view == View::Preview { View::File } else { view };
+    }
+
+    pub(super) fn rest(&mut self) {
+        (self.view, self.plain) = (View::File, false);
+    }
+
+    pub(super) fn prose(&self) -> Option<&Prose> {
+        self.page.as_ref()?.prose(self.shown())
+    }
+
+    pub(super) fn current(&self) -> Option<&ChangedFile> {
+        match &self.guest {
+            Some(guest) => Some(&guest.file),
+            None => self.files().get(self.file_index()?),
+        }
     }
 
     pub(super) fn touches(&self) -> &[Touch] {
-        let Some(Ok(touched)) = &self.touched else { return &[] };
+        let Some(Ok(touched)) = self.touched.as_ref().filter(|_| self.guest.is_none()) else { return &[] };
         let files = self.resolved.iter().flat_map(|found| &found.net).map(|net| net.files.as_slice()).next().unwrap_or_default();
         let wanted = match &self.at {
             At::Together => self.file_index(),
@@ -337,7 +376,7 @@ impl State {
         Some(Laid {
             cells: text.frame.cells,
             number: text.frame.number,
-            rows: text.flow.rows(),
+            rows: text.rows(),
             marks: self.open.as_ref()?.marked(&self.look).len(),
         })
     }
@@ -350,7 +389,7 @@ impl State {
         let Some(open) = &self.open else { return false };
         match choice {
             Choice::Wrap | Choice::Numbers => open.lines().is_some(),
-            Choice::Marks => open.lines().is_some() && open.shown() == View::File,
+            Choice::Marks => open.prose().is_some() || (open.lines().is_some() && open.shown() == View::File),
             Choice::Whole => open.lines().is_some() && open.shown() == View::Diff,
             Choice::Body => self.message_drawn(),
             Choice::Column => !self.quiet,
@@ -395,6 +434,26 @@ impl State {
 
     pub(crate) fn settled(&self) -> bool {
         self.open.as_ref().is_some_and(|open| !open.resolving && !open.paging && !open.reading)
+    }
+
+    pub(crate) fn prose_there(&self) -> bool {
+        self.open.as_ref().is_some_and(Open::written)
+    }
+
+    pub(crate) fn reading_view(&self) -> View {
+        match &self.open {
+            Some(open) if open.written() && !open.plain => View::Preview,
+            _ => View::File,
+        }
+    }
+
+    pub(super) fn turned(&mut self) -> u64 {
+        self.page_ticket += 1;
+        self.page_ticket
+    }
+
+    pub(super) fn still(&self, ticket: u64) -> bool {
+        self.page_ticket == ticket
     }
 
     fn close(&mut self) -> Option<Open> {
@@ -616,6 +675,14 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 open.text.aim(Landing::Top);
             }
         }
+        Action::Follow(to) => follow::follow(tab, &to, cx),
+        Action::NextLink(forward) => {
+            if let Some(open) = tab.ui.reader.open.as_mut() {
+                follow::next_link(open, forward);
+            }
+        }
+        Action::CopySection(piece) => follow::copy_section(tab, piece, cx),
+        Action::Return => follow::home(tab, cx),
         Action::Back => back(tab, window, cx),
         Action::Close => close(tab, window, cx),
     }
@@ -637,6 +704,10 @@ fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
         }
     } else if diff_select::current(&tab.ui).is_some() {
         diff_select::dispatch(tab, diff_select::Action::Clear, window, cx);
+    } else if tab.ui.reader.open.as_mut().is_some_and(|open| open.prose().is_some() && open.text.link.take().is_some()) {
+        view::focus(&tab.ui, window);
+    } else if tab.ui.reader.open.as_ref().is_some_and(|open| open.guest.is_some()) {
+        follow::home(tab, cx);
     } else if tab.ui.reader.quiet {
         tab.ui.reader.quiet = false;
     } else {
@@ -685,8 +756,9 @@ fn depart(reader: &mut State) {
     let kept = steer::kept(reader);
     let Some(open) = reader.open.as_mut().filter(|open| open.at == At::Together) else { return };
     if let Some(path) = open.file.clone() {
+        let (view, plain, kept) = open.guest.as_ref().map_or((open.view, open.plain, kept), Guest::left);
         let landing = open.page.is_some().then_some(kept);
-        open.returning = Some(Return { path, view: open.shown(), landing, strayed: false });
+        open.returning = Some(Return { path, view, plain, landing, strayed: false });
     }
 }
 
@@ -911,6 +983,7 @@ fn turn(tab: &mut Tab, at: At, cx: &mut Context<Tab>) {
         open.commit = None;
         open.leaf = None;
         open.lost = None;
+        open.guest = None;
         open.page = None;
         open.file_scroll = UniformListScrollHandle::new();
     }
@@ -988,7 +1061,7 @@ fn arrive(open: &mut Open) -> Option<Landing> {
         return None;
     }
     open.file = Some(back.path);
-    open.view = back.view;
+    (open.view, open.plain) = (back.view, back.plain);
     back.landing
 }
 
@@ -1004,6 +1077,9 @@ fn followed(files: &[ChangedFile], wanted: &Path) -> Option<usize> {
 fn show(tab: &mut Tab, leaf: Leaf, landing: Landing, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let refreshed = open.leaf.is_some();
+    if let Some(guest) = open.guest.take_if(|guest| leaf.files.iter().any(|file| file.path == guest.file.path)) {
+        open.file = Some(guest.file.path);
+    }
     let was = open.file_index();
     let before = open.file.take();
     let found = before.as_ref().and_then(|path| followed(&leaf.files, path));
@@ -1020,7 +1096,7 @@ fn show(tab: &mut Tab, leaf: Leaf, landing: Landing, cx: &mut Context<Tab>) {
     fetch(tab, landing, before.is_none(), cx);
 }
 
-fn read(tab: &mut Tab, landing: Landing, cx: &mut Context<Tab>) {
+pub(super) fn read(tab: &mut Tab, landing: Landing, cx: &mut Context<Tab>) {
     fetch(tab, landing, false, cx);
 }
 
@@ -1047,8 +1123,8 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
     let Some(open) = state.open.as_mut() else { return };
     open.reading = false;
     let at = open.file_index();
-    let chosen = at.and_then(|index| open.files().get(index)).cloned();
-    let (Some(leaf), Some(index), Some(file)) = (open.leaf.as_ref(), at, chosen) else {
+    let (guest, chosen) = (open.guest.is_some(), open.current().cloned());
+    let (Some(leaf), Some(file)) = (open.leaf.as_ref(), chosen) else {
         open.clear(landing);
         return;
     };
@@ -1061,7 +1137,7 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
         }
         return;
     }
-    let wanted = if hunting { leaf.files[index..].to_vec() } else { vec![file.clone()] };
+    let wanted = if hunting && !guest { leaf.files[at.unwrap_or(0)..].to_vec() } else { vec![file.clone()] };
     if !open.page.as_ref().is_some_and(|page| page.file.path == file.path) {
         open.page = None;
     }
@@ -1078,7 +1154,7 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
             let mut page = first_readable(&local, &change, &wanted, whole)?;
             let last = net.iter().position(|file| file.path == page.file.path).and_then(|index| touched.get(index)?.last());
             page.latest = last.and_then(|touch| Some((touch.oid.clone(), local.message(&touch.oid).ok()?)));
-            let plain = if colour { page.colour() } else { Vec::new() };
+            let plain = if colour { page.colour() } else { Plain::default() };
             Some((page, plain))
         },
         move |tab, read, cx| {
@@ -1088,7 +1164,7 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
             let State { open, message: words, .. } = &mut tab.ui.reader;
             let (Some(open), Some((page, plain))) = (open.as_mut(), read) else { return };
             open.reading = false;
-            if open.file.as_ref() != Some(&page.file.path) {
+            if !guest && open.file.as_ref() != Some(&page.file.path) {
                 open.file = Some(page.file.path.clone());
                 if let Some(index) = open.file_index() {
                     open.file_scroll.scroll_to_item(index, ScrollStrategy::Center);
@@ -1097,8 +1173,14 @@ fn fetch(tab: &mut Tab, landing: Landing, hunting: bool, cx: &mut Context<Tab>) 
             if let Some((_, message)) = &page.latest {
                 speak(words, message, cx);
             }
+            let named = page.file.path.display().to_string();
             open.text.renew(landing);
             open.page = Some(page);
+            let unnamed = follow::unnamed(open, landing);
+            if unnamed {
+                let notice = Notice::new(Tone::Info, "The heading this link leads to is not in this file", named);
+                tab.ui.notices.show(notice);
+            }
             paint(tab, plain, cx);
             cx.notify();
         },
@@ -1109,7 +1191,7 @@ fn failed(open: &Open) -> bool {
     open.page.as_ref().is_some_and(|page| page.text.is_err() || page.diff.is_err())
 }
 
-fn paint(tab: &mut Tab, plain: Vec<(View, Vec<syntax::Request>)>, cx: &mut Context<Tab>) {
+fn paint(tab: &mut Tab, plain: Plain, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     open.brush = Brush::default();
     let stop = open.brush.0.clone();
@@ -1121,15 +1203,20 @@ fn paint(tab: &mut Tab, plain: Vec<(View, Vec<syntax::Request>)>, cx: &mut Conte
             let stop = stop.clone();
             move || {
                 let local = Local::of(&repo);
-                let coloured = plain.into_iter().map(|(view, wanted)| (view, syntax::colour(local.repository(), &wanted, &stop).rows));
-                coloured.collect::<Vec<_>>()
+                let coloured = plain.docs.into_iter().map(|(view, wanted)| (view, syntax::colour(local.repository(), &wanted, &stop).rows));
+                let coloured: Vec<_> = coloured.collect();
+                let fences = plain.fences.into_iter().filter_map(|fence| Some((fence.unit, syntax::colour_fence(&fence.language, &fence.text, &stop)?)));
+                (coloured, fences.collect::<HashMap<_, _>>())
             }
         },
-        move |tab, coloured, cx| {
+        move |tab, (coloured, fences), cx| {
             if tab.epoch != epoch || stop.load(Ordering::Relaxed) || !tab.ui.syntax.on {
                 return;
             }
             let Some(page) = tab.ui.reader.open.as_mut().and_then(|open| open.page.as_mut()) else { return };
+            if let Some(prose) = page.prose.as_mut() {
+                prose.colours = fences;
+            }
             for (view, rows) in coloured {
                 for (held, doc) in page.docs() {
                     if held == view {
@@ -1150,6 +1237,9 @@ pub(crate) fn recolour(tab: &mut Tab, cx: &mut Context<Tab>) {
         paint(tab, plain, cx);
     } else {
         page.docs().for_each(|(_, doc)| syntax::clear(doc));
+        if let Some(prose) = page.prose.as_mut() {
+            prose.colours.clear();
+        }
     }
 }
 
@@ -1209,6 +1299,10 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
         (Key::Left | Key::Right, _) if !listing => {
             dispatch(tab, Action::NextFile(action == Key::Right), window, cx);
             return;
+        }
+        (Key::Choose, List::Text) if follow::chosen_link(open).is_some() => {
+            let to = follow::chosen_link(open).unwrap_or_default();
+            return dispatch(tab, Action::Follow(to), window, cx);
         }
         (Key::Left, List::Text) => open.list = List::Files,
         (Key::Left, _) if !one => open.list = List::Commits,

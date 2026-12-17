@@ -1,6 +1,8 @@
 use super::{
     Change, Local, Message, Problem,
     local::Found,
+    markdown,
+    pieces::{Fence, Prose},
     places::{self, Place},
 };
 use crate::{
@@ -17,12 +19,15 @@ use std::path::Path;
 
 const POINTER_LIMIT: u64 = 1024;
 const KEPT_APART: &str = "Git keeps only a pointer to this file. Reading here never downloads the file itself.";
+pub(crate) const UNCHANGED: &str = "Unchanged";
+const AS_IT_WAS: &str = "These changes leave this file as it was.";
 const UNMARKED: &str = "The diff of this file is larger than 1 MiB, so only the changes in its first part are marked.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum View {
     #[default]
     File,
+    Preview,
     Diff,
     Picture,
 }
@@ -46,6 +51,18 @@ impl Sheet {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Plain {
+    pub(crate) docs: Vec<(View, Vec<syntax::Request>)>,
+    pub(crate) fences: Vec<Fence>,
+}
+
+impl Plain {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.docs.is_empty() && self.fences.is_empty()
+    }
+}
+
 pub(crate) struct Page {
     pub(crate) change: Change,
     pub(crate) file: ChangedFile,
@@ -54,6 +71,7 @@ pub(crate) struct Page {
     pub(crate) text: Result<Sheet, Problem>,
     pub(crate) diff: Result<Sheet, Problem>,
     pub(crate) picture: Option<image_diff::Request>,
+    pub(crate) prose: Option<Prose>,
     pub(crate) changes: Vec<Place>,
     pub(crate) beyond: usize,
     pub(crate) latest: Option<(String, Message)>,
@@ -65,12 +83,18 @@ impl Page {
         let diff = document(local, change, file, whole);
         let changes = diff.as_ref().map(places::changes).unwrap_or_default();
         let mut kind = None;
-        let mut text = result(local, change, file, diff.as_ref().ok(), &ends, &mut kind);
+        let (mut text, prose) = match result(local, change, file, diff.as_ref().ok(), &ends, &mut kind) {
+            Ok((sheet, prose)) => (Ok(sheet), prose),
+            Err(problem) => (Err(problem), None),
+        };
         if let (Ok(text), Err(problem)) = (&mut text, &diff) {
             text.warnings.push(format!("The changes are not marked. {}", problem.text()));
         }
         let mut picture = None;
         let diff = diff.map(|doc| {
+            if file.status == UNCHANGED {
+                return Sheet::saying(AS_IT_WAS);
+            }
             let request = image_diff::wanted(&doc, &ends, &local.repository().root);
             let (image, drawn) = request.map_or((None, None), |request| if request.binary { (Some(request), None) } else { (None, Some(request)) });
             picture = drawn;
@@ -78,22 +102,31 @@ impl Page {
         });
         let past = |text: &Sheet| changes.iter().filter(|change| places::beyond(&text.doc, **change)).count();
         let beyond = text.as_ref().map_or(0, past);
-        Self { change: change.clone(), file: file.clone(), whole, kind, text, diff, picture, changes, beyond, latest: None }
+        Self { change: change.clone(), file: file.clone(), whole, kind, text, diff, picture, prose, changes, beyond, latest: None }
     }
 
     pub(crate) fn sheet(&self, view: View) -> Result<&Sheet, &Problem> {
         match view {
             View::Diff => self.diff.as_ref(),
-            View::File | View::Picture => self.text.as_ref(),
+            View::File | View::Preview | View::Picture => self.text.as_ref(),
         }
     }
 
-    pub(crate) fn hidden(&self, view: View) -> usize {
-        if view == View::File { self.beyond } else { 0 }
+    pub(crate) fn prose(&self, view: View) -> Option<&Prose> {
+        self.prose.as_ref().filter(|_| view == View::Preview)
     }
 
-    pub(crate) fn shown(&self, wanted: View) -> View {
-        if wanted == View::Picture && self.picture.is_none() { View::File } else { wanted }
+    pub(crate) fn hidden(&self, view: View) -> usize {
+        if matches!(view, View::File | View::Preview) { self.beyond } else { 0 }
+    }
+
+    pub(crate) fn shown(&self, wanted: View, plain: bool) -> View {
+        match wanted {
+            View::Diff => View::Diff,
+            View::Picture if self.picture.is_some() => View::Picture,
+            _ if self.prose.is_some() && !plain => View::Preview,
+            _ => View::File,
+        }
     }
 
     pub(crate) fn image(&self, view: View) -> Option<&image_diff::Request> {
@@ -112,12 +145,13 @@ impl Page {
         sheets.into_iter().filter_map(|(view, sheet)| Some((view, &mut sheet.as_mut().ok()?.doc)))
     }
 
-    pub(super) fn colour(&mut self) -> Vec<(View, Vec<syntax::Request>)> {
-        let rest = self.docs().map(|(view, doc)| {
+    pub(super) fn colour(&mut self) -> Plain {
+        let docs = self.docs().map(|(view, doc)| {
             let wanted = syntax::requests(doc, None);
             (view, syntax::from_cache(doc, wanted))
         });
-        rest.filter(|(_, wanted)| !wanted.is_empty()).collect()
+        let docs = docs.filter(|(_, wanted)| !wanted.is_empty()).collect();
+        Plain { docs, fences: self.prose.as_ref().map(|prose| prose.fences.clone()).unwrap_or_default() }
     }
 }
 
@@ -217,7 +251,7 @@ fn result(
     diff: Option<&DiffDoc>,
     ends: &Selection,
     kind: &mut Option<&'static str>,
-) -> Result<Sheet, Problem> {
+) -> Result<(Sheet, Option<Prose>), Problem> {
     let before = file.status == "Deleted";
     let found = local.file(if before { &change.from } else { &change.to }, &file.path)?;
     let earlier = || {
@@ -227,18 +261,19 @@ fn result(
     let contents = match found {
         Found::Module(id) => {
             *kind = Some("Submodule");
-            return Ok(Sheet::saying(submodule(&id, earlier().as_ref(), before)));
+            return Ok((Sheet::saying(submodule(&id, earlier().as_ref(), before)), None));
         }
         Found::Link(target) => {
             *kind = Some("Symbolic link");
-            return Ok(Sheet::saying(link(&target, earlier().as_ref(), before)));
+            return Ok((Sheet::saying(link(&target, earlier().as_ref(), before)), None));
         }
         Found::File { contents, .. } => contents,
     };
     if let Some(text) = pointer(diff, &contents) {
         *kind = Some("Git LFS");
-        return Ok(Sheet::saying(text));
+        return Ok((Sheet::saying(text), None));
     }
+    let written = markdown::written_in(&file.path).then(|| contents.bytes.clone());
     let nothing = DiffDoc::default();
     let version = if before { Version::Before } else { Version::Changed };
     let origin = Origin::Stored(contents.blob.clone().unwrap_or_default());
@@ -268,5 +303,15 @@ fn result(
         PatchState::Empty(_) => Some(if before { diff_doc::EMPTY_DELETED } else { diff_doc::EMPTY_FILE }.to_owned()),
         _ => None,
     };
-    Ok(Sheet { doc, said, warnings, partial, image })
+    let readable = said.is_none() && image.is_none() && !doc.lines.is_empty();
+    let prose = written.filter(|_| readable).map(|bytes| previewed(&bytes, &doc));
+    Ok((Sheet { doc, said, warnings, partial, image }, prose.filter(|prose| !prose.pieces.is_empty())))
+}
+
+fn previewed(bytes: &[u8], doc: &DiffDoc) -> Prose {
+    let shown = doc.file.as_deref();
+    let end = bytes.iter().rposition(|&byte| byte == b'\n').filter(|_| shown.is_some_and(|shown| shown.cut));
+    let source = String::from_utf8_lossy(&bytes[..end.map_or(bytes.len(), |end| end + 1)]);
+    let marks: Vec<_> = (0..doc.lines.len()).map(|row| shown.and_then(|shown| shown.mark(row))).collect();
+    Prose::compose(&markdown::read(&source), &source, &marks)
 }

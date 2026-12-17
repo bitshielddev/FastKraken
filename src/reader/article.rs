@@ -1,0 +1,164 @@
+use std::{collections::HashMap, ops::Range, sync::Arc};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Anchor {
+    print: u64,
+    nth: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Style {
+    pub(crate) strong: bool,
+    pub(crate) slanted: bool,
+    pub(crate) struck: bool,
+    pub(crate) code: bool,
+    pub(crate) raw: bool,
+    pub(crate) picture: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Link {
+    pub(crate) range: Range<usize>,
+    pub(crate) to: String,
+    pub(crate) picture: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Words {
+    pub(crate) text: Arc<str>,
+    pub(crate) styles: Vec<(Range<usize>, Style)>,
+    pub(crate) links: Vec<Link>,
+}
+
+impl Words {
+    pub(crate) fn plain(text: &str) -> Self {
+        Self { text: text.into(), ..Self::default() }
+    }
+
+    pub(super) fn pictured(&self) -> bool {
+        matches!(self.links.as_slice(), [link] if link.picture && link.range == (0..self.text.len()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Note {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl Note {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Tip => "Tip",
+            Self::Important => "Important",
+            Self::Warning => "Warning",
+            Self::Caution => "Caution",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Align {
+    #[default]
+    Left,
+    Centre,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Item {
+    pub(crate) done: Option<bool>,
+    pub(crate) lines: Range<u32>,
+    pub(crate) blocks: Vec<Block>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) lines: Range<u32>,
+    pub(crate) cells: Vec<Words>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Heading { level: u8, words: Words },
+    Paragraph(Words),
+    List { first: Option<u64>, loose: bool, items: Vec<Item> },
+    Quote { note: Option<Note>, blocks: Vec<Block> },
+    Code { language: Option<String>, from: u32, text: Arc<str> },
+    Table { aligned: Vec<Align>, rows: Vec<Row> },
+    Picture(Words),
+    Source(Arc<str>),
+    Rule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub(crate) anchor: Anchor,
+    pub(crate) lines: Range<u32>,
+    pub(crate) kind: Kind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Article {
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) cut: bool,
+}
+
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub(crate) fn print(text: &str) -> u64 {
+    mixed(SEED, text.as_bytes())
+}
+
+fn mixed(print: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(print, |print, byte| (print ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+impl Block {
+    pub(crate) fn new(lines: Range<u32>, kind: Kind) -> Self {
+        Self { anchor: Anchor::default(), lines, kind }
+    }
+
+    fn settle(&mut self, seen: &mut HashMap<u64, u32>) -> u64 {
+        let within = |print: u64, blocks: &mut [Block], seen: &mut HashMap<u64, u32>| {
+            blocks.iter_mut().fold(print, |print, block| mixed(print, &block.settle(seen).to_le_bytes()))
+        };
+        let print = match &mut self.kind {
+            Kind::Heading { level, words } => mixed(mixed(SEED, &[1, *level]), words.text.as_bytes()),
+            Kind::Paragraph(words) => mixed(mixed(SEED, &[2]), words.text.as_bytes()),
+            Kind::List { items, .. } => items.iter_mut().fold(mixed(SEED, &[3]), |print, item| within(print, &mut item.blocks, seen)),
+            Kind::Quote { blocks, .. } => within(mixed(SEED, &[4]), blocks, seen),
+            Kind::Code { text, .. } => mixed(mixed(SEED, &[5]), text.as_bytes()),
+            Kind::Table { rows, .. } => {
+                let cells = rows.iter().flat_map(|row| &row.cells);
+                cells.fold(mixed(SEED, &[6]), |print, cell| mixed(mixed(print, cell.text.as_bytes()), &[0]))
+            }
+            Kind::Picture(words) => mixed(mixed(SEED, &[7]), words.text.as_bytes()),
+            Kind::Source(text) => mixed(mixed(SEED, &[8]), text.as_bytes()),
+            Kind::Rule => mixed(SEED, &[9]),
+        };
+        let nth = seen.entry(print).or_default();
+        self.anchor = Anchor { print, nth: *nth };
+        *nth += 1;
+        print
+    }
+}
+
+impl Article {
+    pub(crate) fn new(mut blocks: Vec<Block>, cut: bool) -> Self {
+        let mut seen = HashMap::new();
+        for block in &mut blocks {
+            block.settle(&mut seen);
+        }
+        Self { blocks, cut }
+    }
+}
+
+pub(crate) fn slug(heading: &str) -> String {
+    let kept = heading.trim().chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+    kept.flat_map(char::to_lowercase).map(|c| if c == ' ' { '-' } else { c }).collect()
+}

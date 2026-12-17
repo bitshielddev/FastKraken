@@ -14,6 +14,7 @@ use crate::theme::{pitch, px, unzoomed, whole_px};
 use std::{cell::Cell, ops::Range, path::PathBuf, rc::Rc, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
+const ONE_BLOCK: &str = "Click a paragraph, heading or cell first to select all of it";
 const SCROLL_STEP: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub(crate) enum Column {
     Old,
     New,
     Reader,
+    Prose,
     Resolver(Pane),
 }
 
@@ -31,7 +33,7 @@ impl Column {
             Self::Unified | Self::Reader => kind.is_code(),
             Self::Old => matches!(kind, Kind::Context | Kind::Deleted),
             Self::New => matches!(kind, Kind::Context | Kind::Added),
-            Self::Resolver(_) => false,
+            Self::Prose | Self::Resolver(_) => false,
         }
     }
 
@@ -41,7 +43,7 @@ impl Column {
 
     fn index(self) -> usize {
         match self {
-            Self::Unified | Self::Resolver(Pane::Diff) => 0,
+            Self::Unified | Self::Prose | Self::Resolver(Pane::Diff) => 0,
             Self::Old => 1,
             Self::New => 2,
             Self::Resolver(Pane::Current) => 3,
@@ -57,7 +59,7 @@ impl Column {
     }
 
     fn apart(self) -> bool {
-        self.resolver() || self == Self::Reader
+        self.resolver() || matches!(self, Self::Reader | Self::Prose)
     }
 
     pub(crate) fn split(old: bool) -> Self {
@@ -162,7 +164,8 @@ fn resolving(ui: &Ui) -> bool {
 fn present(ui: &Ui, column: Column) -> bool {
     match column {
         Column::Resolver(_) => resolving(ui),
-        Column::Reader => crate::reader::text_shown(ui),
+        Column::Reader => crate::reader::showing(ui) && crate::reader::lines(ui).is_some(),
+        Column::Prose => crate::reader::showing(ui) && crate::reader::prose(ui).is_some(),
         _ => showing(ui),
     }
 }
@@ -171,7 +174,7 @@ fn held(ui: &Ui) -> Option<&Chosen> {
     let chosen = ui.text.chosen.as_ref()?;
     let same = match chosen.column {
         Column::Resolver(pane) => ui.merge.text_key(pane) == Some(chosen.fingerprint),
-        Column::Reader => crate::reader::text_key(ui) == Some(chosen.fingerprint),
+        Column::Reader | Column::Prose => crate::reader::text_key(ui) == Some(chosen.fingerprint),
         column => column.shown(ui.shown_mode()) && chosen.selection.is_some() && ui.selection == chosen.selection,
     };
     (same && present(ui, chosen.column)).then_some(chosen)
@@ -199,6 +202,10 @@ pub(crate) trait Lines {
     fn code_at(&self, column: Column, row: usize) -> Option<&str>;
     fn holds(&self, column: Column, row: usize) -> bool;
     fn rows(&self, column: Column) -> usize;
+
+    fn lined(&self, _: Column, _: usize) -> bool {
+        false
+    }
 }
 
 impl Lines for DiffDoc {
@@ -240,6 +247,7 @@ impl Lines for Ui {
         match column {
             Column::Resolver(_) => self.merge.code_at(column, row),
             Column::Reader => crate::reader::lines(self)?.code_at(column, row),
+            Column::Prose => crate::reader::code_at(self, row),
             _ => self.diff.code_at(column, row),
         }
     }
@@ -248,6 +256,7 @@ impl Lines for Ui {
         match column {
             Column::Resolver(_) => self.merge.holds(column, row),
             Column::Reader => crate::reader::lines(self).is_some_and(|doc| doc.holds(column, row)),
+            Column::Prose => crate::reader::code_at(self, row).is_some(),
             _ => self.diff.holds(column, row),
         }
     }
@@ -256,8 +265,13 @@ impl Lines for Ui {
         match column {
             Column::Resolver(_) => self.merge.rows(column),
             Column::Reader => crate::reader::lines(self).map_or(0, |doc| doc.rows(column)),
+            Column::Prose => crate::reader::units(self),
             _ => self.diff.rows(column),
         }
+    }
+
+    fn lined(&self, column: Column, row: usize) -> bool {
+        column == Column::Prose && crate::reader::verbatim(self, row)
     }
 }
 
@@ -323,6 +337,7 @@ fn unit_at(doc: &impl Lines, column: Column, spot: Spot, unit: Unit) -> (Spot, S
             let range = word(code, spot.at);
             (Spot { row, at: range.start }, Spot { row, at: range.end })
         }
+        Unit::Line if doc.lined(column, row) => line_within(code, spot),
         Unit::Line => (Spot { row, at: 0 }, Spot { row, at: code.len() }),
     }
 }
@@ -362,13 +377,24 @@ fn fingerprint(ui: &Ui, selection: &Selection) -> u64 {
     }
 }
 
+fn whole(ui: &Ui, unit: usize) -> (Spot, Spot) {
+    (Spot { row: unit, at: 0 }, Spot { row: unit, at: ui.code_at(Column::Prose, unit).map_or(0, str::len) })
+}
+
+fn line_within(code: &str, spot: Spot) -> (Spot, Spot) {
+    let at = boundary(code, spot.at);
+    let start = code[..at].rfind('\n').map_or(0, |before| before + 1);
+    let end = code[at..].find('\n').map_or(code.len(), |after| at + after);
+    (Spot { row: spot.row, at: start }, Spot { row: spot.row, at: end })
+}
+
 fn choose(ui: &mut Ui, column: Column, anchor: Spot, head: Spot) {
     let (selection, fingerprint) = match column {
         Column::Resolver(pane) => {
             let Some(key) = ui.merge.text_key(pane) else { return };
             (None, key)
         }
-        Column::Reader => {
+        Column::Reader | Column::Prose => {
             let Some(key) = crate::reader::text_key(ui) else { return };
             (None, key)
         }
@@ -480,6 +506,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: 
             }
             let unit = Unit::of(clicks);
             let kept = held(&tab.ui).filter(|chosen| chosen.column == column).map(|chosen| chosen.anchor);
+            let kept = kept.filter(|anchor| column != Column::Prose || anchor.row == spot.row);
             let (anchor, head, origin) = match kept {
                 Some(anchor) if extend && unit == Unit::Character => {
                     let (at, _) = unit_at(&tab.ui, column, spot, unit);
@@ -515,6 +542,21 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, _window: &mut Window, cx: 
         Action::Clear => {
             tab.ui.text.chosen = None;
             tab.ui.text.drag = None;
+            cx.notify();
+        }
+        Action::SelectAll if present(&tab.ui, Column::Prose) => {
+            let block = held(&tab.ui).filter(|chosen| chosen.column == Column::Prose).map(|chosen| chosen.anchor.row);
+            match block {
+                Some(unit) => {
+                    let (start, end) = whole(&tab.ui, unit);
+                    tab.ui.text.drag = None;
+                    choose(&mut tab.ui, Column::Prose, start, end);
+                }
+                None => {
+                    let about = "Copy section copies everything under a heading. Source can select the whole file.";
+                    tab.ui.notices.show(Notice::new(Tone::Info, ONE_BLOCK, about));
+                }
+            }
             cx.notify();
         }
         Action::SelectAll => {
@@ -588,6 +630,15 @@ fn step(tab: &mut Tab, cx: &mut Context<Tab>) -> bool {
         }
         tab.ui.text.ticking = false;
         return false;
+    }
+    if column == Column::Prose {
+        let unit = drag.origin.0.row;
+        if let Some(spot) = crate::reader::rolled(ui, unit, edge) {
+            let (anchor, head) = dragged(ui, column, drag, spot);
+            choose(&mut tab.ui, column, anchor, head);
+            cx.notify();
+        }
+        return true;
     }
     let Some(visual) = scrolled(&track(ui, column), edge) else { return true };
     let Some((row, part)) = place(ui, column, visual) else { return true };
@@ -743,6 +794,11 @@ pub(crate) fn moved<T: Desk>(app: &mut T, event: &MouseMoveEvent, window: &mut W
         return;
     }
     let Some(column) = ui.text.chosen.as_ref().map(|chosen| chosen.column) else { return };
+    if column == Column::Prose {
+        let Some(unit) = ui.text.drag.map(|drag| drag.origin.0.row) else { return };
+        let Some((spot, edge)) = crate::reader::dragged(ui, window, event.position, unit) else { return };
+        return app.dispatch(view::Action::Text(Action::DragTo { spot, edge }), window, cx);
+    }
     let Some((visual, edge)) = pointed(&track(ui, column), event.position.y) else { return };
     let Some((row, part)) = place(ui, column, visual) else { return };
     let at = hit(ui, window, row, part, column, event.position.x, Unit::Character);

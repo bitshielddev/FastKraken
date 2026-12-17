@@ -2,7 +2,8 @@ use super::{
     Action, Choice, Empty,
     flow::Flow,
     look::Look,
-    page::{Page, View},
+    page::{Page, UNCHANGED, View},
+    prose,
     screen::{ALL, centred, sentence},
     state::{At, Open, subject},
     steer::{ABOUT, BAR, END, REST, SIDE},
@@ -20,7 +21,7 @@ use crate::{
     view::{self, Desk, Ui},
 };
 use crate::theme::px;
-use gpui::{AnyElement, Animation, AnimationExt, Context, Div, FontWeight, Stateful, div, prelude::*, rgb};
+use gpui::{AnyElement, Animation, AnimationExt, Context, Div, FontWeight, Stateful, Window, div, prelude::*, rgb};
 use std::{ops::Range, time::Duration};
 
 const SPARE: usize = 12;
@@ -238,9 +239,17 @@ fn switch<T: Desk>(open: &Open, page: &Page, stuck: bool, cx: &mut Context<T>) -
     let segment = |name, label, view, tip: &'static str, cx: &mut Context<T>| {
         kit::segment(id(name), label, None, shown == view, view::Action::Reader(Action::Show(view)), cx).tooltip(kit::tip(tip))
     };
-    let file = if page.file.status == "Deleted" { "Before" } else { "File" };
-    let tip = if page.file.status == "Deleted" { "The file before it was deleted (V)" } else { "The file as it is after these changes (V)" };
+    let (written, deleted) = (page.prose.is_some(), page.file.status == "Deleted");
+    let file = if written { "Source" } else if deleted { "Before" } else { "File" };
+    let tip = match (written, deleted) {
+        (true, true) => "The text as it was written before it was deleted (P)",
+        (true, false) => "The text as it is written after these changes (P)",
+        (false, true) => "The file before it was deleted (V)",
+        (false, false) => "The file as it is after these changes (V)",
+    };
+    let laid = if deleted { "The document before it was deleted (P)" } else { "The document laid out for reading (P)" };
     kit::segmented()
+        .when(written, |d| d.child(segment("reader-preview", "Preview", View::Preview, laid, cx)))
         .child(segment("reader-file", file, View::File, tip, cx))
         .when(page.picture.is_some(), |d| d.child(segment("reader-picture", "Picture", View::Picture, "The picture this file draws", cx)))
         .child(segment("reader-diff", "Diff", View::Diff, "Only what changed, old beside new (V)", cx))
@@ -281,8 +290,8 @@ fn about<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) ->
 }
 
 fn bar<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> Option<Stateful<Div>> {
-    let index = open.file_index()?;
-    let file = open.files().get(index)?;
+    let file = open.current()?;
+    let home = open.file.as_ref().filter(|_| open.guest.is_some()).map(|path| path.display().to_string());
     let path = file.path.to_string_lossy().into_owned();
     let clipped = kit::Clipped::default();
     let told = (stuck || quiet).then(|| about(open, stuck, quiet, cx));
@@ -292,7 +301,10 @@ fn bar<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> O
         .flex()
         .items_center()
         .gap_2()
-        .child(div().w(px(open.text.frame.gutter - 8.)).flex().flex_shrink_0().justify_end().pr(px(2.)).child(kit::badge(file.status)))
+        .child(div().w(px(open.text.frame.gutter - 8.)).flex().flex_shrink_0().justify_end().pr(px(2.)).map(|d| match file.status {
+            UNCHANGED => d.child(kit::icon("file").text_color(rgb(palette().text_3))),
+            status => d.child(kit::badge(status)),
+        }))
         .child(
             div()
                 .id(("reader-path", usize::from(stuck)))
@@ -312,9 +324,18 @@ fn bar<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> O
                 _ => "Changed kind",
             }))
         })
+        .when(home.is_some(), |d| d.child(kit::muted("Not changed here").flex_shrink_0().whitespace_nowrap()))
         .children(open.page.as_ref().and_then(|page| page.kind).map(|kind| kit::chip(kit::Chip::Plain, kind)))
         .when(open.partial(), |d| d.child(kit::chip(kit::Chip::Plain, "First 1 MiB only")))
         .child(kit::grow())
+        .children(home.map(|path| {
+            kit::btn(("reader-home", usize::from(stuck)), "Back")
+                .small()
+                .ghost()
+                .icon("chevron-left")
+                .tip(format!("Back to {path} (Esc)"))
+                .on(view::Action::Reader(Action::Return), cx)
+        }))
         .children(open.page.as_ref().map(|page| switch(open, page, stuck, cx)));
     Some(
         div()
@@ -451,6 +472,11 @@ fn past<T: Desk>(count: usize, id: &'static str, cx: &Context<T>) -> Div {
 fn rest<T: Desk>(open: &Open, cx: &Context<T>) -> Div {
     let hidden = open.hidden();
     let name = if open.shown() == View::Diff { "diff" } else { "file" };
+    let long = !open.partial();
+    let said = match long {
+        true => "This document is too long to lay out whole. The rest of it is in Source.".to_owned(),
+        false => format!("The {name} goes on from here. Only its first 1 MiB is shown."),
+    };
     div()
         .h(px(REST))
         .flex_shrink_0()
@@ -459,7 +485,8 @@ fn rest<T: Desk>(open: &Open, cx: &Context<T>) -> Div {
         .pt(px(14.))
         .flex()
         .flex_col()
-        .child(remark(format!("The {name} goes on from here. Only its first 1 MiB is shown.")))
+        .child(remark(said))
+        .when(long, |d| d.child(div().pl(px(20.)).flex().child(kit::link("reader-rest-source", "Show the source", view::Action::Reader(Action::Show(View::File)), cx))))
         .when(hidden > 0, |d| d.child(past(hidden, "reader-rest-diff", cx)))
 }
 
@@ -515,7 +542,7 @@ fn nothing_left<T: Desk>(open: &Open, cx: &Context<T>) -> Div {
     ])
 }
 
-fn body<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
+fn body<T: Desk>(ui: &Ui, open: &Open, window: &Window, cx: &mut Context<T>) -> Div {
     if let Some(text) = open.unread() {
         return again(open, text, cx);
     }
@@ -529,6 +556,10 @@ fn body<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
         let text = code(ui, open, doc, cx);
         return div().flex().flex_col().child(text.flex_shrink_0()).when(open.partial(), |d| d.child(rest(open, cx)));
     }
+    if let Some(prose) = open.prose() {
+        let text = prose::body(ui, open, prose, window, cx);
+        return div().flex().flex_col().child(text.flex_shrink_0()).when(open.goes_on(), |d| d.child(rest(open, cx)));
+    }
     let held = ui.images.reader.as_ref().filter(|held| page.image(open.shown()) == Some(&held.request));
     if page.image(open.shown()).is_some() {
         return div().h(px(PICTURE)).flex().children(held.map(crate::image_diff::view));
@@ -541,7 +572,7 @@ fn marks(open: &Open, look: &Look) -> Vec<Mark> {
     open.marked(look).into_iter().map(|at| Mark { at, color: palette().modified }).collect()
 }
 
-pub(super) fn render<T: Desk>(app: &T, open: &Open, cx: &mut Context<T>) -> Div {
+pub(super) fn render<T: Desk>(app: &T, open: &Open, window: &Window, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let (quiet, text) = (ui.reader.quiet, &open.text);
     let warnings = open.page.as_ref().and_then(|page| page.sheet(open.shown()).ok()).map(|sheet| sheet.warnings.clone()).unwrap_or_default();
@@ -572,7 +603,7 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, cx: &mut Context<T>) -> Div 
         .flatten();
     let (measured, pending, desk) = (text.head.clone(), text.landing.is_some(), cx.entity().downgrade());
     let (wheel, press) = (text.steered.clone(), text.steered.clone());
-    let body = body(ui, open, cx);
+    let body = body(ui, open, window, cx);
     let pan = (!ui.reader.look.wrap && open.lines().is_some()).then(|| kit::scrollbar("reader-sideways", &text.pan).within(&text.scroll).horizontal());
     div()
         .flex_1()

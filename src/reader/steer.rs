@@ -1,8 +1,12 @@
 use super::{
+    article::Anchor,
     flow::{self, Flow},
+    galley::Galley,
     look::Look,
     page::{Page, View},
-    places::{self, Place},
+    pieces::{Prose, Role},
+    places::{self, Place, Side},
+    prose::{self, Press},
     state::{Open, State},
 };
 use crate::{
@@ -13,7 +17,7 @@ use crate::{
     theme::{px, unzoomed, whole_px},
     view::{self, Ui},
 };
-use gpui::{Pixels, ScrollHandle, Window, point};
+use gpui::{Pixels, Point, ScrollHandle, Window, point};
 use std::{
     cell::Cell,
     ops::Range,
@@ -42,6 +46,8 @@ pub(super) enum Landing {
     Change(usize),
     Place { place: Place, y: f32 },
     Row { row: usize, at: usize },
+    Heading(u64),
+    Block { anchor: Anchor, into: u32, place: Place, y: f32 },
     Back { top: f32, spot: Option<Spot> },
 }
 
@@ -101,6 +107,12 @@ pub(super) struct Reading {
     pub(super) stops: Vec<usize>,
     pub(super) landing: Option<Landing>,
     pub(super) sight: flow::View,
+    pub(super) galley: Galley,
+    pub(super) origin: Rc<Cell<Point<Pixels>>>,
+    pub(super) link: Option<(usize, usize)>,
+    pace: f32,
+    rows: usize,
+    stacked: Option<u64>,
     serial: u64,
     laid: Option<Laid>,
     jumped: Option<usize>,
@@ -113,6 +125,7 @@ impl Reading {
         self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.jumped = None;
         self.crossed = None;
+        self.link = None;
         self.pan = ScrollHandle::new();
         self.aim(landing);
     }
@@ -123,16 +136,20 @@ impl Reading {
         self.landing = Some(landing);
     }
 
-    fn top(&self) -> f32 {
+    pub(super) fn top(&self) -> f32 {
         -f32::from(self.scroll.offset().y)
     }
 
-    fn set_top(&self, top: f32) {
+    pub(super) fn set_top(&self, top: f32) {
         self.scroll.set_offset(point(Pixels::ZERO, Pixels::from(-top)));
     }
 
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
     pub(super) fn seen(&self) -> Range<usize> {
-        self.sight.seen(self.flow.rows())
+        self.sight.seen(self.rows)
     }
 
     pub(super) fn change(&self) -> Option<usize> {
@@ -143,7 +160,7 @@ impl Reading {
         flow::step(&self.stops, self.change(), &self.seen(), forward)
     }
 
-    fn land(&mut self, doc: Option<&DiffDoc>, landing: Landing) -> f32 {
+    fn land(&mut self, doc: Option<&DiffDoc>, named: Option<u32>, landing: Landing) -> f32 {
         let sight = self.sight;
         let placed = |visual: Option<usize>, y: f32| visual.map_or(0., |visual| sight.placed(visual, y));
         match landing {
@@ -161,17 +178,113 @@ impl Reading {
                 self.jumped = Some(index);
                 self.stops.get(index).map_or(0., |&stop| sight.centred(stop))
             }
-            Landing::Place { place, y } => {
+            Landing::Place { place, y } | Landing::Block { place, y, .. } => {
                 let row = doc.and_then(|doc| places::row_of(doc, place));
                 placed(row.and_then(|row| self.flow.first(row)), y)
             }
+            Landing::Heading(_) => {
+                let place = named.map(|line| Place { side: Side::New, line, beside: line });
+                let row = doc.zip(place).and_then(|(doc, place)| places::row_of(doc, place));
+                placed(row.and_then(|row| self.flow.first(row)), under_bar())
+            }
         }
     }
+
+    fn alight(&mut self, cast: &Cast, landing: Landing) -> f32 {
+        let (sight, prose) = (self.sight, cast.prose);
+        let line_of = |place: Place| places::row_of(cast.doc, place).map(|row| row as u32 + 1);
+        let changed = |index: usize| cast.changes.get(index).and_then(|change| places::start_of(cast.doc, *change)).map(|row| row as u32 + 1);
+        let mut reach = |line: Option<u32>| {
+            let piece = prose.piece_at(line?)?;
+            self.galley.around(prose, piece, sight.height, &cast.press);
+            self.galley.line_y(prose, line?).map(|y| y as usize)
+        };
+        match landing {
+            Landing::Top => 0.,
+            Landing::Back { top, .. } => top,
+            Landing::First => {
+                let y = reach(changed(0));
+                self.jumped = y.map(|_| 0);
+                y.map_or(0., |y| sight.centred(y))
+            }
+            Landing::Change(index) => {
+                let y = reach(changed(index));
+                self.jumped = Some(index);
+                y.map_or(0., |y| sight.centred(y))
+            }
+            Landing::Place { place, y } => reach(line_of(place)).map_or(0., |line| sight.placed(line, y)),
+            Landing::Block { anchor, into, place, y } => {
+                let held = prose.anchored(anchor).map(|piece| prose.pieces[piece].lines.start + into);
+                reach(held.or_else(|| line_of(place))).map_or(0., |line| sight.placed(line, y))
+            }
+            Landing::Heading(print) => {
+                let line = prose.named(print).map(|piece| prose.pieces[piece].lines.start);
+                reach(line).map_or(0., |line| sight.placed(line, under_bar()))
+            }
+            Landing::Row { row, at } => {
+                self.jumped = None;
+                let Some(unit) = prose.units.get(row) else { return 0. };
+                self.galley.around(prose, unit.piece, sight.height, &cast.press);
+                self.galley.place(prose, row, at).map_or(0., |(y, _)| sight.centred(y as usize))
+            }
+        }
+    }
+
+    fn cast(&mut self, cast: &Cast, scale: super::galley::Scale, reading: bool) -> Option<f32> {
+        let y = self.top() - self.sight.head;
+        let resized = self.galley.holds(self.serial) && self.galley.scale() != scale;
+        let held = (resized && reading).then(|| {
+            let piece = self.galley.at(y);
+            (piece, (y - self.galley.top(piece)) / self.galley.tall(piece).max(1.))
+        });
+        self.galley.renew(cast.prose, self.serial, scale);
+        if let (true, Some(Landing::Back { spot: Some((place, y)), .. })) = (resized, self.landing) {
+            self.landing = Some(Landing::Place { place, y });
+        }
+        let (piece, part) = held?;
+        self.galley.around(cast.prose, piece, self.sight.height.max(1.), &cast.press);
+        Some(self.galley.top(piece) + part * self.galley.tall(piece))
+    }
+
+    fn spread(&mut self, cast: &Cast, top: f32, ended: bool) -> f32 {
+        let (sight, before) = (self.sight, self.galley.height());
+        let over = |galley: &mut Galley, top: f32| top + galley.show(cast.prose, top - sight.head - prose::SPARE, sight.height + prose::SPARE * 2., &cast.press);
+        let mut now = over(&mut self.galley, top);
+        let mut whole = before;
+        while ended && self.galley.height() != whole {
+            whole = self.galley.height();
+            now = (sight.head + whole + cast.after - sight.height).max(0.);
+            over(&mut self.galley, now);
+        }
+        if self.stacked != Some(self.galley.turns()) {
+            let lines = cast.changes.iter().filter_map(|change| places::start_of(cast.doc, *change));
+            self.stops.clear();
+            for row in lines {
+                let y = self.galley.line_y(cast.prose, row as u32 + 1).unwrap_or(0.) as usize;
+                self.stops.push(y.max(self.stops.last().copied().unwrap_or(0)));
+            }
+            self.stacked = Some(self.galley.turns());
+        }
+        self.rows = self.galley.height() as usize;
+        now
+    }
+}
+
+struct Cast<'a> {
+    prose: &'a Prose,
+    press: Press<'a>,
+    doc: &'a DiffDoc,
+    changes: &'a [Place],
+    after: f32,
+}
+
+fn under_bar() -> f32 {
+    f32::from(px(BAR + ABOUT + 8.))
 }
 
 fn doc(page: &Page, view: View) -> Option<&DiffDoc> {
     let sheet = page.sheet(view).ok()?;
-    (view != View::Picture && sheet.said.is_none() && sheet.image.is_none() && !sheet.doc.lines.is_empty()).then_some(&sheet.doc)
+    (matches!(view, View::File | View::Diff) && sheet.said.is_none() && sheet.image.is_none() && !sheet.doc.lines.is_empty()).then_some(&sheet.doc)
 }
 
 impl Open {
@@ -180,16 +293,24 @@ impl Open {
     }
 
     pub(super) fn partial(&self) -> bool {
-        self.lines().is_some() && self.page.as_ref().and_then(|page| page.sheet(self.shown()).ok()).is_some_and(|sheet| sheet.partial)
+        let written = self.lines().is_some() || self.prose().is_some();
+        written && self.page.as_ref().and_then(|page| page.sheet(self.shown()).ok()).is_some_and(|sheet| sheet.partial)
+    }
+
+    pub(super) fn goes_on(&self) -> bool {
+        self.partial() || self.prose().is_some_and(|prose| prose.cut)
+    }
+
+    fn after(&self) -> f32 {
+        f32::from(px(END + if self.goes_on() { REST } else { 0. }))
     }
 
     pub(super) fn marked(&self, look: &Look) -> Vec<f32> {
-        if !look.marks && self.shown() == View::File {
+        if !look.marks && self.shown() != View::Diff {
             return Vec::new();
         }
         let sight = self.text.sight;
-        let rest = if self.partial() { REST } else { 0. };
-        let whole = (sight.head + self.text.flow.rows() as f32 * sight.line + f32::from(px(END + rest))).max(1.);
+        let whole = (sight.head + self.text.rows() as f32 * sight.line + self.after()).max(1.);
         let gap = crate::diff_options::MARK_GAP * whole / sight.line.max(1.);
         flow::spaced(&self.text.stops, gap).into_iter().map(|stop| (sight.head + stop as f32 * sight.line) / whole).collect()
     }
@@ -215,16 +336,22 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     if open.text.frame.docked {
         *contents = false;
     }
-    let shown = open.shown();
+    let (shown, after) = (open.shown(), open.after());
     let Open { page, text, .. } = open;
     let doc = page.as_ref().and_then(|page| doc(page, shown));
-    let line = f32::from(whole_px(face.line()));
+    let cast = page.as_ref().and_then(|page| {
+        let scale = prose::scale(look, &face, &text.frame, MARGIN);
+        let cast = Cast { prose: page.prose(shown)?, press: Press::new(window, &face, scale), doc: &page.text.as_ref().ok()?.doc, changes: &page.changes, after };
+        Some((cast, scale))
+    });
+    text.pace = f32::from(if cast.is_some() { px(look.body().line) } else { whole_px(face.line()) });
+    let line = if cast.is_some() { 1. } else { text.pace };
     let before = text.sight;
     let drawn = f32::from(text.scroll.bounds().size.height);
     let height = if drawn > 0. { drawn } else { f32::from(size.height - px(crate::theme::TOOLBAR * 2.)) };
     let head = text.head.get();
     let mut top = text.top();
-    let laid = Laid { serial: text.serial, view: shown, written: doc.is_some(), cells: text.frame.cells, tab: face.tab, line };
+    let laid = Laid { serial: text.serial, view: shown, written: doc.is_some() || cast.is_some(), cells: text.frame.cells, tab: face.tab, line };
     let reading = top > before.head && before.line > 0.;
     let stuck = before.line > 0. && top > before.head - f32::from(px(BAR));
     let mut anchor = None;
@@ -243,12 +370,19 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
         let changes = page.as_ref().map_or(&[][..], |page| page.changes.as_slice());
         let rows = doc.map(|doc| changes.iter().filter_map(|change| places::start_of(doc, *change)).collect::<Vec<_>>());
         text.stops = rows.unwrap_or_default().into_iter().filter_map(|row| text.flow.first(row)).collect();
+        text.rows = text.flow.rows();
+        text.stacked = None;
         text.laid = Some(laid);
     }
+    let same = text.sight.line == line;
+    let moved = cast.as_ref().and_then(|(cast, scale)| text.cast(cast, *scale, same && reading));
     text.sight = flow::View { top, head, line, height };
     let shift = head - before.head;
     if let Some((row, offset, rest)) = anchor {
         top = head + (text.flow.visual(row, offset).unwrap_or(0) as f32 + rest) * line;
+        text.set_top(top);
+    } else if let Some(y) = moved {
+        top = head + y;
         text.set_top(top);
     } else if shift != 0. && stuck {
         top = (top + shift).max(0.);
@@ -259,7 +393,17 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     }
     if let Some(landing) = text.landing {
         let landed = top;
-        top = text.land(doc, landing);
+        top = match (&cast, landing) {
+            (Some((cast, _)), landing) => text.alight(cast, landing),
+            (None, landing) => {
+                let named = |print| {
+                    let prose = page.as_ref()?.prose.as_ref()?;
+                    Some(prose.pieces[prose.named(print)?].lines.start)
+                };
+                let named = if let Landing::Heading(print) = landing { named(print) } else { None };
+                text.land(doc, named, landing)
+            }
+        };
         text.set_top(top);
         if page.is_none() {
             text.landing = None;
@@ -271,15 +415,37 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
             }
         }
     }
+    if let Some((cast, _)) = &cast {
+        let most = f32::from(text.scroll.max_offset().height);
+        let ended = text.landing.is_none() && top > 0. && most > 0. && top >= most - 1. && head == before.head;
+        let now = text.spread(cast, top, ended);
+        if now != top {
+            top = now;
+            text.set_top(top);
+        }
+    }
     text.drawn = page.is_some();
     text.sight.top = top;
 }
 
 pub(super) fn spot(reader: &State) -> Option<Spot> {
     let open = reader.open.as_ref()?;
-    let (text, doc) = (&open.text, open.lines()?);
+    let (text, prose) = (&open.text, open.prose());
+    let doc = match prose {
+        Some(_) => &open.page.as_ref()?.text.as_ref().ok()?.doc,
+        None => open.lines()?,
+    };
+    let start = |piece: usize| Some(prose?.pieces.get(piece)?.lines.start as usize - 1);
     match text.landing {
-        Some(Landing::Place { place, y }) => return Some((place, y)),
+        Some(Landing::Place { place, y } | Landing::Block { place, y, .. }) => return Some((place, y)),
+        Some(Landing::Heading(print)) => {
+            let piece = open.page.as_ref()?.prose.as_ref()?.named(print)?;
+            let line = open.page.as_ref()?.prose.as_ref()?.pieces[piece].lines.start;
+            return Some((Place { side: Side::New, line, beside: line }, under_bar()));
+        }
+        Some(Landing::Row { row, .. }) if prose.is_some() => {
+            return Some((places::place_of(doc, start(prose?.units.get(row)?.piece)?)?, text.sight.height / 2.));
+        }
         Some(Landing::Back { spot, .. }) => return spot,
         Some(Landing::Row { row, .. }) => return Some((places::place_of(doc, row)?, text.sight.height / 2.)),
         Some(Landing::Top) => return None,
@@ -290,7 +456,10 @@ pub(super) fn spot(reader: &State) -> Option<Spot> {
         return None;
     }
     let sight = flow::View { top: text.top(), ..text.sight };
-    let seen = sight.seen(text.flow.rows());
+    let seen = sight.seen(text.rows());
+    if let Some(prose) = prose {
+        return passage(open, prose, doc, &seen, &sight);
+    }
     let jumped = text.jumped.and_then(|index| text.stops.get(index)).filter(|stop| seen.contains(stop));
     let within = text.stops.iter().find(|stop| seen.contains(stop));
     let visual = *jumped.or(within).unwrap_or(&(seen.start + seen.len() * 2 / 5));
@@ -298,11 +467,32 @@ pub(super) fn spot(reader: &State) -> Option<Spot> {
     Some((places::place_of(doc, row)?, sight.y(text.flow.first(row)?)))
 }
 
+fn passage(open: &Open, prose: &Prose, doc: &DiffDoc, seen: &Range<usize>, sight: &flow::View) -> Option<Spot> {
+    let (text, page) = (&open.text, open.page.as_ref()?);
+    let jumped = text.jumped.filter(|&index| text.stops.get(index).is_some_and(|stop| seen.contains(stop)));
+    let within = text.stops.partition_point(|stop| *stop < seen.start);
+    let within = Some(within).filter(|&index| text.stops.get(index).is_some_and(|stop| seen.contains(stop)));
+    if let Some(index) = jumped.or(within) {
+        return Some((*page.changes.get(index)?, sight.y(text.stops[index])));
+    }
+    let line = text.galley.line_at(prose, (seen.start + seen.len() * 2 / 5) as f32)?;
+    let y = text.galley.line_y(prose, line)?;
+    Some((places::place_of(doc, line as usize - 1)?, sight.y(y as usize)))
+}
+
+fn anchored(open: &Open, spot: Spot) -> Option<Landing> {
+    let (prose, (place, y)) = (open.prose()?, spot);
+    let line = places::row_of(&open.page.as_ref()?.text.as_ref().ok()?.doc, place)? as u32 + 1;
+    let piece = &prose.pieces[prose.piece_at(line)?];
+    Some(Landing::Block { anchor: piece.anchor, into: line.saturating_sub(piece.lines.start), place, y })
+}
+
 pub(super) fn kept(reader: &State) -> Landing {
     let Some(text) = reader.open.as_ref().map(|open| &open.text) else { return Landing::Top };
+    let anchored = |spot| anchored(reader.open.as_ref()?, spot);
     match (text.landing, spot(reader)) {
         (Some(landing), _) => landing,
-        (None, Some((place, y))) => Landing::Place { place, y },
+        (None, Some((place, y))) => anchored((place, y)).unwrap_or(Landing::Place { place, y }),
         (None, None) => Landing::Back { top: text.top(), spot: None },
     }
 }
@@ -311,10 +501,11 @@ pub(super) fn cross(ui: &mut Ui, view: View) {
     let spot = spot(&ui.reader);
     let Some(open) = ui.reader.open.as_mut() else { return };
     let from = open.shown();
+    open.choose(view);
+    let view = open.shown();
     if from == view {
         return;
     }
-    open.view = view;
     let text = &mut open.text;
     let top = text.top();
     text.pan = ScrollHandle::new();
@@ -327,7 +518,7 @@ pub(super) fn cross(ui: &mut Ui, view: View) {
         crossed.from == view && if text.landing.is_some() { crossed.landed.is_nan() } else { (crossed.landed - top).abs() < 1. }
     });
     text.aim(match (text.landing, back, spot) {
-        (Some(landing @ (Landing::First | Landing::Change(_))), ..) => landing,
+        (Some(landing @ (Landing::First | Landing::Change(_) | Landing::Heading(_) | Landing::Block { .. })), ..) => landing,
         (_, Some(crossed), _) => Landing::Back { top: crossed.top, spot },
         (_, _, Some((place, y))) => Landing::Place { place, y },
         (_, _, None) => Landing::Top,
@@ -362,12 +553,18 @@ pub(super) fn scroll(open: &mut Open, action: Key) {
     let (top, sight) = (text.top(), text.sight);
     let most = f32::from(text.scroll.max_offset().height);
     let wanted = match action {
-        Key::Step(by) => top + by as f32 * STEP * sight.line,
-        Key::Page(by) => top + by as f32 * (sight.height - f32::from(px(BAR + ABOUT)) - sight.line).max(sight.line),
+        Key::Step(by) => top + by as f32 * STEP * text.pace,
+        Key::Page(by) => top + by as f32 * (sight.height - f32::from(px(BAR + ABOUT)) - text.pace).max(text.pace),
         Key::Home | Key::First => 0.,
         _ => most,
     };
     text.set_top(wanted.clamp(0., most));
+}
+
+pub(crate) fn scroll_to(ui: &Ui, part: f32) {
+    if let Some(text) = ui.reader.open.as_ref().map(|open| &open.text) {
+        text.set_top(part * f32::from(text.scroll.max_offset().height));
+    }
 }
 
 pub(crate) fn image(ui: &Ui) -> Option<crate::image_diff::Request> {
@@ -376,7 +573,23 @@ pub(crate) fn image(ui: &Ui) -> Option<crate::image_diff::Request> {
 }
 
 pub(crate) fn text_shown(ui: &Ui) -> bool {
-    super::showing(ui) && lines(ui).is_some()
+    super::showing(ui) && (lines(ui).is_some() || prose(ui).is_some())
+}
+
+pub(crate) fn prose(ui: &Ui) -> Option<&Prose> {
+    ui.reader.open.as_ref()?.prose()
+}
+
+pub(crate) fn code_at(ui: &Ui, unit: usize) -> Option<&str> {
+    prose(ui)?.text(unit)
+}
+
+pub(crate) fn verbatim(ui: &Ui, unit: usize) -> bool {
+    prose(ui).and_then(|prose| prose.units.get(unit)).is_some_and(|unit| matches!(unit.role, Role::Code | Role::Raw))
+}
+
+pub(crate) fn units(ui: &Ui) -> usize {
+    prose(ui).map_or(0, |prose| prose.units.len())
 }
 
 pub(crate) fn lines(ui: &Ui) -> Option<&DiffDoc> {
@@ -385,8 +598,11 @@ pub(crate) fn lines(ui: &Ui) -> Option<&DiffDoc> {
 
 pub(crate) fn text_key(ui: &Ui) -> Option<u64> {
     let open = ui.reader.open.as_ref()?;
-    open.lines()?;
-    Some(open.text.serial * 2 + u64::from(open.shown() == View::Diff))
+    let view = match open.prose() {
+        Some(_) => 2,
+        None => open.lines().map(|_| u64::from(open.shown() == View::Diff))?,
+    };
+    Some(open.text.serial * 3 + view)
 }
 
 pub(crate) fn line_at(ui: &Ui, visual: usize) -> Option<(usize, usize)> {
@@ -404,15 +620,33 @@ pub(crate) fn hang(ui: &Ui, row: usize, part: usize) -> Pixels {
     ui.reader.open.as_ref().map_or(Pixels::ZERO, |open| px(open.text.flow.hang(row, part) as f32 * open.text.frame.cell))
 }
 
-pub(crate) fn in_view(ui: &Ui, row: usize, at: usize) -> bool {
-    let Some(text) = ui.reader.open.as_ref().map(|open| &open.text) else { return false };
+pub(super) fn reading_piece(open: &Open) -> usize {
+    let text = &open.text;
+    text.galley.at((text.top() - text.sight.head).max(0.) + if text.top() > text.sight.head { under_bar() } else { 0. })
+}
+
+pub(super) fn seen_at(open: &Open, row: usize, at: usize) -> bool {
+    let text = &open.text;
     let sight = flow::View { top: text.top(), ..text.sight };
+    if let Some(prose) = open.prose() {
+        let placed = text.galley.place(prose, row, at).map(|(y, line)| (sight.head + y - sight.top, line));
+        return placed.is_some_and(|(y, line)| y >= f32::from(px(BAR + ABOUT)) && y + line <= sight.height);
+    }
     let y = text.flow.visual(row, at).map(|visual| sight.y(visual));
     y.is_some_and(|y| y >= f32::from(px(BAR + ABOUT)) && y + sight.line <= sight.height)
 }
 
+pub(crate) fn in_view(ui: &Ui, row: usize, at: usize) -> bool {
+    ui.reader.open.as_ref().is_some_and(|open| seen_at(open, row, at))
+}
+
 pub(crate) fn from_view(ui: &Ui, row: usize, at: usize) -> bool {
-    let Some(text) = ui.reader.open.as_ref().map(|open| &open.text) else { return false };
+    let Some((open, text)) = ui.reader.open.as_ref().map(|open| (open, &open.text)) else { return false };
+    if let Some(prose) = open.prose() {
+        let top = prose.units.get(row).map(|unit| text.galley.top(unit.piece));
+        let y = text.galley.place(prose, row, at).map(|(y, _)| y).or(top);
+        return y.is_some_and(|y| y as usize >= text.seen().start);
+    }
     text.flow.visual(row, at).is_some_and(|visual| visual >= text.seen().start)
 }
 

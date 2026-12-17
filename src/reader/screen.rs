@@ -72,7 +72,7 @@ impl Open {
         let path = page.file.path.display();
         Some(match self.shown() {
             View::Diff => format!("Could not show the diff of {path}. {}", problem.text()),
-            View::File | View::Picture => format!("Could not show {path}. {}", problem.text()),
+            View::File | View::Preview | View::Picture => format!("Could not show {path}. {}", problem.text()),
         })
     }
 
@@ -324,7 +324,7 @@ fn nothing<T: Desk>(open: &Open, found: &Resolved, cx: &Context<T>) -> Div {
     ])
 }
 
-pub(crate) fn render<T: Desk>(app: &T, _: &mut Window, cx: &mut Context<T>) -> Div {
+pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let shell = div().flex_1().min_h_0().min_w_0().flex().flex_col().overflow_hidden();
     let Some(open) = ui.reader.open.as_ref() else { return shell };
@@ -350,7 +350,7 @@ pub(crate) fn render<T: Desk>(app: &T, _: &mut Window, cx: &mut Context<T>) -> D
                 .relative()
                 .flex()
                 .when(docked, |d| d.child(lists(open, cx).border_r_1().border_color(rgb(palette().line))))
-                .child(sheet::render(app, open, cx))
+                .child(sheet::render(app, open, window, cx))
                 .when(ui.reader.contents && !docked && !quiet, |d| d.child(contents(open, cx))),
         )
         .when(!quiet, |d| d.child(sheet::foot(open, cx)))

@@ -163,6 +163,12 @@ pub(crate) fn diff_hits(doc: &DiffDoc, query: &str) -> Vec<Hit> {
         .collect()
 }
 
+fn prose_hits(ui: &Ui, query: &str) -> Vec<Hit> {
+    let case = sensitive(query);
+    let texts = (0..crate::reader::units(ui)).filter_map(|row| Some((row, crate::reader::code_at(ui, row)?)));
+    texts.flat_map(|(row, text)| occurrences(text, query, case).into_iter().map(move |range| Hit { pane: Pane::Diff, row, range })).collect()
+}
+
 pub(crate) fn resolver_hits(merge: &crate::merge::State, query: &str) -> Vec<Hit> {
     let case = sensitive(query);
     let mut hits = Vec::new();
@@ -233,7 +239,10 @@ fn compute(ui: &mut Ui) {
     ui.find.hits = match ui.find.surface {
         Some(Surface::Diff) if !query.is_empty() => diff_hits(&ui.diff, &query),
         Some(Surface::Resolver) if !query.is_empty() => resolver_hits(&ui.merge, &query),
-        Some(Surface::Reader) if !query.is_empty() => crate::reader::lines(ui).map_or_else(Vec::new, |doc| diff_hits(doc, &query)),
+        Some(Surface::Reader) if !query.is_empty() => match crate::reader::lines(ui) {
+            Some(doc) => diff_hits(doc, &query),
+            None => prose_hits(ui, &query),
+        },
         _ => Vec::new(),
     };
     ui.find.seen = key(ui);

@@ -531,6 +531,31 @@ pub(crate) fn colour_lines(path: &Path, text: &str, cancel: &AtomicBool) -> Opti
     Some(coloured.lines.into_iter().map(|line| line.spans).collect())
 }
 
+fn spoken(language: &str) -> &str {
+    match language {
+        "typescript" | "javascript" => "js",
+        "shell" | "console" | "shell-session" | "terminal" | "zsh" | "sh" => "bash",
+        "golang" => "go",
+        "jsonc" | "json5" => "json",
+        "yml" => "yaml",
+        "c++" | "cc" => "cpp",
+        "csharp" => "cs",
+        "objective-c" | "objc" => "m",
+        other => alias(other),
+    }
+}
+
+pub(crate) fn colour_fence(language: &str, text: &str, cancel: &AtomicBool) -> Option<Vec<Spans>> {
+    if text.len() as u64 > FILE_LIMIT {
+        return None;
+    }
+    let set = grammars();
+    let language = language.to_ascii_lowercase();
+    let syntax = set.find_syntax_by_token(spoken(&language)).or_else(|| set.find_syntax_by_token(&language))?;
+    let coloured = colour_text(set, syntax, text, u32::MAX, cancel)?;
+    Some(coloured.lines.into_iter().map(|line| line.spans).collect())
+}
+
 pub(crate) fn working_root(repo: &Repository, selection: &Selection) -> Option<PathBuf> {
     matches!(selection, Selection::File { staged: false, .. } | Selection::Compare { to: crate::compare::Rev::WorkingTree, .. })
         .then(|| repo.root.clone())
