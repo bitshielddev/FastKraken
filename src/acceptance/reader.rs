@@ -20,7 +20,7 @@ const LOCALLY: &str = "Read changes locally";
 const PICKED: &str = "Read selected commits";
 
 #[derive(Debug, PartialEq, Eq)]
-struct Kept {
+pub(super) struct Kept {
     index: Vec<u8>,
     files: Vec<Vec<u8>>,
     status: String,
@@ -30,7 +30,7 @@ struct Kept {
 }
 
 #[derive(Debug)]
-struct Seen {
+pub(super) struct Seen {
     title: String,
     commits: Vec<String>,
     files: Vec<String>,
@@ -40,7 +40,7 @@ struct Seen {
     words: (String, String),
 }
 
-fn kept(atlas: &Atlas) -> Result<Kept> {
+pub(super) fn kept(atlas: &Atlas) -> Result<Kept> {
     let read = |path: &str| fs::read(atlas.root.join(path));
     Ok(Kept {
         index: read(".git/index")?,
@@ -59,7 +59,7 @@ fn utf8(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| "A fixture path is not UTF-8".into())
 }
 
-fn lines(atlas: &Atlas, args: &[&str]) -> Result<Vec<String>> {
+pub(super) fn lines(atlas: &Atlas, args: &[&str]) -> Result<Vec<String>> {
     Ok(atlas.git(args)?.lines().map(str::to_owned).collect())
 }
 
@@ -71,11 +71,11 @@ fn changed(atlas: &Atlas, from: &str, to: &str) -> Result<Vec<String>> {
     lines(atlas, &["diff-tree", "-r", "--name-only", "--find-renames", from, to])
 }
 
-fn local(name: &str) -> Target {
+pub(super) fn local(name: &str) -> Target {
     Target::Branch(name.into())
 }
 
-fn same<T: std::fmt::Debug + PartialEq>(what: &str, found: &T, wanted: &T) -> Result<()> {
+pub(super) fn same<T: std::fmt::Debug + PartialEq>(what: &str, found: &T, wanted: &T) -> Result<()> {
     if found != wanted {
         return Err(format!("{what}: expected {wanted:?}, got {found:?}").into());
     }
@@ -88,10 +88,11 @@ impl Replay<'_> {
         self.read_the_commits_picked(dir).await?;
         self.read_merges_moves_and_missing_objects(dir).await?;
         self.read_with_the_keyboard(dir).await?;
-        self.read_while_the_branch_moves(dir).await
+        self.read_while_the_branch_moves(dir).await?;
+        self.read_documents(dir).await
     }
 
-    async fn atlas(&mut self, dir: &Path, name: &str, remote: Remote) -> Result<Atlas> {
+    pub(super) async fn atlas(&mut self, dir: &Path, name: &str, remote: Remote) -> Result<Atlas> {
         let atlas = Self::sheet(dir, name, remote)?;
         self.open_atlas(&atlas).await?;
         Ok(atlas)
@@ -115,7 +116,7 @@ impl Replay<'_> {
         .await
     }
 
-    async fn tip_listed(&mut self, name: &str, oid: &str) -> Result<()> {
+    pub(super) async fn tip_listed(&mut self, name: &str, oid: &str) -> Result<()> {
         self.action(Action::Refresh)?;
         let (target, wanted) = (local(name), oid.to_owned());
         self.until("the new tip listed", move |tab| {
@@ -124,7 +125,7 @@ impl Replay<'_> {
         .await
     }
 
-    async fn seen(&mut self, description: &str) -> Result<Seen> {
+    pub(super) async fn seen(&mut self, description: &str) -> Result<Seen> {
         self.until(description, |tab| crate::reader::showing(&tab.ui) && tab.ui.reader.settled()).await?;
         let seen = self.tab.read_with(self.cx, |tab, cx| {
             let reader = &tab.ui.reader;
@@ -141,11 +142,11 @@ impl Replay<'_> {
         seen.ok_or_else(|| format!("Reader closed before it showed {description}").into())
     }
 
-    fn read_action(&mut self, action: Read) -> Result<()> {
+    pub(super) fn read_action(&mut self, action: Read) -> Result<()> {
         self.action(Action::Reader(action))
     }
 
-    async fn read_closed(&mut self) -> Result<()> {
+    pub(super) async fn read_closed(&mut self) -> Result<()> {
         self.read_action(Read::Close)?;
         self.until("Reader closed", |tab| !tab.ui.reader.open()).await
     }
@@ -156,7 +157,7 @@ impl Replay<'_> {
         })?)
     }
 
-    fn page_text(&mut self) -> Result<String> {
+    pub(super) fn page_text(&mut self) -> Result<String> {
         let text = self.tab.read_with(self.cx, |tab, _| {
             let doc = tab.ui.reader.doc()?;
             Some(doc.lines.iter().map(|line| doc.code(line).to_owned() + "\n").collect())
@@ -164,11 +165,11 @@ impl Replay<'_> {
         text.ok_or_else(|| "Reader shows no file".into())
     }
 
-    fn chosen_file(&mut self) -> Result<Option<String>> {
+    pub(super) fn chosen_file(&mut self) -> Result<Option<String>> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.file().map(|path| path.to_string_lossy().into_owned()))?)
     }
 
-    fn take_notice(&mut self, title: &str, label: &str) -> Result<()> {
+    pub(super) fn take_notice(&mut self, title: &str, label: &str) -> Result<()> {
         let taken = self.tab.read_with(self.cx, |tab, _| {
             let notice = tab.ui.notices.items().iter().rev().find(|notice| notice.title == title)?;
             Some((notice.id, notice.actions.iter().position(|(shown, _)| shown.as_ref() == label)?))
@@ -177,7 +178,7 @@ impl Replay<'_> {
         self.action(Action::Notice(notice::Action::Take(id, index)))
     }
 
-    fn nothing_sent_since(&mut self, mark: u64, pages: usize) -> Result<()> {
+    pub(super) fn nothing_sent_since(&mut self, mark: u64, pages: usize) -> Result<()> {
         let sent: Vec<String> = crate::activity::entries()
             .into_iter()
             .filter(|entry| entry.id > mark)
@@ -815,20 +816,20 @@ impl Replay<'_> {
         Ok(())
     }
 
-    fn line_read(&mut self) -> Result<u32> {
+    pub(super) fn line_read(&mut self) -> Result<u32> {
         let spot = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?;
         Ok(spot.ok_or("Reader has no place in the file")?.0.line)
     }
 
-    fn steps(&mut self) -> Result<(Option<usize>, usize)> {
+    pub(super) fn steps(&mut self) -> Result<(Option<usize>, usize)> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.steps())?)
     }
 
-    fn top(&mut self) -> Result<(f32, f32)> {
+    pub(super) fn top(&mut self) -> Result<(f32, f32)> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.top())?)
     }
 
-    async fn landed(&mut self, what: &str) -> Result<()> {
+    pub(super) async fn landed(&mut self, what: &str) -> Result<()> {
         for _ in 0..4 {
             self.seen(what).await?;
         }
@@ -999,7 +1000,7 @@ impl Replay<'_> {
         self.tab.read_with(self.cx, |tab, _| tab.ui.reader.laid())?.ok_or_else(|| "Reader is not open".into())
     }
 
-    fn about(&mut self) -> Result<String> {
+    pub(super) fn about(&mut self) -> Result<String> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.about())?.unwrap_or_default())
     }
 
@@ -1078,7 +1079,7 @@ impl Replay<'_> {
         self.landed("all changes again").await
     }
 
-    fn found(&mut self) -> Result<(Option<String>, Option<usize>, bool)> {
+    pub(super) fn found(&mut self) -> Result<(Option<String>, Option<usize>, bool)> {
         Ok(self.tab.read_with(self.cx, |tab, _| {
             let hit = crate::find::shown(&tab.ui).and_then(|_| tab.ui.find.current());
             let seen = hit.is_some_and(|hit| crate::reader::in_view(&tab.ui, hit.row, hit.range.start));
@@ -1086,7 +1087,7 @@ impl Replay<'_> {
         })?)
     }
 
-    async fn look_for(&mut self, words: &'static str) -> Result<()> {
+    pub(super) async fn look_for(&mut self, words: &'static str) -> Result<()> {
         self.key("cmd-f")?;
         self.until("the find bar in Reader", |tab| crate::find::shown(&tab.ui) == Some(crate::find::Surface::Reader)).await?;
         self.tab.update(self.cx, |tab, _, cx| tab.ui.find.input.update(cx, |input, cx| input.set_text(words, cx)))?;

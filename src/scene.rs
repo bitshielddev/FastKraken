@@ -180,8 +180,12 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "readview" => Some(Action::Reader(Read::Show(match argument {
             "diff" => crate::reader::View::Diff,
             "picture" => crate::reader::View::Picture,
+            "preview" => crate::reader::View::Preview,
             _ => crate::reader::View::File,
         }))),
+        "readfollow" => Some(Action::Reader(Read::Follow(argument.to_owned()))),
+        "readlink" => Some(Action::Reader(Read::NextLink(argument != "back"))),
+        "readsection" => Some(Action::Reader(Read::CopySection(None))),
         "readnextfile" => Some(Action::Reader(Read::NextFile(true))),
         "readnextchange" => Some(Action::Reader(Read::NextChange(true))),
         "readlook" => Some(Action::Reader(Read::ToggleLook)),
@@ -598,6 +602,10 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
                     present(cx, by);
                     pause(cx, 150).await;
                 }
+                continue;
+            }
+            if part == "readtime" {
+                crate::perf::reading(handle, cx);
                 continue;
             }
             let _ = handle.update(cx, |tab, window, cx| step(tab, part, window, cx));

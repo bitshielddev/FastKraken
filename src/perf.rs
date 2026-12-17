@@ -193,6 +193,25 @@ pub fn schedule(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     });
 }
 
+pub fn reading(handle: crate::tabs::Front, cx: &mut gpui::AsyncApp) {
+    const STEPS: usize = 120;
+    let mut build = |part: f32| {
+        let _ = handle.update(cx, |tab, _, _| crate::reader::scroll_to(&tab.ui, part));
+        let start = Instant::now();
+        let _ = cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        ms(start.elapsed())
+    };
+    for metric in ["reader_first_scroll_scene_build", "reader_second_scroll_scene_build"] {
+        let mut builds: Vec<f64> = (0..=STEPS).map(|step| build(step as f32 / STEPS as f32)).collect();
+        let last = builds.len() - 1;
+        builds.sort_by(f64::total_cmp);
+        println!("{}", json!({"metric": metric, "median": builds[last / 2], "p95": builds[last * 95 / 100], "max": builds[last]}));
+    }
+}
+
 pub fn drive_offscreen(handle: crate::tabs::Front, cx: &App) {
     cx.spawn(async move |cx| {
         loop {
