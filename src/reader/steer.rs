@@ -8,6 +8,7 @@ use super::{
     page::{Page, View},
     pieces::{Marker, Prose, Role},
     places::{self, Place},
+    proposal::LEAVE,
     prose::{self, Press},
     state::{Open, State},
     trail::Mode,
@@ -360,8 +361,15 @@ fn doc(page: &Page, view: View) -> Option<&DiffDoc> {
     (matches!(view, View::File | View::Diff) && sheet.said.is_none() && sheet.image.is_none() && !sheet.doc.lines.is_empty()).then_some(&sheet.doc)
 }
 
-fn document<'a>(mode: Mode, page: Option<&'a Page>, chapters: &'a Chapters, shown: View) -> Option<(&'a Prose, Option<&'a DiffDoc>)> {
+fn document<'a>(
+    exact: Option<&'a Prose>,
+    mode: Mode,
+    page: Option<&'a Page>,
+    chapters: &'a Chapters,
+    shown: View,
+) -> Option<(&'a Prose, Option<&'a DiffDoc>)> {
     match mode {
+        _ if exact.is_some() => Some((exact?, None)),
         Mode::Files => page.and_then(|page| Some((page.prose(shown)?, Some(&page.text.as_ref().ok()?.doc)))),
         Mode::Chapters => chapters.held.as_ref().map(|chapter| (&chapter.prose, None)),
     }
@@ -373,12 +381,21 @@ fn place_at(doc: Option<&DiffDoc>, line: u32) -> Option<Place> {
 
 impl Open {
     pub(super) fn lines(&self) -> Option<&DiffDoc> {
+        self.beneath().filter(|_| self.proposing().is_none())
+    }
+
+    fn beneath(&self) -> Option<&DiffDoc> {
         doc(self.page.as_ref().filter(|_| self.mode == Mode::Files)?, self.shown())
     }
 
     pub(super) fn partial(&self) -> bool {
         let written = self.lines().is_some() || self.prose().is_some();
-        written && self.page.as_ref().and_then(|page| page.sheet(self.shown()).ok()).is_some_and(|sheet| sheet.partial)
+        written && self.proposing().is_none() && self.page.as_ref().and_then(|page| page.sheet(self.shown()).ok()).is_some_and(|sheet| sheet.partial)
+    }
+
+    fn document(&self) -> Option<(&Prose, Option<&DiffDoc>)> {
+        let exact = self.proposing().and_then(|proposal| proposal.exact.as_ref());
+        document(exact, self.mode, self.page.as_ref(), &self.chapters, self.shown())
     }
 
     pub(super) fn goes_on(&self) -> bool {
@@ -417,19 +434,24 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     let size = window.viewport_size();
     let lines = open.page.as_ref().map_or(0, lines_of);
     open.text.frame = match open.mode {
+        _ if open.proposing().is_some() => Frame::article(unzoomed(size.width), look, cell),
         Mode::Files => Frame::fitting(unzoomed(size.width), look, *quiet, cell, &face, lines),
         Mode::Chapters => Frame::article(unzoomed(size.width), look, cell),
     };
     if open.text.frame.docked {
         *contents = false;
     }
+    if open.proposing().is_some() && !open.exact() {
+        return;
+    }
     let (shown, after, waiting) = (open.shown(), open.after(), open.reading);
-    let Open { page, text, mode, chapters, .. } = open;
-    let page = page.as_ref().filter(|_| *mode == Mode::Files);
-    let there = page.is_some() || (*mode == Mode::Chapters && chapters.held.is_some());
+    let Open { page, text, mode, chapters, proposal, .. } = open;
+    let exact = proposal.as_ref().and_then(|proposal| proposal.exact.as_ref());
+    let page = page.as_ref().filter(|_| *mode == Mode::Files && exact.is_none());
+    let there = exact.is_some() || page.is_some() || (*mode == Mode::Chapters && chapters.held.is_some());
     let doc = page.and_then(|page| doc(page, shown));
     let changes = page.map_or(&[][..], |page| page.changes.as_slice());
-    let cast = document(*mode, page, chapters, shown).map(|(prose, doc)| {
+    let cast = document(exact, *mode, page, chapters, shown).map(|(prose, doc)| {
         let scale = prose::scale(look, &face, &text.frame, MARGIN);
         (Cast { prose, press: Press::new(window, &face, scale), doc, changes, after }, scale)
     });
@@ -515,10 +537,10 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
 pub(super) fn spot(reader: &State) -> Option<Spot> {
     let open = reader.open.as_ref()?;
     let text = &open.text;
-    let written = document(open.mode, open.page.as_ref(), &open.chapters, open.shown());
+    let written = open.document();
     let doc = match written {
         Some((_, doc)) => doc,
-        None => Some(open.lines()?),
+        None => Some(open.beneath()?),
     };
     let start = |piece: usize| Some(written?.0.pieces.get(piece)?.lines.start);
     let changed = |index: usize| Some((*open.page.as_ref()?.changes.get(index)?, (text.sight.height - text.sight.line).max(0.) / 2.));
@@ -567,10 +589,10 @@ fn passage(open: &Open, prose: &Prose, doc: Option<&DiffDoc>, seen: &Range<usize
 }
 
 fn anchored(open: &Open, (place, y): Spot) -> Landing {
-    let text = open.page.as_ref().filter(|_| open.mode == Mode::Files).and_then(|page| page.text.as_ref().ok()).map(|sheet| &sheet.doc);
+    let text = open.page.as_ref().filter(|_| open.mode == Mode::Files && !open.exact()).and_then(|page| page.text.as_ref().ok()).map(|sheet| &sheet.doc);
     let mark = text.map(|doc| Mark::of(doc, place)).unwrap_or_default();
     let block = || {
-        let (prose, doc) = document(open.mode, open.page.as_ref(), &open.chapters, open.shown())?;
+        let (prose, doc) = open.document()?;
         let line = doc.map_or(Some(place.line), |doc| places::row_of(doc, place).map(|row| row as u32 + 1))?;
         prose.anchor_at(line)
     };
@@ -637,6 +659,7 @@ pub(super) fn cross(ui: &mut Ui, view: View) {
 pub(crate) fn change_offered(ui: &Ui, forward: bool) -> Availability {
     let Some(open) = ui.reader.open.as_ref() else { return Availability::Hidden };
     let refused = match open.text.step(forward) {
+        _ if open.proposing().is_some() => Some(LEAVE),
         _ if open.mode == Mode::Chapters => Some("Changes are stepped through in Files"),
         Some(_) => None,
         None if open.text.stops.is_empty() => Some("No changes are marked in this file"),
@@ -677,7 +700,7 @@ pub(crate) fn scroll_to(ui: &Ui, part: f32) {
 }
 
 pub(crate) fn image(ui: &Ui) -> Option<crate::image_diff::Request> {
-    let open = ui.reader.open.as_ref().filter(|open| super::showing(ui) && open.mode == Mode::Files)?;
+    let open = ui.reader.open.as_ref().filter(|open| super::showing(ui) && open.mode == Mode::Files && open.proposing().is_none())?;
     open.page.as_ref()?.image(open.shown()).cloned()
 }
 
@@ -802,8 +825,9 @@ pub(crate) fn from_view(ui: &Ui, row: usize, at: usize) -> bool {
 
 pub(super) fn uncover(open: &mut Open, unit: usize) {
     let shown = open.shown();
-    let Open { page, text, mode, chapters, .. } = open;
-    if let Some((prose, _)) = document(*mode, page.as_ref(), chapters, shown) {
+    let Open { page, text, mode, chapters, proposal, .. } = open;
+    let exact = proposal.as_ref().and_then(|proposal| proposal.exact.as_ref());
+    if let Some((prose, _)) = document(exact, *mode, page.as_ref(), chapters, shown) {
         text.slide_to(prose, unit);
     }
 }

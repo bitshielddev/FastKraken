@@ -31,7 +31,7 @@ pub(super) struct Chapters {
 
 impl Open {
     pub(super) fn chapter(&self) -> Option<&Chapter> {
-        self.chapters.held.as_ref().filter(|_| self.mode == Mode::Chapters)
+        self.chapters.held.as_ref().filter(|_| self.mode == Mode::Chapters && self.proposing().is_none())
     }
 
     pub(super) fn chapter_count(&self) -> usize {
@@ -80,8 +80,8 @@ pub(super) fn turn(tab: &mut Tab, oid: String, aim: Aim, cx: &mut Context<Tab>) 
     if let Some(index) = open.chapter_index() {
         open.commit_scroll.scroll_to_item(index, ScrollStrategy::Center);
     }
-    open.text.renew(aim.landing);
-    open.text.link = aim.link;
+    open.leaf_text().renew(aim.landing);
+    open.leaf_text().link = aim.link;
     let whole = |chapter: &Chapter| chapter.commit.oid == oid && chapter.group.is_ok();
     open.reading = !open.chapters.held.as_ref().is_some_and(whole);
     if !open.reading {
@@ -101,8 +101,8 @@ pub(super) fn turn(tab: &mut Tab, oid: String, aim: Aim, cx: &mut Context<Tab>) 
             match read {
                 Ok((mut chapter, plain)) => {
                     chapter.compose(&super::sheet::said_by(&chapter.commit));
-                    open.text.renew(aim.landing);
-                    open.text.link = aim.link;
+                    open.leaf_text().renew(aim.landing);
+                    open.leaf_text().link = aim.link;
                     open.chapters.held = Some(chapter);
                     open.note_chapter();
                     if colour {
@@ -163,7 +163,8 @@ fn excerpts(tab: &mut Tab, wanted: Vec<usize>, cx: &mut Context<Tab>) {
         },
         move |tab, read, cx| {
             let mut plain = Vec::new();
-            let hold = one.and_then(|file| steer::entry(tab.ui.reader.open.as_ref()?, file)).unwrap_or_else(|| steer::kept(&tab.ui.reader));
+            let away = tab.ui.reader.open.as_mut().filter(|open| open.exact()).map(|open| Landing::Back { top: open.leaf_text().top(), spot: None });
+            let hold = away.or_else(|| one.and_then(|file| steer::entry(tab.ui.reader.open.as_ref()?, file))).unwrap_or_else(|| steer::kept(&tab.ui.reader));
             let held = tab.ui.reader.open.as_mut().and_then(|open| open.chapters.held.as_mut());
             let Some(chapter) = held.filter(|chapter| tab.epoch == epoch && chapter.commit.oid == oid) else { return };
             for (index, (excerpt, left)) in read {
@@ -187,9 +188,10 @@ fn recompose(reader: &mut State, landing: Landing) {
     if open.mode != Mode::Chapters {
         return;
     }
-    let link = open.text.link;
-    open.text.renew(landing);
-    open.text.link = link;
+    let text = open.leaf_text();
+    let link = text.link;
+    text.renew(landing);
+    text.link = link;
 }
 
 pub(super) fn fold(tab: &mut Tab, file: usize, cx: &mut Context<Tab>) {

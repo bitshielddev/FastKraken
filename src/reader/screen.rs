@@ -1,7 +1,8 @@
 use super::{
     Action, Choice, Empty, Problem, Remedy, Resolved, Scope, View, bases,
     look::{LARGEST, SMALLEST},
-    sheet,
+    proposal::{self, Step},
+    proposal_page, sheet,
     state::{At, List, Open, listing, subject},
     steer::{COLUMN, TITLES},
     trail::Mode,
@@ -192,7 +193,10 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
     let mode = |id: &'static str, label: &'static str, mode: Mode, tip: &'static str, cx: &mut Context<T>| {
         kit::segment(id, label, None, open.mode == mode, reader(Action::Read(mode)), cx).tooltip(kit::tip(tip))
     };
-    bar.when(!quiet, |d| {
+    let proposing = open.proposing().is_some();
+    let (branch, plain) = (branch && !proposing, !quiet && !proposing);
+    let offer = ui.reader.walkthroughs().then(|| proposal::offered(open)).filter(|_| plain);
+    bar.when(plain, |d| {
         let tip = match (chapters, listed) {
             (true, false) => "Contents: every chapter here (C)",
             (true, true) => "Hide the contents (C)",
@@ -228,7 +232,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         )
         .when(open.resolving, |d| d.child(kit::spinner("reader-resolving")))
         .child(kit::grow())
-        .when(!quiet && open.resolved.as_ref().is_some_and(|found| !found.commits.is_empty()), |d| {
+        .when(plain && open.resolved.as_ref().is_some_and(|found| !found.commits.is_empty()), |d| {
             d.child(
                 kit::segmented()
                     .flex_shrink_0()
@@ -250,7 +254,12 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
                 .when(choosing, |d| d.child(kit::popover(bases::surface(app, cx), true))),
             )
         })
-        .when(!quiet, |d| {
+        .children(offer.map(|refused| {
+            let tip = refused.unwrap_or("Have these changes explained in an article. You see what would be sent first");
+            let create = kit::btn("reader-walkthrough", "Create walkthrough…").icon("pencil").enabled(refused.is_none()).tip(tip).bare(!roomy);
+            view::held(create.on(reader(Action::Propose(Step::Open)), cx))
+        }))
+        .when(plain, |d| {
             d.child(
                 view::held(
                     kit::btn("reader-look", "Aa")
@@ -262,7 +271,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
                 .when(looking, |d| d.child(kit::popover(aa(ui, cx), true))),
             )
         })
-        .child(view::held(
+        .when(!proposing, |d| d.child(view::held(
             kit::btn("reader-focus", if quiet { "Leave Focus" } else { "Focus" })
                 .ghost()
                 .icon(if quiet { "eye-off" } else { "eye" })
@@ -270,7 +279,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
                 .tip(if quiet { "Bring back the lists, messages and controls (F)" } else { "Hide everything but the text (F)" })
                 .bare(!roomy && !quiet)
                 .on(reader(Action::ToggleFocus), cx),
-        ))
+        )))
         .child(view::held(
             kit::btn("reader-close", "Close").icon("x").tip("Back to where you were (Esc)").on(view::Action::Reader(Action::Close), cx),
         ))
@@ -359,7 +368,7 @@ pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>)
     let shell = div().flex_1().min_h_0().min_w_0().flex().flex_col().overflow_hidden();
     let Some(open) = ui.reader.open.as_ref() else { return shell };
     let quiet = ui.reader.quiet;
-    let shell = shell.when(!quiet, |d| d.children(open.notes().into_iter().map(strip)));
+    let shell = shell.when(!quiet && open.proposing().is_none(), |d| d.children(open.notes().into_iter().map(strip)));
     if let Some(problem) = &open.problem {
         return shell.child(failed(open, problem, cx));
     }
@@ -368,6 +377,9 @@ pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>)
     };
     if found.empty() == Some(Empty::Commits) {
         return shell.child(nothing(open, found, cx));
+    }
+    if let Some(proposal) = open.proposing() {
+        return shell.child(proposal_page::render(app, open, proposal, window, cx));
     }
     let docked = open.text.frame.docked;
     shell

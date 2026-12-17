@@ -165,7 +165,7 @@ impl Open {
 pub(super) fn of(reader: &State) -> Option<Progress> {
     let open = reader.open.as_ref()?;
     let unread = open.mode == Mode::Files && open.page.is_none() && open.reading;
-    if open.resolved.is_none() || open.resume.is_some() || open.rebased || unread || open.root.as_os_str().is_empty() {
+    if open.resolved.is_none() || open.resume.is_some() || open.rebased || open.exact() || unread || open.root.as_os_str().is_empty() {
         return None;
     }
     let now = trail::kept(reader)?;

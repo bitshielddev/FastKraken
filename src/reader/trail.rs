@@ -1,5 +1,5 @@
 use super::{
-    chapters,
+    chapters, proposal,
     state::{self, At, List, Open, Return, State},
     steer::{self, Landing},
 };
@@ -49,6 +49,7 @@ pub(super) struct Left {
 pub(super) enum Stop {
     Chapter { oid: String, aim: Aim, left: Option<Box<Left>> },
     File(Box<Kept>),
+    Proposal(Option<Box<Stop>>),
 }
 
 impl Kept {
@@ -119,12 +120,14 @@ impl Open {
         trail.retain(|stop| match stop {
             Stop::Chapter { oid, .. } => self.listed(&At::Commit(oid.clone())),
             Stop::File(kept) => self.listed(&kept.at),
+            Stop::Proposal(_) => true,
         });
         self.trail = trail;
     }
 
     pub(super) fn back_to(&self) -> Option<(&'static str, String)> {
         Some(match self.trail.last()? {
+            Stop::Proposal(_) => ("Back to the preview", "Back to what will be sent (Esc)".to_owned()),
             Stop::Chapter { .. } => ("Back to paragraph", "Back to the chapter you were reading (Esc)".to_owned()),
             Stop::File(kept) => {
                 let place = kept.path().map_or_else(|| "where you were".to_owned(), |path| path.display().to_string());
@@ -161,6 +164,13 @@ pub(super) fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     let Some(stop) = tab.ui.reader.open.as_mut().and_then(|open| open.trail.pop()) else { return };
     match stop {
         Stop::File(kept) => restore(tab, *kept, cx),
+        Stop::Proposal(under) => {
+            if let Some(open) = tab.ui.reader.open.as_mut().filter(|_| under.is_some()) {
+                open.trail.extend(under.map(|stop| *stop));
+                back(tab, window, cx);
+            }
+            proposal::show(tab, cx);
+        }
         Stop::Chapter { oid, aim, left } => {
             if let Some(open) = tab.ui.reader.open.as_mut() {
                 open.chapters.left = left.map(|left| *left);

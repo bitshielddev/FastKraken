@@ -1,0 +1,46 @@
+use std::ops::RangeInclusive;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub(crate) commits: usize,
+    pub(crate) files: usize,
+    pub(crate) request: usize,
+    pub(crate) input: usize,
+    pub(crate) article: usize,
+    pub(crate) words: RangeInclusive<usize>,
+}
+
+pub(crate) const LIMITS: Limits =
+    Limits { commits: 200, files: 300, request: 250_000, input: 100_000, article: 200_000, words: 700..=1_800 };
+
+const BYTES_PER_TOKEN: usize = 3;
+
+pub(crate) fn tokens(text: &str) -> usize {
+    let plain = text.bytes().filter(u8::is_ascii).count();
+    let wide = text.chars().filter(|c| !c.is_ascii()).count();
+    plain.div_ceil(BYTES_PER_TOKEN) + (wide * 3).div_ceil(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_estimate_is_on_the_high_side_and_never_shrinks_when_text_is_added() {
+        assert_eq!(tokens(""), 0);
+        assert_eq!(tokens("fn main() {}"), 4);
+        assert_eq!(tokens("日本語"), 5);
+        assert_eq!(tokens("a🙂"), 3);
+        let words = "The contour table is read once and kept.";
+        assert!(tokens(words) > words.split_whitespace().count());
+        assert!(tokens(&format!("{words}{words}")) >= tokens(words) * 2 - 1);
+    }
+
+    #[test]
+    fn the_limits_leave_room_for_the_article() {
+        let words = *LIMITS.words.end();
+        assert!(words * 12 < LIMITS.article, "the longest article asked for fits well inside what is accepted");
+        assert!(LIMITS.request / BYTES_PER_TOKEN < LIMITS.input, "plain text meets the byte limit before the model limit");
+        assert!(LIMITS.request < 1024 * 1024, "a patch Git cut short is over the limit by itself");
+    }
+}

@@ -680,6 +680,11 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, window: &Window, cx: &mut Co
     page(ui, open, head, stuck, body, cx)
 }
 
+pub(super) fn whole<T: Desk>(ui: &Ui, open: &Open, prose: &super::pieces::Prose, window: &Window, cx: &mut Context<T>) -> Div {
+    let text = prose::body(ui, open, prose, window, cx);
+    page(ui, open, div().flex_shrink_0().h(px(20.)), None, div().child(text.flex_shrink_0()), cx)
+}
+
 fn page<T: Desk>(ui: &Ui, open: &Open, head: Div, stuck: Option<Stateful<Div>>, body: Div, cx: &mut Context<T>) -> Div {
     let text = &open.text;
     let (measured, pending, desk) = (text.head.clone(), text.landing.is_some(), cx.entity().downgrade());

@@ -1,11 +1,15 @@
 use crate::{
     Tab, merge, publish,
-    reader::{Action as Read, Base, Scope},
+    reader::{Action as Read, Base, Format, Scope, Step},
     refs, search, sync,
     view::{Action, Desk, Discard, Menu, Selection, Tone},
 };
 use gpui::{App, Size, px};
 use std::time::Duration;
+
+fn ask(step: Step) -> Action {
+    Action::Reader(Read::Propose(step))
+}
 
 fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Context<Tab>) {
     let (name, argument) = step.split_once(':').unwrap_or((step, ""));
@@ -212,6 +216,26 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "readfocus" => Some(Action::Reader(Read::ToggleFocus)),
         "readcontents" => Some(Action::Reader(Read::ToggleContents)),
         "readclose" => Some(Action::Reader(Read::Close)),
+        "askopen" => {
+            use crate::reader::{LIMITS, Limits, Means, Rehearsal};
+            let mut words = argument.split(':');
+            let account = match words.next() {
+                Some("none") => None,
+                Some("key") => Some(Rehearsal::pretend(Means::Key)),
+                _ => Some(Rehearsal::pretend(Means::Plan)),
+            };
+            let request = words.next().and_then(|most| most.parse().ok()).unwrap_or(LIMITS.request);
+            tab.ui.reader.rehearse(std::sync::Arc::new(Rehearsal::new(account)), Limits { request, ..LIMITS });
+            Some(ask(Step::Open))
+        }
+        "askexact" => Some(ask(Step::Exact(argument != "back"))),
+        "asktick" | "askuntick" | "asklook" => {
+            let key = tab.ui.reader.preview().and_then(|preview| Some(preview.material()?.parts.get(index)?.key.clone()));
+            key.map(|key| ask(if name == "asklook" { Step::Look(key) } else { Step::Include(key, name == "asktick") }))
+        }
+        "askformat" => Some(ask(Step::Write(if argument == "markdown" { Format::Markdown } else { Format::Html }))),
+        "askgenerate" => Some(ask(Step::Generate)),
+        "askleave" => Some(ask(Step::Leave)),
         "branches" => Some(Action::Refs(refs::Action::ToggleList)),
         "find" => {
             tab.ui.refs.find.update(cx, |input, cx| input.set_text(argument, cx));

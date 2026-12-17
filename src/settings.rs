@@ -106,6 +106,9 @@ pub(crate) struct Settings {
     pub(crate) check_spelling: bool,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) reader: crate::reader::Look,
+    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(skip_serializing_if = "crate::reader::Format::is_default")]
+    pub(crate) walkthrough: crate::reader::Format,
 }
 
 impl Settings {
@@ -177,6 +180,7 @@ impl Default for Settings {
             check_updates: false,
             check_spelling: true,
             reader: crate::reader::Look::default(),
+            walkthrough: crate::reader::Format::default(),
         }
     }
 }
@@ -936,6 +940,7 @@ mod tests {
             check_updates: true,
             check_spelling: false,
             reader: crate::reader::Look { size: 17, wrap: false, numbers: false, marks: false, body: false, column: false, whole: true },
+            walkthrough: crate::reader::Format::Markdown,
         };
         let memory = sample_memory();
         write_files(&folder.0, &settings, &memory, None).unwrap();
@@ -1157,6 +1162,19 @@ mod tests {
         assert_eq!(memory.repositories[2].merge, None);
         assert_eq!(memory.repositories[3].merge, Some(crate::merge::Mode::NoFastForward));
         assert_eq!(memory.repositories[0].merge, None);
+    }
+
+    #[test]
+    fn the_format_of_an_article_is_kept_once_it_is_chosen() {
+        use crate::reader::Format;
+        let folder = Folder::new();
+        for (held, wanted) in [("{}", Format::Html), (r#"{"walkthrough": "Markdown"}"#, Format::Markdown), (r#"{"walkthrough": "Pdf"}"#, Format::Html)] {
+            fs::write(folder.0.join(SETTINGS), held).unwrap();
+            let (settings, _, notice) = read(&folder.0);
+            assert_eq!((settings.walkthrough, notice), (wanted, None), "{held}");
+            let written = serde_json::to_value(&settings).unwrap();
+            assert_eq!(written.get("walkthrough").is_some(), wanted == Format::Markdown, "{held}");
+        }
     }
 
     #[test]

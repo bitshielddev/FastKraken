@@ -473,6 +473,7 @@ fn steps(open: &Open) -> Vec<String> {
     let named = |stop: &Stop| match stop {
         Stop::Chapter { oid, .. } => format!("chapter {oid}"),
         Stop::File(kept) => kept.file.as_ref().unwrap().display().to_string(),
+        Stop::Proposal(_) => "the preview".to_owned(),
     };
     open.trail.iter().map(named).collect()
 }

@@ -1,6 +1,7 @@
 use super::{
     Action, At, Base, Choice, Mode, Problem, Scope, View,
     look::{LARGEST, SMALLEST},
+    proposal::{LEAVE, Step},
     push::LOCALLY,
     refusal,
 };
@@ -65,7 +66,16 @@ fn filed(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
 }
 
 fn offered(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
+    always(ui, target, if ui.reader.proposing() { Some(LEAVE) } else { refused })
+}
+
+fn always(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
     if open(ui, target) { Availability::unless(refused.map(str::to_owned)) } else { Availability::Hidden }
+}
+
+fn walkthrough_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
+    let Some(open) = ui.reader.open.as_ref().filter(|_| ui.reader.walkthroughs()) else { return Availability::Hidden };
+    offered(ui, target, super::proposal::offered(open))
 }
 
 fn file_offered(ui: &Ui, target: &Target, forward: bool) -> Availability {
@@ -342,7 +352,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "reader.larger",
         Group::Reader,
         |_, _| "Larger text in Reader".into(),
-        |ui, target, _| offered(ui, target, (ui.reader.look().size >= LARGEST).then_some("The text is as large as it goes")),
+        |ui, target, _| always(ui, target, (ui.reader.look().size >= LARGEST).then_some("The text is as large as it goes")),
         |_, _| Some(view::Action::Reader(Action::Size(1))),
     )
     .words(&["reader", "type size", "font", "bigger"])
@@ -352,12 +362,21 @@ pub(crate) const COMMANDS: &[Command] = &[
         "reader.smaller",
         Group::Reader,
         |_, _| "Smaller text in Reader".into(),
-        |ui, target, _| offered(ui, target, (ui.reader.look().size <= SMALLEST).then_some("The text is as small as it goes")),
+        |ui, target, _| always(ui, target, (ui.reader.look().size <= SMALLEST).then_some("The text is as small as it goes")),
         |_, _| Some(view::Action::Reader(Action::Size(-1))),
     )
     .words(&["reader", "type size", "font"])
     .scope(KEYED)
     .keys("alt--"),
+    Command::new(
+        "reader.walkthrough",
+        Group::Reader,
+        |_, _| "Create walkthrough…".into(),
+        walkthrough_offered,
+        |_, _| Some(view::Action::Reader(Action::Propose(Step::Open))),
+    )
+    .words(&["reader", "article", "explain changes", "summary"])
+    .icon("pencil"),
 ];
 
 pub(crate) struct Offer {

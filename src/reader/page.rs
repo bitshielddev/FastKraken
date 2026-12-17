@@ -165,6 +165,10 @@ fn ends(change: &Change) -> Selection {
 }
 
 fn document(local: &Local, change: &Change, file: &ChangedFile, whole: bool) -> Result<DiffDoc, Problem> {
+    patched(local, change, file, whole).map(|(doc, _)| doc)
+}
+
+pub(super) fn patched(local: &Local, change: &Change, file: &ChangedFile, whole: bool) -> Result<(DiffDoc, String), Problem> {
     let options = DiffOptions { whole_file: whole, ignore_whitespace: false };
     let diff = local.patch(change, Some(file), options)?;
     let blobs = diff_doc::binary_blobs(&diff.text);
@@ -178,7 +182,7 @@ fn document(local: &Local, change: &Change, file: &ChangedFile, whole: bool) -> 
         options,
     });
     lfs::recognise(local.repository(), &mut doc, &ends(change));
-    Ok(doc)
+    Ok((doc, diff.text))
 }
 
 fn compared(doc: DiffDoc, file: &ChangedFile, image: Option<image_diff::Request>, kind: Option<&str>) -> Sheet {
