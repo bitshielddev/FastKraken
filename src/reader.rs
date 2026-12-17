@@ -21,6 +21,8 @@ mod steer;
 mod target;
 mod touches;
 #[cfg(test)]
+mod document_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use bases::field_focused;
