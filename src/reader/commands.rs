@@ -79,7 +79,7 @@ fn sized(ui: &Ui, target: &Target, refused: Option<&str>) -> Availability {
 }
 
 fn walkthrough_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
-    let Some(open) = ui.reader.open.as_ref().filter(|_| ui.reader.walkthroughs()) else { return Availability::Hidden };
+    let Some(open) = ui.reader.open.as_ref() else { return Availability::Hidden };
     offered(ui, target, super::proposal::offered(open))
 }
 
@@ -137,7 +137,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             Some(view::Action::Reader(Action::Open(Scope::Branch { branch, base: Base::Suggested })))
         },
     )
-    .words(&["reader", "read changes", "read branch", "review changes", "unpushed commits"])
+    .words(&["reader", "read changes", "read branch", "review changes", "unpushed commits", "walkthrough", "explain"])
     .icon("book"),
     Command::new(
         "commit.read",
@@ -152,7 +152,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             _ => None,
         },
     )
-    .words(&["reader", "read changes", "read message", "review commit"])
+    .words(&["reader", "read changes", "read message", "review commit", "walkthrough", "explain"])
     .icon("book"),
     Command::new(
         "commits.read",
@@ -164,7 +164,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
         |ui, target| Some(view::Action::Reader(Action::Open(picks(ui, target)?.0.ok()?))),
     )
-    .words(&["reader", "read changes", "review commits"])
+    .words(&["reader", "read changes", "review commits", "walkthrough", "explain"])
     .icon("book"),
     Command::new(
         "reader.chapters",
@@ -389,12 +389,21 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.walkthrough",
         Group::Reader,
-        |_, _| "Create walkthrough…".into(),
+        |ui, _| if ui.reader.writing() { "See the walkthrough being written" } else { "Create walkthrough…" }.into(),
         walkthrough_offered,
         |_, _| Some(view::Action::Reader(Action::Propose(Step::Open))),
     )
-    .words(&["reader", "article", "explain changes", "summary"])
+    .words(&["reader", "article", "explain changes", "summary", "openai", "chatgpt", "ai"])
     .icon("pencil"),
+    Command::new(
+        "reader.cancel-walkthrough",
+        Group::Reader,
+        |_, _| "Cancel the walkthrough being written".into(),
+        |ui, target, _| if ui.reader.writing() { offered(ui, target, None) } else { Availability::Hidden },
+        |_, _| Some(view::Action::Reader(Action::Propose(Step::Cancel))),
+    )
+    .words(&["reader", "stop", "openai", "chatgpt"])
+    .icon("x"),
 ];
 
 pub(crate) struct Offer {

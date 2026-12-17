@@ -355,7 +355,6 @@ pub(crate) struct State {
     pub(super) contents: bool,
     pub(super) parked: Option<Progress>,
     pub(super) rested: Option<(Rest, Task<()>)>,
-    pub(super) walkthroughs: bool,
     pub(super) courier: Option<Arc<dyn Courier>>,
     pub(super) rehearsed: bool,
     pub(super) limits: Limits,
@@ -377,7 +376,6 @@ impl State {
             contents: false,
             parked: None,
             rested: None,
-            walkthroughs: false,
             courier: None,
             rehearsed: false,
             limits: LIMITS,
@@ -580,19 +578,31 @@ fn covered(ui: &Ui) -> [bool; 14] {
     ]
 }
 
+const CLOSED: &str = "Reader was closed, so the walkthrough it was waiting for was cancelled.";
+const ELSEWHERE: &str = "Other changes were opened in Reader, so the walkthrough it was waiting for was cancelled.";
+const REBASED: &str = "The changes are now compared with something else, so the walkthrough was cancelled.";
+
+fn shut(ui: &mut Ui, why: &str) -> Option<Open> {
+    let told = ui.reader.open.as_ref().and_then(|open| proposal::abandoned(open, why));
+    if let Some(told) = told {
+        ui.notices.show(told);
+    }
+    ui.reader.close()
+}
+
 pub(crate) fn settle(ui: &mut Ui) {
     let now = covered(ui);
     let Some(open) = ui.reader.open.as_mut() else { return };
     let uncovered = open.under.iter().zip(now).any(|(was, is)| !was && is);
     open.under = now;
     if uncovered {
-        ui.reader.close();
+        shut(ui, CLOSED);
     }
 }
 
 pub(crate) fn leave(ui: &mut Ui) {
     if ui.reader.open.is_some() {
-        ui.reader.close();
+        shut(ui, CLOSED);
     }
 }
 
@@ -661,6 +671,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             view::focus(&tab.ui, window);
             let Some(Scope::Branch { base, .. }) = tab.ui.reader.scope() else { return };
             if *base != chosen {
+                proposal::abandon(tab, REBASED);
                 progress::remember(tab, cx);
                 if let Some(open) = tab.ui.reader.open.as_mut() {
                     if let Scope::Branch { base, .. } = &mut open.scope {
@@ -927,7 +938,7 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
         Scope::Commits(picks) => crate::compare::out_of_sight(&tab.ui, picks.iter().map(String::as_str)),
         _ => 0,
     };
-    let focus = match tab.ui.reader.close() {
+    let focus = match shut(&mut tab.ui, ELSEWHERE) {
         Some(mut before) => before.focus.take(),
         None => window.focused(cx),
     };
@@ -941,7 +952,7 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
 }
 
 fn close(tab: &mut Tab, window: &mut Window, _: &mut Context<Tab>) {
-    let Some(mut open) = tab.ui.reader.close() else { return };
+    let Some(mut open) = shut(&mut tab.ui, CLOSED) else { return };
     match open.focus.take() {
         Some(focus) => window.focus(&focus),
         None => view::focus(&tab.ui, window),

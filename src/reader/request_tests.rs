@@ -1,7 +1,7 @@
 use super::{
     atlas::{self, Atlas, Edit, Remote},
     brief::{self, Format},
-    courier::{Account, Courier, Means, Rehearsal},
+    courier::{Account, Courier, Flight, Means, Rehearsal},
     limits::{LIMITS, Limits},
     manifest::{Mistake, Origin},
     material::{Finding, Key, Material, Part, Refused, Spot, Why},
@@ -442,21 +442,22 @@ fn the_page_says_what_goes_where_who_pays_and_what_stays() {
             proposal.account = Some(account.clone());
             proposal.settle(&LIMITS);
             let facts = proposal_page::facts(&proposal, &material);
-            let names: Vec<&str> = facts.iter().map(|(name, _)| *name).take(4).collect();
-            assert_eq!(names, ["Sends", "To", "Paid by", "Left out"]);
+            let names: Vec<&str> = facts.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names[..6], ["Sends", "To", "Model", "Paid by", "Left out", "Settings"]);
             assert!(facts[0].1[0].starts_with(sends), "{:?}", facts[0]);
             assert_eq!(facts[0].1.iter().any(|text| text.contains("commits you skipped are not")), picked);
-            assert_eq!((facts[1].1.as_slice(), facts[2].1.as_slice()), ([account.shown()].as_slice(), [account.charge.clone()].as_slice()));
-            assert_eq!(facts[3].1[0], leaves);
-            assert!(facts[3].1[1].contains("no authors, dates, commit IDs or uncommitted changes") && facts[3].1[1].contains("can still name people and commits"));
+            assert_eq!((facts[1].1.as_slice(), facts[3].1.as_slice()), ([account.shown()].as_slice(), [account.charge.clone()].as_slice()));
+            assert_eq!((facts[4].1[0].as_str(), facts[2].1[0].as_str()), (leaves, "Rehearsal Large, suggested by FastKraken."));
+            assert!(facts[5].1[0].contains("does not store it"));
+            assert!(facts[4].1[1].contains("no authors, dates, commit IDs or uncommitted changes") && facts[4].1[1].contains("can still name people and commits"));
             let standing = proposal_page::standing(&proposal, &LIMITS);
-            assert!(standing.starts_with("Sends ") && standing.ends_with(&format!("to {}.", account.shown())), "{standing}");
+            assert!(standing.starts_with("Sends ") && standing.ends_with(&format!("to {}, for Rehearsal Large.", account.shown())), "{standing}");
         }
         proposal.account = None;
         proposal.settle(&LIMITS);
         let facts = proposal_page::facts(&proposal, &material);
         assert!(facts[1] == ("To", vec!["No account is connected.".to_owned()]) && facts.iter().all(|(name, _)| *name != "Paid by"));
-        assert!(proposal_page::standing(&proposal, &LIMITS).contains("no usable connection"));
+        assert!(proposal_page::standing(&proposal, &LIMITS).contains("Choose a connection to go on"));
     }
     desk.atlas.assets().unwrap();
     let (resolved, material) = desk.read(&branch("feature/assets", "refs/heads/feature/contours"));
@@ -563,6 +564,8 @@ fn too_much_is_explained_and_never_cut() {
     assert_eq!(refused(&material, &all(&material), &whole, Some(&account), &Limits { request: whole.bytes, ..LIMITS }), None);
     assert!(matches!(refused(&material, &all(&material), &whole, Some(&account), &Limits { input: whole.tokens - 1, ..LIMITS }), Some(Refusal::Large { .. })));
     assert_eq!(refused(&material, &all(&material), &whole, None, &LIMITS), Some(Refusal::Account));
+    let unchosen = Account { model: None, ..account.clone() };
+    assert_eq!(refused(&material, &all(&material), &whole, Some(&unchosen), &LIMITS), Some(Refusal::Model));
     assert_eq!(refused(&material, &BTreeSet::new(), &whole, Some(&account), &LIMITS), Some(Refusal::Nothing));
 
     let mut proposal = opened_proposal(material.clone(), resolved.clone(), &small);
@@ -593,10 +596,12 @@ fn an_approval_covers_one_scope_one_account_one_format_and_one_set_of_sources() 
     fewer.pop_last();
     let moved = Resolved { commits: resolved.commits[1..].to_vec(), ..resolved.clone() };
     let key = Rehearsal::pretend(Means::Key);
+    let other = Account { model: Rehearsal::models().pop(), ..account.clone() };
     for (now, changed) in [
         (request(&branch(atlas::FEATURE, "refs/heads/other"), &resolved, &account, Format::Html, &all(&material)), Changed::Scope),
         (request(&feature(), &moved, &account, Format::Html, &all(&material)), Changed::Scope),
         (request(&feature(), &resolved, &key, Format::Html, &all(&material)), Changed::Account),
+        (request(&feature(), &resolved, &other, Format::Html, &all(&material)), Changed::Model),
         (request(&feature(), &resolved, &account, Format::Markdown, &all(&material)), Changed::Format),
         (request(&feature(), &resolved, &account, Format::Html, &fewer), Changed::Sources),
     ] {
@@ -628,9 +633,9 @@ fn the_rehearsal_keeps_what_it_was_given() {
     assert_eq!(courier.account(), None);
     courier.switch(Some(Rehearsal::pretend(Means::Key)));
     let request = Outgoing::new(&material, &all(&material), Format::Html, &LIMITS).addressed(&feature(), &resolved, &courier.account().unwrap(), &material, &LIMITS);
-    assert_eq!(courier.send(&request), Ok(None));
+    assert_eq!(courier.send(&request, &Flight::new()), Ok(None));
     courier.fail(Some("The line is down."));
-    assert_eq!(courier.send(&request), Err("The line is down.".to_owned()));
+    assert_eq!(courier.send(&request, &Flight::new()), Err("The line is down.".to_owned().into()));
     assert_eq!(courier.sent(), [request.clone(), request]);
 }
 

@@ -1,0 +1,428 @@
+use super::*;
+use crate::{
+    acceptance::openai_mock::{Act, Script, event, started},
+    openai::{
+        generate::{Asked, PATIENCE, Patience, body, refused},
+        stream::{End, Events, Writing},
+    },
+    reader::{Account, Flight, Help, Request, Told},
+};
+
+const ARTICLE: &str = "<h1>Höhenlinien 日本語 🗺</h1>\n<p>Every fifth line “speaks”.</p>\r\n<p>data: not an event</p>";
+
+fn quick() -> Patience {
+    Patience { connect: Duration::from_secs(2), idle: Duration::from_millis(250), overall: Duration::from_secs(20) }
+}
+
+fn model(slug: &str) -> Model {
+    Model { slug: slug.to_owned(), name: slug.to_uppercase() }
+}
+
+fn heard(stream: &[u8], size: usize, longest: usize) -> Option<End> {
+    let (mut events, mut writing) = (Events::default(), Writing::new(longest, &[]));
+    stream.chunks(size).find_map(|part| events.take(part, |name, data| writing.hear(name, data)))
+}
+
+fn finished() -> Vec<u8> {
+    event(&json!({"type": "response.completed", "response": {"status": "completed"}}))
+}
+
+fn delta(text: &str) -> Vec<u8> {
+    event(&json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text}))
+}
+
+fn article(text: &str) -> Vec<u8> {
+    let parts: Vec<u8> = text.chars().flat_map(|c| format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":{}}}\n\n", json!(c.to_string())).into_bytes()).collect();
+    [parts, finished()].concat()
+}
+
+#[test]
+fn a_stream_reads_the_same_however_it_is_cut_up() {
+    let stream = article(ARTICLE);
+    let returns: Vec<u8> = String::from_utf8(stream.clone()).unwrap().replace('\n', "\r\n").into_bytes();
+    let old: Vec<u8> = String::from_utf8(stream.clone()).unwrap().replace('\n', "\r").into_bytes();
+    let marked = [b"\xef\xbb\xbf: hello\nretry: 10\nid: 4\n\n".as_slice(), &stream].concat();
+    for stream in [stream, returns, old, marked] {
+        for size in [1, 2, 3, 5, 64, 4096, usize::MAX] {
+            assert_eq!(heard(&stream, size, 1_000), Some(End::Whole(ARTICLE.to_owned())), "{size}");
+        }
+    }
+    let lines = b"event: response.output_text.delta\ndata: {\"delta\":\ndata: \"two lines\"}\n\ndata: [DONE]\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n";
+    assert_eq!(heard(lines, 1, 100), Some(End::Whole("two lines".to_owned())));
+    assert_eq!(heard(&delta("no end"), 1, 100), None);
+    let unfinished = finished();
+    assert_eq!(heard(&unfinished[..unfinished.len() - 1], 8, 100), None, "an event counts once its blank line has come");
+}
+
+#[test]
+fn only_the_answer_itself_becomes_the_article() {
+    let aside = event(&json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "phase": "commentary"}}));
+    let at = |index: u64, text: &str| event(&json!({"type": "response.output_text.delta", "output_index": index, "content_index": 0, "delta": text}));
+    let done = event(&json!({"type": "response.output_text.done", "output_index": 1, "content_index": 0, "text": "the whole text"}));
+    let stream = [aside, at(0, "Let me look."), at(1, "the whole"), done, finished()].concat();
+    assert_eq!(heard(&stream, 9, 100), Some(End::Whole("the whole text".to_owned())));
+    let message = |phase: &str, text: &str| json!({"type": "message", "phase": phase, "content": [{"type": "output_text", "text": text}]});
+    let output = json!([{"type": "reasoning", "summary": []}, message("commentary", "Looking."), message("final_answer", "from the end")]);
+    let stream = event(&json!({"type": "response.completed", "response": {"status": "completed", "output": output}}));
+    assert_eq!(heard(&stream, 9, 100), Some(End::Whole("from the end".to_owned())));
+    let declined = [event(&json!({"type": "response.refusal.delta", "delta": "I can"})), event(&json!({"type": "response.refusal.done", "refusal": "I cannot."})), finished()].concat();
+    assert_eq!(heard(&declined, 9, 100), Some(End::Declined("I cannot.".to_owned())));
+    let mut writing = Writing::new(100, &[]);
+    for part in ["One tw", "o  three", "\nfour "] {
+        writing.hear("", &json!({"type": "response.output_text.delta", "delta": part}).to_string());
+    }
+    assert_eq!(writing.words(), 4);
+}
+
+#[test]
+fn nothing_but_a_completed_answer_of_a_fair_length_counts() {
+    let short = |reason: &str| event(&json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": reason}}}));
+    assert_eq!(heard(&[delta("half"), short("max_output_tokens")].concat(), 7, 100), Some(End::Short("max_output_tokens".to_owned())));
+    let odd = event(&json!({"type": "response.completed", "response": {"status": "in_progress"}}));
+    assert_eq!(heard(&odd, 7, 100), Some(End::Garbled));
+    assert_eq!(heard(b"data: {\"type\": \n\n", 7, 100), Some(End::Garbled));
+    assert_eq!(heard(b"data: \"\xff\xfe\"\n\n", 7, 100), Some(End::Garbled));
+    assert_eq!(heard(&[delta("0123456789"), delta("0"), finished()].concat(), 7, 10), Some(End::Long));
+    assert_eq!(heard(&[delta("0123456789"), finished()].concat(), 7, 10), Some(End::Whole("0123456789".to_owned())));
+    let late = event(&json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [{"type": "output_text", "text": "0123456789A"}]}]}}));
+    assert_eq!(heard(&late, 7, 10), Some(End::Long));
+    let failed = event(&json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "It broke"}}}));
+    let error = event(&json!({"type": "error", "code": "server_error", "message": "It broke", "param": null}));
+    for stream in [failed, error] {
+        let Some(End::Failed(said)) = heard(&stream, 7, 100) else { panic!("a failure inside the stream") };
+        assert_eq!(said.text(), "OpenAI stopped, server_error: “It broke”.");
+    }
+    let endless = [b"data: ".to_vec(), vec![b'a'; 9 * 1024 * 1024]].concat();
+    assert_eq!(heard(&endless, 65_536, 100), Some(End::Garbled), "one event may not grow without end");
+}
+
+struct Line {
+    desk: Desk,
+    directory: PathBuf,
+    connection: Connection,
+}
+
+impl Line {
+    fn new(means: Means) -> Self {
+        let desk = Desk::new();
+        let connection = match means {
+            Means::Plan => desk.connected(),
+            Means::Key => with_key(&desk, "Work", KEY),
+        };
+        let directory = desk.repository("atlas");
+        desk.office.assign(&directory, Some(&connection.id)).unwrap();
+        desk.office.find_models(&connection.id).unwrap();
+        desk.fake.set(|stage| stage.article = ARTICLE.to_owned());
+        Self { desk, directory, connection }
+    }
+
+    fn courier(&self) -> Connected {
+        Connected { office: self.desk.office.clone(), directory: self.directory.clone() }
+    }
+
+    fn account(&self) -> Account {
+        self.courier().account().unwrap()
+    }
+
+    fn request(&self) -> Request {
+        request_for(&self.account())
+    }
+
+    fn send(&self) -> Result<String, Told> {
+        self.courier().send(&self.request(), &Flight::new()).map(Option::unwrap)
+    }
+
+    fn write(&self, script: Script, patience: &Patience) -> Result<String, Trouble> {
+        self.desk.fake.answer(script);
+        let loan = self.desk.office.lend(&self.connection.id).map_err(|trouble| trouble.text()).unwrap();
+        let model = self.account().model.unwrap();
+        let asked = Asked { means: loan.means, bearer: loan.bearer(), model: &model, instruction: "Write", input: "The changes", longest: 2_000 };
+        self.desk.office.service.generate(&asked, patience, &Flight::new())
+    }
+
+    fn generated(&self) -> usize {
+        self.desk.fake.generations().len()
+    }
+}
+
+#[test]
+fn one_request_carries_what_was_approved_and_nothing_else() {
+    for (means, slug, bearer) in [(Means::Plan, "gpt-plan", Bearer::Plan), (Means::Key, "gpt-api", Bearer::Key)] {
+        let line = Line::new(means);
+        let request = line.request();
+        assert_eq!(line.courier().send(&request, &Flight::new()), Ok(Some(ARTICLE.to_owned())));
+        let generations = line.desk.fake.generations();
+        assert_eq!((generations.len(), generations[0].bearer, generations[0].status, generations[0].hung_up), (1, bearer, 200, false));
+        let mut wanted = json!({
+            "model": slug,
+            "instructions": request.instruction,
+            "input": [{"role": "user", "content": request.input}],
+            "store": false,
+            "stream": true,
+        });
+        if means == Means::Key {
+            wanted["max_output_tokens"] = json!(64_000);
+        }
+        assert_eq!(generations[0].body, wanted);
+    }
+}
+
+#[test]
+fn every_way_a_stream_can_break_is_told_after_one_request() {
+    let line = Line::new(Means::Plan);
+    let with = |end: Vec<u8>| Script::streamed([started("<p>Half of</p>"), vec![Act::Say(end)]].concat());
+    let failed = |code: &str| with(event(&json!({"type": "response.failed", "response": {"error": {"code": code, "message": "As OpenAI put it"}}})));
+    let short = |reason: &str| with(event(&json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": reason}}})));
+    let wrong = |status, kind| Script { status, kind, heads: Vec::new(), acts: vec![Act::Say(b"<html>".to_vec())] };
+    let cases = [
+        (Script::streamed(started("<p>Half")), Kind::Cut, "ended early"),
+        (Script::streamed([started("<p>Half"), vec![Act::Cut]].concat()), Kind::Cut, "stopped before its end"),
+        (Script::streamed([started("<p>Half"), vec![Act::Wait(Duration::from_secs(3))]].concat()), Kind::Cut, "sent nothing more"),
+        (Script::streamed(vec![Act::Say(b"data: {oops\n\n".to_vec())]), Kind::Cut, "not in the form"),
+        (wrong(200, "text/html"), Kind::Cut, "not in the form"),
+        (wrong(502, "text/html"), Kind::Busy, "OpenAI answered 502"),
+        (Script::article(&"long ".repeat(500)), Kind::Cut, "grew past 2.0 KB"),
+        (short("max_output_tokens"), Kind::Cut, "longest one allowed"),
+        (short("content_filter"), Kind::Content, "content filter"),
+        (short("steered"), Kind::Cut, "the reason steered"),
+        (failed("server_error"), Kind::Busy, "As OpenAI put it"),
+        (failed("rate_limit_exceeded"), Kind::Busy, "limiting requests"),
+        (failed("subscription_sharing_usage_limit_exceeded"), Kind::Limit, "usage limit was reached"),
+        (failed("bio_policy"), Kind::Content, "safety check"),
+    ];
+    for (count, (script, kind, words)) in cases.into_iter().enumerate() {
+        let trouble = line.write(script, &quick()).expect_err(words);
+        assert!(trouble.kind == kind && trouble.text().contains(words), "{words}: {:?} {}", trouble.kind, trouble.text());
+        let streamed = trouble.kind == Kind::Cut || trouble.answer.as_deref().is_some_and(|answer| answer.contains("stopped"));
+        assert_eq!(trouble.text().contains("may count toward your usage"), streamed || words == "content filter", "{}", trouble.text());
+        assert_eq!(line.generated(), count + 1, "{words} was asked once");
+    }
+    assert_eq!(line.desk.fake.asked("/token"), 1, "nothing was renewed for a broken stream");
+    let overall = Patience { overall: Duration::from_millis(400), idle: Duration::from_secs(5), ..quick() };
+    let slow = (0..40).flat_map(|_| [Act::Say(delta("word ")), Act::Wait(Duration::from_millis(50))]).collect();
+    let trouble = line.write(Script::streamed(slow), &overall).unwrap_err();
+    assert!(trouble.text().contains("as long as FastKraken waits"), "{}", trouble.text());
+}
+
+#[test]
+fn a_request_that_never_arrived_says_so_and_one_that_may_have_says_that() {
+    let line = Line::new(Means::Key);
+    let trouble = line.write(Script::streamed(vec![Act::Wait(Duration::from_secs(2))]), &quick()).unwrap_err();
+    assert_eq!(trouble.kind, Kind::Cut);
+    let model = model("gpt-api");
+    let asked = Asked { means: Means::Key, bearer: KEY, model: &model, instruction: "Write", input: "The changes", longest: 2_000 };
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}/", silent.local_addr().unwrap());
+    let trouble = Service::for_test(&base).generate(&asked, &quick(), &Flight::new()).unwrap_err();
+    assert!(trouble.kind == Kind::Cut && trouble.text().contains("cannot tell whether OpenAI had begun"), "{}", trouble.text());
+    drop(silent);
+    let trouble = Service::for_test(&base).generate(&asked, &quick(), &Flight::new()).unwrap_err();
+    assert!(trouble.kind == Kind::Unreachable && trouble.text().contains("could not send the request"), "{}", trouble.text());
+    assert!(!trouble.text().contains("usage"), "{}", trouble.text());
+}
+
+#[test]
+fn each_refusal_says_what_happened_and_what_helps() {
+    let said = |status: u16, code: &str, param: Value, message: &str| Said::read(status, &json!({"error": {"code": code, "param": param, "message": message}}), Some("req_1".into()), &[]);
+    let plan = [
+        (429, "subscription_sharing_usage_limit_exceeded", Kind::Limit, "Manage usage"),
+        (503, "subscription_sharing_usage_unavailable", Kind::Busy, "Try again"),
+        (503, "subscription_sharing_user_unavailable", Kind::Busy, "Try again"),
+        (403, "subscription_sharing_user_not_eligible", Kind::NotEligible, "cannot use its plan in other apps"),
+        (403, "chatpass_v2_scope_not_authorized", Kind::Registration, "not in your account"),
+        (403, "subscription_sharing_route_not_supported", Kind::Refused, "Use another account"),
+        (400, "subscription_sharing_unsupported_capability", Kind::Model, "Choose another model"),
+        (401, "subscription_sharing_invalid_user", Kind::Doubted, "sign in again"),
+    ];
+    let key = [
+        (401, "invalid_api_key", Kind::KeyRefused, "did not accept this API key"),
+        (401, "ip_not_authorized", Kind::Refused, "did not let this API key in"),
+        (403, "missing_scope", Kind::Refused, "may not ask for a walkthrough"),
+        (404, "model_not_found", Kind::Model, "does not offer Model One"),
+        (429, "insufficient_quota", Kind::Funds, "no credit left"),
+        (429, "credit_balance_exhausted", Kind::Funds, "Open billing"),
+        (429, "project_spend_limit_exceeded", Kind::Spend, "set for the project"),
+        (429, "organization_spend_limit_exceeded", Kind::Spend, "set for the organization"),
+        (429, "api_key_spend_limit_exceeded", Kind::Spend, "set for this API key"),
+        (429, "slow_down", Kind::Busy, "Wait a while"),
+        (400, "context_length_exceeded", Kind::Large, "more than Model One can read"),
+        (413, "too_large", Kind::Large, "read fewer commits"),
+        (503, "server_is_overloaded", Kind::Busy, "just now"),
+        (500, "server_error", Kind::Busy, "just now"),
+        (400, "invalid_prompt", Kind::Content, "safety check"),
+        (418, "new_code", Kind::Other, "did not accept the request"),
+    ];
+    let model = Model { slug: "model-1".into(), name: "Model One".into() };
+    let cases = plan.map(|case| (Means::Plan, case)).into_iter().chain(key.map(|case| (Means::Key, case)));
+    for (means, (status, code, kind, words)) in cases {
+        let asked = Asked { means, bearer: KEY, model: &model, instruction: "", input: "", longest: 1 };
+        let trouble = refused(&asked, &said(status, code, Value::Null, "In OpenAI's words"), None);
+        let text = trouble.text();
+        assert!(trouble.kind == kind && text.contains(words), "{code}: {kind:?} {:?} {text}", trouble.kind);
+        assert!(text.contains(&format!("OpenAI answered {status}, {code}: “In OpenAI's words” (request req_1).")), "{text}");
+        assert!(!trouble.next.is_empty(), "{code} says what to try");
+    }
+    let asked = Asked { means: Means::Key, bearer: KEY, model: &model, instruction: "", input: "", longest: 1 };
+    let setting = refused(&asked, &said(400, "invalid_value", json!("max_output_tokens"), "Too many"), None);
+    assert!(setting.kind == Kind::Model && setting.what.contains("one setting of the request, max_output_tokens, for Model One"), "{}", setting.what);
+    let minute = refused(&asked, &said(429, "rate_limit_exceeded", Value::Null, "Request too large for model-1 on tokens per min (TPM): Limit 30000, Requested 50000."), Some(3));
+    assert!(minute.kind == Kind::Large && minute.text().contains("in one minute") && minute.text().contains("Limit 30000"), "{}", minute.text());
+    let soon = refused(&asked, &said(429, "rate_limit_exceeded", Value::Null, "Slow"), Some(12));
+    assert!(soon.next.contains("Wait 12 seconds"), "{}", soon.next);
+}
+
+#[test]
+fn letting_go_of_a_request_hangs_up_at_once() {
+    let line = Line::new(Means::Plan);
+    line.desk.fake.set(|stage| stage.paused = true);
+    line.desk.fake.answer(Script::streamed([started("<p>One two three"), vec![Act::Hold]].concat()));
+    let (flight, request, courier) = (Flight::new(), line.request(), line.courier());
+    let (leash, sent) = (flight.held(), flight.clone());
+    let worker = thread::spawn(move || courier.send(&request, &sent));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !matches!(flight.stage(), crate::reader::Stage::Writing(3)) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(flight.stage(), crate::reader::Stage::Writing(3));
+    let began = Instant::now();
+    drop(leash);
+    let told = worker.join().unwrap().unwrap_err();
+    assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    assert!(told.text.contains("cancelled") && told.help.is_none(), "{}", told.text);
+    let hung_up = || line.desk.fake.generations()[0].hung_up;
+    while !hung_up() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(hung_up(), "OpenAI sees the connection close");
+    assert!(line.courier().send(&line.request(), &flight).is_err());
+    assert_eq!(line.generated(), 1, "a request let go before it left is never made");
+}
+
+#[test]
+fn a_sign_in_refused_before_writing_is_renewed_once_and_nothing_is_written_twice() {
+    let line = Line::new(Means::Plan);
+    let key = with_key(&line.desk, "Work", KEY);
+    let renewals = line.desk.fake.asked("/token");
+    for code in ["invalid_api_key", "token_expired"] {
+        let before = line.generated();
+        let failed = event(&json!({"type": "response.failed", "response": {"error": {"code": code, "message": "No"}}}));
+        line.desk.fake.answer(Script::streamed(vec![Act::Say(failed)]));
+        let told = line.send().unwrap_err();
+        assert!(told.text.contains("was not finished"), "{}", told.text);
+        assert_eq!((line.generated(), line.desk.fake.asked("/token")), (before + 1, renewals), "a request OpenAI took is never asked again");
+    }
+    let before = line.generated();
+    line.desk.fake.set(|stage| stage.end_access());
+    assert_eq!(line.send().unwrap(), ARTICLE);
+    let made = |line: &Line| line.desk.fake.generations().iter().map(|made| (made.bearer, made.status)).collect::<Vec<_>>();
+    assert_eq!(made(&line)[before..], [(Bearer::Unknown, 401), (Bearer::Plan, 200)]);
+    assert_eq!(line.desk.fake.asked("/token"), renewals + 1);
+
+    line.desk.fake.set(|stage| stage.end_sessions());
+    let told = line.send().unwrap_err();
+    assert!(told.text.contains("Sign in again") && told.text.contains("Nothing was sent.") && told.help == Some(Help::Connection), "{}", told.text);
+    assert_eq!(line.desk.office.find(&line.connection.id).unwrap().health, Health::Over);
+    assert_eq!(line.desk.office.find(&key.id).unwrap().health, Health::Ready);
+    assert!(made(&line).iter().all(|(bearer, _)| *bearer != Bearer::Key), "the key beside it is never used");
+}
+
+#[test]
+fn a_failing_connection_never_turns_to_the_other_one_or_tells_its_secret() {
+    let refusals = |means| match means {
+        Means::Plan => [(429, "subscription_sharing_usage_limit_exceeded", Help::Usage), (403, "subscription_sharing_user_not_eligible", Help::Connection), (404, "model_not_found", Help::Model)],
+        Means::Key => [(429, "insufficient_quota", Help::Billing), (401, "invalid_api_key", Help::Connection), (404, "model_not_found", Help::Model)],
+    };
+    for (means, other) in [(Means::Plan, Bearer::Key), (Means::Key, Bearer::Plan)] {
+        for (status, code, help) in refusals(means) {
+            let line = Line::new(means);
+            match means {
+                Means::Plan => drop(with_key(&line.desk, "Other", OTHER_KEY)),
+                Means::Key => drop(line.desk.connected()),
+            }
+            let bearer = line.desk.office.lend(&line.connection.id).map_err(|trouble| trouble.text()).unwrap().bearer().to_owned();
+            line.desk.fake.answer(Script::refused(status, &json!({"error": {"code": code, "message": format!("Refused for {bearer}")}})));
+            let told = line.send().unwrap_err();
+            assert_eq!(told.help, Some(help), "{}", told.text);
+            assert!(told.text.contains(code) && told.text.contains("Refused for [hidden]"), "{}", told.text);
+            let generations = line.desk.fake.generations();
+            assert_eq!((generations.len(), generations.iter().filter(|made| made.bearer == other).count()), (1, 0), "{code}");
+            assert!(!line.desk.file().contains(&bearer));
+            assert_eq!(line.desk.office.chosen(&line.directory), Choice::One(line.desk.office.find(&line.connection.id).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn a_model_is_suggested_remembered_for_each_connection_and_asked_for_again_when_gone() {
+    let line = Line::new(Means::Key);
+    let other = with_key(&line.desk, "Home", OTHER_KEY);
+    let slug = |line: &Line| line.account().model.map(|model| model.slug);
+    assert_eq!((slug(&line).as_deref(), line.courier().offer().picked), (Some("gpt-api"), false));
+    line.courier().pick(&Model { slug: "gpt-api-small".into(), name: "gpt-api-small".into() }).unwrap();
+    assert_eq!((slug(&line).as_deref(), line.courier().offer().picked), (Some("gpt-api-small"), true));
+    let reopened = line.desk.reopened();
+    assert_eq!(reopened.find(&line.connection.id).unwrap().model.unwrap().slug, "gpt-api-small");
+    assert_eq!(reopened.find(&other.id).unwrap().model, None);
+    line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
+    assert!(line.courier().offer().stale, "a new key may offer other models");
+    assert_eq!(slug(&line).as_deref(), Some("gpt-api-small"), "the choice outlives a new key");
+
+    line.desk.fake.set(|stage| stage.models = Some((200, json!({"data": [{"id": "gpt-6.2-sol"}, {"id": "gpt-6-luna"}, {"id": "gpt-image-3"}]}))));
+    line.courier().find_models().unwrap();
+    assert_eq!(slug(&line), None);
+    assert!(line.courier().offer().note.unwrap().contains("gpt-api-small is no longer offered"));
+    assert_eq!(line.courier().offer().models.len(), 2);
+    let told = line.send().unwrap_err();
+    assert_eq!((told.help, line.generated()), (Some(Help::Model), 0));
+}
+
+#[test]
+fn a_key_that_may_not_list_models_is_still_offered_some() {
+    let line = Line::new(Means::Key);
+    line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
+    line.desk.fake.set(|stage| stage.models = Some((403, json!({"error": {"code": "missing_scope", "message": "No models here"}}))));
+    line.courier().find_models().unwrap();
+    let offer = line.courier().offer();
+    assert!(offer.note.unwrap().contains("may not list its models"));
+    assert_eq!((offer.models[0].slug.as_str(), line.account().model.unwrap().slug.as_str()), ("gpt-6.2-sol", "gpt-6.2-sol"));
+    assert_eq!(line.desk.office.find(&line.connection.id).unwrap().health, Health::Ready, "a list that is refused does not condemn the key");
+    line.desk.fake.set(|stage| stage.models = Some((503, Value::Null)));
+    line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
+    let told = line.courier().find_models().unwrap_err();
+    assert!(told.help == Some(Help::Again) && told.text.contains("which models"), "{}", told.text);
+}
+
+#[test]
+fn a_model_changed_after_approval_is_not_used() {
+    let line = Line::new(Means::Key);
+    let request = line.request();
+    line.courier().pick(&Model { slug: "gpt-api-small".into(), name: "gpt-api-small".into() }).unwrap();
+    let told = line.courier().send(&request, &Flight::new()).unwrap_err();
+    assert_eq!((told.text.as_str(), line.generated()), ("The model for this connection changed. Nothing was sent.", 0));
+}
+
+#[test]
+fn a_walkthrough_that_takes_longer_than_twenty_seconds_is_still_read() {
+    assert!(PATIENCE.overall >= Duration::from_secs(15 * 60) && PATIENCE.idle >= Duration::from_secs(3 * 60) && PATIENCE.idle < PATIENCE.overall);
+    let line = Line::new(Means::Plan);
+    let slow = [vec![Act::Wait(Duration::from_secs(11))], started(ARTICLE), vec![Act::Wait(Duration::from_secs(11)), Act::Say(finished())]].concat();
+    line.desk.fake.answer(Script::streamed(slow));
+    let began = Instant::now();
+    assert_eq!(line.send().unwrap(), ARTICLE);
+    assert!(began.elapsed() > Duration::from_secs(21));
+    assert_eq!(line.generated(), 1);
+}
+
+#[test]
+fn the_body_never_names_a_setting_a_plan_does_not_take() {
+    let model = model("gpt-plan");
+    let asked = |means| Asked { means, bearer: "secret", model: &model, instruction: "Write", input: "Changes", longest: 1 };
+    let names = |means| {
+        let mut names: Vec<String> = body(&asked(means)).as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(Means::Plan), ["input", "instructions", "model", "store", "stream"]);
+    assert_eq!(names(Means::Key), ["input", "instructions", "max_output_tokens", "model", "store", "stream"]);
+    assert!(!body(&asked(Means::Key)).to_string().contains("secret"));
+}

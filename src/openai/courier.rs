@@ -1,5 +1,9 @@
-use super::office::{Choice, Connection, Health, Office, unusable};
-use crate::reader::{Account, Courier, Means, Request};
+use super::{
+    generate::{Asked, cancelled, patience},
+    office::{Choice, Connection, Health, Office, unusable},
+    trouble::{Kind, Trouble},
+};
+use crate::reader::{Account, Answered, Courier, Flight, Help, Means, Model, Offer, Request, Told};
 use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct Connected {
@@ -9,15 +13,8 @@ pub(super) struct Connected {
 
 pub(super) const PLAN_CHARGE: &str = "Your ChatGPT plan. It counts towards the plan's own limits, or uses your ChatGPT credits if you allow that in ChatGPT.";
 const CHANGED: &str = "The connection for this repository changed.";
+const SWITCHED: &str = "The model for this connection changed.";
 pub(super) const KEY_CHARGE: &str = "The OpenAI organization that owns this key, for every token sent and received. This is separate from any ChatGPT plan.";
-
-pub(super) fn account(connection: &Connection) -> Account {
-    let charge = match connection.means {
-        Means::Plan => PLAN_CHARGE,
-        Means::Key => KEY_CHARGE,
-    };
-    Account { id: connection.id.clone(), service: "OpenAI".to_owned(), name: connection.title(), means: connection.means, charge: charge.to_owned() }
-}
 
 pub(super) fn lacking(choice: &Choice) -> Option<String> {
     match choice {
@@ -27,12 +24,96 @@ pub(super) fn lacking(choice: &Choice) -> Option<String> {
     }
 }
 
-impl Courier for Connected {
-    fn account(&self) -> Option<Account> {
+fn help(kind: Kind) -> Option<Help> {
+    Some(match kind {
+        Kind::Limit => Help::Usage,
+        Kind::Funds => Help::Billing,
+        Kind::Spend => Help::Limits,
+        Kind::Model | Kind::Large => Help::Model,
+        Kind::NoPlan | Kind::Ended | Kind::NotEligible | Kind::Registration | Kind::Doubted | Kind::KeyRefused | Kind::Refused => Help::Connection,
+        _ => return None,
+    })
+}
+
+pub(super) fn told(trouble: &Trouble) -> Told {
+    Told { text: trouble.text(), help: help(trouble.kind) }
+}
+
+fn unsent(trouble: &Trouble) -> Told {
+    Told { text: format!("{} Nothing was sent.", trouble.text()), help: help(trouble.kind) }
+}
+
+pub(super) fn account(connection: &Connection, model: Option<Model>) -> Account {
+    let charge = match connection.means {
+        Means::Plan => PLAN_CHARGE,
+        Means::Key => KEY_CHARGE,
+    };
+    Account { id: connection.id.clone(), service: "OpenAI".to_owned(), name: connection.title(), means: connection.means, charge: charge.to_owned(), model }
+}
+
+impl Connected {
+    pub(super) fn account_of(&self, connection: &Connection) -> Account {
+        account(connection, self.office.model(connection))
+    }
+
+    fn chosen(&self) -> Option<Connection> {
         match self.office.chosen(&self.directory) {
-            Choice::One(connection) if connection.health == Health::Ready => Some(account(&connection)),
+            Choice::One(connection) if connection.health == Health::Ready => Some(connection),
             _ => None,
         }
+    }
+
+    fn same(&self, connection: &Connection, approved: &Account) -> Result<(), Told> {
+        let now = self.account_of(connection);
+        if now == *approved {
+            return Ok(());
+        }
+        let what = if now.pays_like(approved) { SWITCHED } else { CHANGED };
+        Err(format!("{what} Nothing was sent.").into())
+    }
+
+    fn stands(&self, approved: &Account) -> Result<(), Told> {
+        match self.office.chosen(&self.directory) {
+            Choice::One(connection) if connection.id == approved.id && connection.health != Health::Ready => Err(unsent(&unusable(&connection))),
+            Choice::One(connection) => self.same(&connection, approved),
+            _ => Err(format!("{CHANGED} Nothing was sent.").into()),
+        }
+    }
+
+    fn written(&self, request: &Request, flight: &Flight) -> Result<String, Told> {
+        let approved = request.identity.account();
+        let Some(model) = &approved.model else { return Err(Told::helped("No model is chosen. Nothing was sent.", Help::Model)) };
+        self.stands(approved)?;
+        let mut loan = self.office.lend(&approved.id).map_err(|trouble| unsent(&trouble))?;
+        let mut renewed = false;
+        loop {
+            self.same(&loan.connection, approved)?;
+            self.stands(approved)?;
+            if flight.stopped() {
+                return Err(told(&cancelled()));
+            }
+            let asked = Asked { means: loan.means, bearer: loan.bearer(), model, instruction: &request.instruction, input: &request.input, longest: request.longest };
+            let trouble = match self.office.service.generate(&asked, &patience(), flight) {
+                Ok(text) => return Ok(text),
+                Err(trouble) => trouble,
+            };
+            if trouble.kind == Kind::Doubted && !renewed {
+                loan = self.office.lend_anew(&loan).map_err(|trouble| unsent(&trouble))?;
+                renewed = true;
+                continue;
+            }
+            flight.landed();
+            if trouble.kind != Kind::Cancelled {
+                self.office.refused(&approved.id, trouble.kind);
+            }
+            return Err(told(&trouble));
+        }
+    }
+}
+
+impl Courier for Connected {
+    fn account(&self) -> Option<Account> {
+        self.chosen().map(|connection| self.account_of(&connection))
     }
 
     fn lacking(&self) -> String {
@@ -43,20 +124,24 @@ impl Courier for Connected {
         self.office.look_again();
     }
 
-    fn send(&self, request: &Request) -> Result<Option<String>, String> {
-        let unsent = |text: String| format!("{text} Nothing was sent.");
-        let approved = request.identity.account();
-        let stands = || match self.office.chosen(&self.directory) {
-            Choice::One(connection) if connection.id == approved.id && connection.health != Health::Ready => Err(unsent(unusable(&connection).text())),
-            Choice::One(connection) if account(&connection) == *approved => Ok(()),
-            _ => Err(unsent(CHANGED.to_owned())),
-        };
-        stands()?;
-        let loan = self.office.lend(&approved.id).map_err(|trouble| unsent(trouble.text()))?;
-        if account(&loan.connection) != *approved {
-            return Err(unsent(CHANGED.to_owned()));
-        }
-        stands()?;
-        Err(unsent("This version of FastKraken cannot write walkthroughs yet.".to_owned()))
+    fn offer(&self) -> Offer {
+        self.chosen().map(|connection| self.office.offer(&connection)).unwrap_or_default()
+    }
+
+    fn find_models(&self) -> Result<(), Told> {
+        let Some(connection) = self.chosen() else { return Ok(()) };
+        self.office.find_models(&connection.id).map_err(|trouble| {
+            let help = help(trouble.kind).unwrap_or(Help::Again);
+            Told::helped(format!("FastKraken asked OpenAI which models this connection offers. {}", trouble.text()), help)
+        })
+    }
+
+    fn pick(&self, model: &Model) -> Result<(), String> {
+        let Some(connection) = self.chosen() else { return Err(self.lacking()) };
+        self.office.pick(&connection.id, model).map(drop).map_err(|trouble| trouble.text())
+    }
+
+    fn send(&self, request: &Request, flight: &Flight) -> Answered {
+        self.written(request, flight).map(Some)
     }
 }

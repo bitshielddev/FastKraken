@@ -1,7 +1,7 @@
 use super::{
     Action,
     brief::Format,
-    courier::Means,
+    courier::{Account, Help, Means, Stage, Told},
     limits::Limits,
     material::{Finding, Key, Left, Material, Part, Refused, Spot, listed, plural},
     proposal::{Proposal, Sending, Step},
@@ -13,23 +13,30 @@ use super::{
 use crate::{
     conflict::size,
     kit,
-    openai::Action::{Connect, Usage},
+    openai::Action::{Billing, Connect, Limits as Ceilings, Usage},
     paging::grouped,
     theme::{px, *},
     view::{self, Desk},
 };
 use gpui::{AnyElement, Context, Div, FocusHandle, FontWeight, Pixels, SharedString, Stateful, Window, div, point, prelude::*, rgb};
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 const LANE: f32 = 760.;
 const NAMES: f32 = 76.;
 const FIRST: usize = 40;
 const SPARE: usize = 8;
 const HEAD: usize = 3;
+const MODEL: &str = "Model";
+const CONNECT: &str = "Connect OpenAI…";
 
-const NOTHING_YET: &str = "Nothing is sent until you choose Generate walkthrough.";
+const NOTHING_YET: &str = "Nothing from this repository is sent until you choose Generate walkthrough.";
+const WRITING: &str = "This can take a few minutes. The article is shown once it is whole and its sources have been checked.";
+const MEANWHILE: &str = "You can read the changes meanwhile, or work in another tab. Closing Reader or opening other changes in it cancels the walkthrough.";
+const FINDING: &str = "Asking which models this connection offers…";
 const NEVER: &str = "FastKraken adds no authors, dates, commit IDs or uncommitted changes, and does not say where this repository is on your Mac. Messages are sent as they were written, less any lines counted here, so they can still name people and commits.";
 const CARE: &str = "Names, messages, deleted lines and the lines around a change can hold private details. Anything that looks like a password or a key is marked and left unticked, but this check cannot find everything. Read the exact text if you are unsure.";
+const SETTINGS: &str = "With it go the model's name and two settings: OpenAI sends the answer as it is written, and does not store it for later retrieval.";
+const CAPPED: &str = "With it go the model's name and three settings: OpenAI sends the answer as it is written, does not store it for later retrieval, and stops at a set length.";
 const TOO_LARGE: &str = "That is more than one request holds. Untick some of it below, and the exact text can be read once it fits.";
 const PICKED: &str = "Each commit's own changes are sent, so commits you skipped are not.";
 const MERGED: &str = "Each commit's own changes are sent. A merge sends everything it brought in, so that can include commits you skipped.";
@@ -102,8 +109,18 @@ pub(super) fn facts(proposal: &Proposal, material: &Material) -> Vec<(&'static s
     }
     let account = proposal.account.as_ref();
     let mut facts = vec![("Sends", sent), ("To", vec![account.map_or_else(|| proposal.lacking.clone(), |account| account.shown())])];
+    facts.extend(account.map(|account| {
+        let name = match &account.model {
+            Some(model) if proposal.offer.picked || proposal.rehearsed => format!("{}.", model.name),
+            Some(model) => format!("{}, suggested by FastKraken.", model.name),
+            None if proposal.asking => FINDING.to_owned(),
+            None => "None is chosen yet.".to_owned(),
+        };
+        (MODEL, vec![name])
+    }));
     facts.extend(account.map(|account| ("Paid by", vec![account.charge.clone()])));
     facts.push(("Left out", vec![leaves(proposal, material), NEVER.to_owned()]));
+    facts.extend(account.map(|account| ("Settings", vec![if account.means == Means::Key { CAPPED } else { SETTINGS }.to_owned()])));
     if !material.notes.is_empty() {
         facts.push(("Note", material.notes.clone()));
     }
@@ -141,12 +158,34 @@ pub(super) fn standing(proposal: &Proposal, limits: &Limits) -> String {
     match (proposal.sending, &proposal.refusal, account) {
         _ if proposal.reading => "Reading the changes…".to_owned(),
         _ if proposal.material.is_none() => "There is nothing to send.".to_owned(),
-        (Sending::Checking, ..) => "Checking that nothing has changed…".to_owned(),
-        (Sending::Going, _, Some(account)) => format!("Sending to {}…", account.service),
+        (Sending::Checking, ..) => "Preparing. Checking that nothing has changed…".to_owned(),
+        (Sending::Going, _, Some(account)) => going(proposal, account),
+        (_, Some(Refusal::Model), _) if proposal.asking => FINDING.to_owned(),
         (Sending::Sent, _, Some(account)) => format!("Sent to {}.", account.shown()),
         (_, Some(refusal), _) => refusal.text(limits),
-        (_, None, Some(account)) => format!("Sends {} to {}.", size(proposal.tally.bytes as u64), account.shown()),
+        (_, None, Some(account)) => {
+            let model = account.model.as_ref().map(|model| format!(", for {}", model.name)).unwrap_or_default();
+            format!("Sends {} to {}{model}.", size(proposal.tally.bytes as u64), account.shown())
+        }
         _ => String::new(),
+    }
+}
+
+fn going(proposal: &Proposal, account: &Account) -> String {
+    let service = &account.service;
+    let writer = account.model.as_ref().map_or(service, |model| &model.name);
+    match proposal.flight().map(|flight| flight.stage()).unwrap_or_default() {
+        Stage::Preparing => format!("Sending the changes to {service}…"),
+        Stage::Waiting => format!("Sent. Waiting for {writer} to begin…"),
+        Stage::Writing(words) => format!("{writer} is writing, {} so far…", plural(words, "word")),
+        Stage::Landed => "Checking the article and its sources…".to_owned(),
+    }
+}
+
+pub(super) fn lasted(time: Duration) -> String {
+    match time.as_secs() {
+        seconds @ 0..60 => plural(seconds as usize, "second"),
+        seconds => format!("{} min {:02} s", seconds / 60, seconds % 60),
     }
 }
 
@@ -169,6 +208,33 @@ fn fact(name: &'static str, value: Div) -> Div {
         .gap_3()
         .child(div().w(px(NAMES)).flex_shrink_0().pt(px(1.)).text_size(px(TEXT_BASE)).line_height(px(19.)).text_color(rgb(palette().text_3)).child(name))
         .child(value.flex_1().min_w_0().flex().flex_col().gap_1())
+}
+
+fn aid<T: Desk>(help: Help, cx: &Context<T>) -> Stateful<Div> {
+    let (label, action) = match help {
+        Help::Usage => ("Manage usage", view::Action::OpenAi(Usage)),
+        Help::Billing => ("Open billing", view::Action::OpenAi(Billing)),
+        Help::Limits => ("Open limits", view::Action::OpenAi(Ceilings)),
+        Help::Connection => ("Change connection…", view::Action::OpenAi(Connect)),
+        Help::Model => ("Choose another model", act(Step::Models(true))),
+        Help::Again => ("Ask again", act(Step::FindModels)),
+    };
+    kit::btn("reader-help-with-it", label).small().on(action, cx)
+}
+
+fn said<T: Desk>(told: &Told, cx: &Context<T>) -> Div {
+    let aid = told.help.map(|help| aid(help, cx));
+    div().flex().flex_col().gap_2().child(alert(told.text.clone())).children(aid.map(|aid| div().flex().child(aid)))
+}
+
+fn models<T: Desk>(proposal: &Proposal, cx: &Context<T>) -> Div {
+    let chosen = proposal.account.as_ref().and_then(|account| account.model.as_ref());
+    let each = proposal.offer.models.iter().enumerate().map(|(at, model)| {
+        let on = chosen.is_some_and(|chosen| chosen.slug == model.slug);
+        let one = kit::btn(("reader-model", at), model.name.clone()).small().selected(on).tip(model.slug.clone());
+        one.on(act(Step::Model(model.clone())), cx)
+    });
+    div().flex().flex_col().gap_2().child(div().flex().flex_wrap().gap_1().children(each)).children(proposal.offer.note.clone().map(words))
 }
 
 fn alert(text: String) -> Div {
@@ -266,7 +332,7 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> [Div;
         .gap_1()
         .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Create walkthrough"))
         .child(words(NOTHING_YET));
-    let top = div().pt(px(28.)).pb(px(20.)).flex().flex_col().gap(px(18.)).child(title).children(proposal.told.clone().map(alert));
+    let top = div().pt(px(28.)).pb(px(20.)).flex().flex_col().gap(px(18.)).child(title).children(proposal.told.as_ref().map(|told| said(told, cx)));
     if let Some(refused) = &proposal.refused {
         let failed = matches!(refused, Refused::Failed(_));
         let again = div().flex().child(kit::btn("reader-proposal-again", "Try again").on(act(Step::Again), cx));
@@ -278,19 +344,25 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> [Div;
     };
     let mut exact = proposal.readable().then(|| stopping(kit::link("reader-exact", "Read the exact text", act(Step::Exact(true)), cx), proposal, 0, 0));
     let large = matches!(proposal.refusal, Some(Refusal::Large { .. }));
+    let unchosen = proposal.account.as_ref().is_some_and(|account| account.model.is_none());
+    let open = !proposal.offer.models.is_empty() && !proposal.locked() && (proposal.picking || unchosen);
     let facts = facts(proposal, material).into_iter().map(|(name, told)| {
         let sends = name == "Sends";
         let first = if sends && large { palette().modified } else { palette().text };
         let told = told.into_iter().enumerate().map(|(at, text)| words(text).when(at == 0, |d| d.text_color(rgb(first))));
         let more = match name {
             "Sends" => exact.take(),
+            MODEL if !proposal.locked() && !open && !proposal.offer.models.is_empty() => {
+                Some(kit::link("reader-change-model", "Change…", act(Step::Models(true)), cx))
+            }
             "To" if !proposal.rehearsed && !proposal.locked() => {
-                let label = if proposal.account.is_some() { "Change…" } else { "Connect OpenAI…" };
+                let label = if proposal.account.is_some() { "Change…" } else { CONNECT };
                 Some(stopping(kit::link("reader-connect", label, view::Action::OpenAi(Connect), cx), proposal, 0, 1))
             }
             _ => None,
         };
-        fact(name, div().children(told).children(more.map(|more| div().flex().child(more))))
+        let list = (name == MODEL && open).then(|| models(proposal, cx));
+        fact(name, div().children(told).children(more.map(|more| div().flex().child(more))).children(list))
     });
     let facts = div().flex().flex_col().gap(px(10.)).children(facts.collect::<Vec<_>>());
     let flagged = proposal.flagged();
@@ -420,15 +492,26 @@ fn paying<T: Desk>(proposal: &Proposal, cx: &Context<T>) -> Option<Div> {
     Some(div().flex().items_center().gap_2().child(kit::muted(text)).children(usage))
 }
 
+fn unconnected(proposal: &Proposal) -> bool {
+    proposal.material.is_some() && proposal.account.is_none() && !proposal.rehearsed
+}
+
 fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
     let busy = proposal.reading || matches!(proposal.sending, Sending::Checking | Sending::Going);
-    let told = proposal.told.is_some() && proposal.exact.is_some();
-    let text = if told { proposal.told.clone().unwrap_or_default() } else { standing(proposal, limits) };
-    let sent = proposal.sending == Sending::Sent;
-    let leaving = match proposal.sending {
-        Sending::Sent => "Close this without sending anything more",
-        Sending::Going => "Close this. The request is already on its way",
-        _ => "Close this. Nothing is sent",
+    let told = proposal.told.as_ref().filter(|_| proposal.exact.is_some());
+    let text = told.map_or_else(|| standing(proposal, limits), |told| told.text.clone());
+    let (sent, going) = (proposal.sending == Sending::Sent, proposal.locked());
+    let (leave, leaving) = match proposal.sending {
+        Sending::Sent => ("Back to the changes", "Close this without sending anything more"),
+        Sending::Going => ("Read meanwhile", "Go back to the changes. The walkthrough is still written (Esc)"),
+        _ => ("Not now", "Close this. Nothing is sent"),
+    };
+    let next = if going {
+        kit::btn("reader-cancel", "Cancel").tip("Stop this request").on(act(Step::Cancel), cx)
+    } else if unconnected(proposal) {
+        kit::btn("reader-connect-first", CONNECT).primary().on(view::Action::OpenAi(Connect), cx)
+    } else {
+        kit::btn("reader-generate", "Generate walkthrough").primary().enabled(proposal.ready()).on(act(Step::Generate), cx)
     };
     div()
         .min_h(px(48.))
@@ -444,13 +527,29 @@ fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
         .when(busy, |d| d.child(kit::spinner("reader-proposal-busy")))
         .when(sent, |d| d.child(kit::icon("ok").size(px(14.)).text_color(rgb(palette().added))))
         .child(div().flex_1().min_w_0().flex().flex_col().child(words(text)).children(paying(proposal, cx)))
-        .child(kit::btn("reader-not-now", if sent { "Back to the changes" } else { "Not now" }).tip(leaving).on(act(Step::Leave), cx).flex_shrink_0())
-        .child(kit::btn("reader-generate", "Generate walkthrough").primary().enabled(proposal.ready()).on(act(Step::Generate), cx).flex_shrink_0())
+        .child(kit::btn("reader-not-now", leave).tip(leaving).on(act(Step::Leave), cx).flex_shrink_0())
+        .child(next.flex_shrink_0())
+}
+
+fn waiting(proposal: &Proposal) -> Div {
+    let time = proposal.flight().map(|flight| lasted(flight.lasted())).unwrap_or_default();
+    let to = proposal.account.as_ref().map(|account| {
+        let model = account.model.as_ref().map(|model| format!(", for {}", model.name)).unwrap_or_default();
+        format!("One request was made to {}{model}. {}", account.shown(), account.charge)
+    });
+    let title = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(kit::spinner("reader-writing"))
+        .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Writing the walkthrough"))
+        .child(kit::muted(time));
+    lane(div().pt(px(48.)).flex().flex_col().gap(px(14.)).child(title).child(words(WRITING)).child(words(MEANWHILE)).children(to.map(words)))
 }
 
 fn exactly<T: Desk>(proposal: &Proposal, cx: &Context<T>) -> Div {
     let tally = &proposal.tally;
-    let about = format!("{}, about {} tokens. This is everything that is sent.", size(tally.bytes as u64), rounded(tally.tokens));
+    let about = format!("{}, about {} tokens. This is everything that is sent about your changes.", size(tally.bytes as u64), rounded(tally.tokens));
     div()
         .h(px(40.))
         .flex_shrink_0()
@@ -475,6 +574,9 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, proposal: &Proposal, window:
             .children(find)
             .child(sheet::whole(app.ui(), open, prose, window, cx))
             .child(foot(proposal, limits, cx));
+    }
+    if proposal.locked() {
+        return shell.child(div().id("reader-waiting").flex_1().min_h_0().px(px(28.)).overflow_y_scroll().child(waiting(proposal))).child(foot(proposal, limits, cx));
     }
     follow(proposal, window);
     let desk = cx.entity().downgrade();

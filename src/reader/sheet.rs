@@ -33,7 +33,8 @@ const PICTURE: f32 = 420.;
 const TINT: u8 = 0x2e;
 const WRITTEN: &str = "AI walkthrough";
 const PROOF: &str = "A numbered reference opens what a claim rests on. It shows where to look and does not prove the claim.";
-const OUTDATED: &str = "The commits changed after this was written, so it may no longer describe them.";
+const OUTDATED: &str = "Changes updated";
+const SINCE: &str = "The commits changed after this was written, so it may no longer describe them, and its sources cannot be opened from here.";
 const EARLIER: &str = "The file as this commit left it. Later commits here may change it again.";
 
 fn remark(text: String) -> Div {
@@ -681,7 +682,7 @@ fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
         .flex_shrink_0()
         .child(kit::icon("pencil").size(px(12.)).text_color(rgb(palette().accent)))
         .child(small(WRITTEN.to_owned(), palette().text).font_weight(FontWeight::SEMIBOLD));
-    let again = kit::btn("reader-told-again", "Generate again…").small().on(view::Action::Reader(Action::Propose(super::Step::Open)), cx);
+    let again = kit::btn("reader-told-again", "Generate again").small().on(view::Action::Reader(Action::Propose(super::Step::Open)), cx);
     Some(
         div()
             .flex()
@@ -689,7 +690,10 @@ fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
             .gap(px(4.))
             .child(div().flex().flex_wrap().gap_x_3().child(label).child(small(told.covered(), palette().text_2)))
             .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)))
-            .when(open.outdated(), |d| d.child(div().pt(px(6.)).flex().items_center().gap_3().child(remark(OUTDATED.to_owned())).child(again))),
+            .when(open.outdated(), |d| {
+                let line = div().flex().items_center().gap_2().child(small(OUTDATED.to_owned(), palette().modified).font_weight(FontWeight::SEMIBOLD)).child(small("·".to_owned(), palette().text_3)).child(again);
+                d.child(div().pt(px(6.)).flex().flex_col().gap_1().child(line).child(remark(SINCE.to_owned())))
+            }),
     )
 }
 

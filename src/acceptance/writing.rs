@@ -1,0 +1,346 @@
+use super::{
+    openai_mock::{Act, Bearer, Fake, Generation, Script, event, started},
+    reader::{lines, local, same},
+    walkthrough::COMMAND,
+    *,
+};
+use crate::{
+    commands::{self, Target},
+    openai,
+    reader::{
+        Action as Read, Base, Help, LIMITS, Means, Mode, Model, Request, Scope, Sending, Stage, Step, To, atlas_article,
+        atlas::{Atlas, Edit, FEATURE, Remote},
+    },
+    tabs,
+};
+
+const HALF: &str = "The half that was written before the line broke";
+
+fn finished() -> Act {
+    Act::Say(event(&json!({"type": "response.completed", "response": {"status": "completed", "output": []}})))
+}
+
+fn crumbled(text: &str) -> Script {
+    let whole: Vec<u8> = started(text).into_iter().chain([finished()]).flat_map(|act| if let Act::Say(bytes) = act { bytes } else { Vec::new() }).collect();
+    Script::streamed(whole.chunks(7).map(|part| Act::Say(part.to_vec())).collect())
+}
+
+fn paused(text: &str) -> Script {
+    let letters: Vec<char> = text.chars().collect();
+    let (first, rest) = letters.split_at(letters.len() / 2);
+    let late = event(&json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": rest.iter().collect::<String>()}));
+    let acts = started(&first.iter().collect::<String>()).into_iter().chain([Act::Hold, Act::Say(late), finished()]);
+    Script::streamed(acts.collect())
+}
+
+impl Replay<'_> {
+    pub(super) fn drafted(&mut self) -> Result<Request> {
+        self.tab.read_with(self.cx, |tab, _| tab.ui.reader.drafted())?.ok_or_else(|| "Nothing is ready to be sent".into())
+    }
+
+    fn failed_with(&mut self) -> Result<(String, Option<Help>)> {
+        let told = self.tab.read_with(self.cx, |tab, _| {
+            let preview = tab.ui.reader.preview()?;
+            Some((preview.sending(), preview.told()?.to_owned(), preview.help()))
+        })?;
+        match told {
+            Some((Sending::Failed, text, help)) => Ok((text, help)),
+            told => Err(format!("Expected a failure, got {told:?}").into()),
+        }
+    }
+
+    pub(super) async fn written(&mut self, fake: &Fake, what: &str) -> Result<Generation> {
+        self.ask(Step::Open)?;
+        self.previewed(what).await?;
+        let (request, before) = (self.drafted()?, fake.generations().len());
+        fake.set(|stage| stage.article = atlas_article(&request));
+        for _ in 0..3 {
+            self.ask(Step::Generate)?;
+        }
+        self.until(what, |tab| tab.ui.reader.telling() && !tab.ui.reader.proposing()).await?;
+        self.landed(what).await?;
+        self.says("Every fifth line now says how high it is")?;
+        let generations = fake.generations();
+        same(&format!("The requests for {what}"), &generations.len(), &(before + 1))?;
+        let made = generations[before].clone();
+        let told = (made.status, made.body["input"][0]["content"].as_str(), made.body["instructions"].as_str(), made.body["store"].as_bool());
+        same(&format!("What was sent for {what}"), &told, &(200, Some(request.input.as_str()), Some(request.instruction.as_str()), Some(false)))?;
+        Ok(made)
+    }
+
+    pub(super) async fn refused_by_openai(&mut self, fake: &Fake, script: Script, words: &str, help: Option<Help>) -> Result<()> {
+        self.ask(Step::Open)?;
+        self.previewed(words).await?;
+        let before = fake.generations().len();
+        fake.answer(script);
+        self.ask(Step::Generate)?;
+        self.ask(Step::Generate)?;
+        self.until(words, |tab| tab.ui.reader.sending() == Some(Sending::Failed)).await?;
+        self.previewed(words).await?;
+        let (told, offered) = self.failed_with()?;
+        if !told.contains(words) || offered != help {
+            return Err(format!("Expected {words:?} with {help:?}, got {told:?} with {offered:?}").into());
+        }
+        self.cx.background_executor().timer(Duration::from_millis(30)).await;
+        same(&format!("The requests after {words:?}"), &fake.generations().len(), &(before + 1))
+    }
+
+    async fn on_air(&mut self, fake: &Fake, what: &str) -> Result<usize> {
+        self.ask(Step::Open)?;
+        self.previewed(what).await?;
+        let request = self.drafted()?;
+        fake.set(|stage| stage.paused = true);
+        fake.answer(paused(&atlas_article(&request)));
+        self.ask(Step::Generate)?;
+        self.until(what, |tab| tab.ui.reader.preview().is_some_and(|preview| matches!(preview.stage(), Some(Stage::Writing(words)) if words > 20))).await?;
+        Ok(fake.generations().len())
+    }
+
+    async fn hung_up(&mut self, fake: &Fake, what: &str) -> Result<()> {
+        for _ in 0..400 {
+            if fake.generations().last().is_some_and(|made| made.hung_up) {
+                fake.set(|stage| stage.paused = false);
+                self.cx.background_executor().timer(Duration::from_millis(30)).await;
+                return Ok(());
+            }
+            self.cx.background_executor().timer(Duration::from_millis(5)).await;
+        }
+        Err(format!("The connection stayed open after {what}").into())
+    }
+
+    fn article_there(&mut self) -> Result<Option<Vec<String>>> {
+        let there = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.walkthrough().is_some())?;
+        if there { self.written_there().map(Some) } else { Ok(None) }
+    }
+
+    fn notice_says(&mut self, text: &str) -> Result<()> {
+        let told = self.tab.read_with(self.cx, |tab, _| tab.ui.notices.text())?;
+        if told.contains(text) { Ok(()) } else { Err(format!("No notice says {text:?}: {told:?}").into()) }
+    }
+
+    pub(super) async fn write_walkthroughs(&mut self, dir: &Path, fake: &Fake) -> Result<()> {
+        self.start("RDR10");
+        let atlas = self.atlas(dir, "stream", Remote::Plain).await?;
+        self.choose(&local(FEATURE), "branch.read")?;
+        self.landed("the branch to have written about").await?;
+        self.unrehearsed()?;
+        let plan = self.cx.update(|cx| openai::office(cx).connections())?.into_iter().find(|held| held.means == Means::Plan).ok_or("The plan is gone")?.id;
+        self.ask(Step::Open)?;
+        self.previewed("the preview before choosing who pays").await?;
+        self.action(Action::OpenAi(openai::Action::Connect))?;
+        self.action(Action::OpenAi(openai::Action::Choose(Some(plan.clone()))))?;
+        self.previewed("the preview for the plan").await?;
+        self.in_crumbs(fake).await?;
+        self.broken_streams(fake).await?;
+        self.another_model(fake).await?;
+        self.cancelled_at_once(fake).await?;
+        self.left_for_something_else(&atlas, fake, &plan).await?;
+        self.behind_another_tab(dir, fake).await?;
+        self.commits_arrive_meanwhile(&atlas, fake).await?;
+        let keys = fake.generations().iter().filter(|made| made.bearer == Bearer::Key).map(|made| made.body["max_output_tokens"].is_null()).collect::<Vec<_>>();
+        same("The requests paid by key without a limit", &keys.contains(&true), &false)?;
+        self.pass();
+        Ok(())
+    }
+
+    async fn in_crumbs(&mut self, fake: &Fake) -> Result<()> {
+        let request = self.drafted()?;
+        let before = fake.generations().len();
+        fake.answer(crumbled(&atlas_article(&request)));
+        for _ in 0..4 {
+            self.ask(Step::Generate)?;
+        }
+        self.until("the article in crumbs", |tab| tab.ui.reader.telling() && !tab.ui.reader.proposing()).await?;
+        self.landed("the article in crumbs").await?;
+        self.says("Now two of them speak up: one says 100 m, the other 200 m.")?;
+        same("The requests after four clicks", &fake.generations().len(), &(before + 1))
+    }
+
+    async fn broken_streams(&mut self, fake: &Fake) -> Result<()> {
+        let before = self.article_there()?;
+        let half = || started(&format!("<h1>{HALF}</h1><p>It goes on"));
+        let with = |end: serde_json::Value| Script::streamed([half(), vec![Act::Say(event(&end))]].concat());
+        let refused = |status, code: &str| Script::refused(status, &json!({"error": {"code": code, "message": "In the words of OpenAI"}}));
+        let long = format!("<h1>Long</h1><p>{}</p>", "a word ".repeat(LIMITS.article / 7 + 10));
+        let limited = Script { heads: vec![("Retry-After", "7".to_owned())], ..refused(429, "rate_limit_exceeded") };
+        openai::hurry_replay(Some(openai::Patience { connect: Duration::from_secs(2), idle: Duration::from_millis(400), overall: Duration::from_secs(20) }));
+        let cases = [
+            (Script::streamed([half(), vec![Act::Cut]].concat()), "The article stopped before its end", None),
+            (Script::streamed([half(), vec![Act::Wait(Duration::from_secs(2))]].concat()), "OpenAI sent nothing more", None),
+            (with(json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "In the words of OpenAI"}}})), "In the words of OpenAI", None),
+            (with(json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}})), "the longest one allowed", None),
+            (Script::streamed(vec![Act::Say(b"data: {\"type\":\n\n".to_vec())]), "not in the form FastKraken expects", None),
+            (Script::article("Sorry, I cannot tell."), "No article can be shown.", None),
+            (Script::article(&long), "the longest FastKraken shows", None),
+            (limited, "Wait 7 seconds", None),
+            (refused(429, "subscription_sharing_usage_limit_exceeded"), "usage limit was reached", Some(Help::Usage)),
+            (refused(400, "context_length_exceeded"), "read fewer commits", Some(Help::Model)),
+        ];
+        for (script, words, help) in cases {
+            self.refused_by_openai(fake, script, words, help).await?;
+            let drawn = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| preview.ready()))?;
+            same("Whether it can be asked again by hand", &drawn, &Some(true))?;
+        }
+        openai::hurry_replay(None);
+        self.ask(Step::Leave)?;
+        self.landed("the article from before").await?;
+        let after = self.article_there()?;
+        same("The article after ten that failed", &after, &before)?;
+        match after.unwrap_or_default().iter().find(|text| text.contains(HALF)) {
+            Some(text) => Err(format!("Half an article is shown: {text:?}").into()),
+            None => Ok(()),
+        }
+    }
+
+    async fn another_model(&mut self, fake: &Fake) -> Result<()> {
+        let listed = |slugs: &[&str]| json!({"models": slugs.iter().map(|slug| json!({"slug": slug, "display_name": slug.to_uppercase(), "visibility": "list"})).collect::<Vec<_>>()});
+        fake.set(|stage| stage.models = Some((200, listed(&["gpt-plan", "gpt-second"]))));
+        self.ask(Step::Open)?;
+        self.ask(Step::FindModels)?;
+        self.previewed("the models asked for again").await?;
+        let missing = Script::refused(404, &json!({"error": {"code": "model_not_found", "param": "model", "message": "Not for you"}}));
+        self.refused_by_openai(fake, missing, "does not offer GPT-PLAN to this connection", Some(Help::Model)).await?;
+        self.ask(Step::Models(true))?;
+        let offered = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| preview.offer().models.clone()))?.unwrap_or_default();
+        let second = offered.get(1).cloned().ok_or("Only one model is offered")?;
+        self.ask(Step::Model(second.clone()))?;
+        self.previewed("the other model").await?;
+        let made = self.written(fake, "the article by the other model").await?;
+        same("The model that wrote it", &made.body["model"].as_str(), &Some("gpt-second"))?;
+        self.cx.update(openai::start_again)?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview after a relaunch").await?;
+        let model = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| tab.ui.reader.preview().and_then(|preview| preview.account()?.model.clone()));
+        same("The model after a relaunch", &model(self)?, &Some(second))?;
+        fake.set(|stage| stage.models = None);
+        self.ask(Step::FindModels)?;
+        self.previewed("the preview once that model is gone").await?;
+        let (ready, asking) = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| (preview.ready(), preview.asking())))?.unwrap_or_default();
+        same("What a model that is gone leaves", &(model(self)?, ready, asking), &(None, false, false))?;
+        self.ask(Step::Model(Model { slug: "gpt-plan".into(), name: "GPT Plan".into() }))?;
+        self.previewed("the first model again").await?;
+        same("The model chosen again", &model(self)?.map(|model| model.slug), &Some("gpt-plan".to_owned()))
+    }
+
+    async fn cancelled_at_once(&mut self, fake: &Fake) -> Result<()> {
+        self.ask(Step::Leave)?;
+        self.landed("the article before a change of mind").await?;
+        let before = self.article_there()?;
+        let count = self.on_air(fake, "a walkthrough to cancel").await?;
+        self.ask(Step::Cancel)?;
+        let (told, help) = self.failed_with()?;
+        let said = (told.contains("You cancelled"), told.contains("toward your usage"), help);
+        same("What cancelling says at once", &said, &(true, true, None))?;
+        self.hung_up(fake, "cancelling").await?;
+        self.previewed("the preview after cancelling").await?;
+        self.ask(Step::Leave)?;
+        self.landed("the article after cancelling").await?;
+        same("What cancelling leaves", &(self.article_there()? == before, fake.generations().len()), &(true, count))?;
+
+        let count = self.on_air(fake, "a walkthrough to cancel from the page").await?;
+        self.ask(Step::Leave)?;
+        self.read_action(Read::Read(Mode::Files))?;
+        self.seen("the files meanwhile").await?;
+        let writing = self.tab.read_with(self.cx, |tab, cx| {
+            let entry = commands::find(COMMAND).map(|command| (command.title)(&tab.ui, &Target::Repo).to_string());
+            let cancel = commands::find("reader.cancel-walkthrough").and_then(|command| commands::entry(command, &tab.ui, &Target::Repo, cx)).is_some();
+            (tab.ui.reader.writing(), entry, cancel)
+        })?;
+        same("What is offered while it is written", &writing, &(true, Some("See the walkthrough being written".to_owned()), true))?;
+        self.ask(Step::Cancel)?;
+        self.notice_says("You cancelled the walkthrough.")?;
+        self.hung_up(fake, "cancelling from the page").await?;
+        same("The requests after cancelling twice", &fake.generations().len(), &count)
+    }
+
+    async fn left_for_something_else(&mut self, atlas: &Atlas, fake: &Fake, plan: &str) -> Result<()> {
+        let count = self.on_air(fake, "a walkthrough of changes that are left").await?;
+        self.read_action(Read::Open(Scope::Commit(atlas.metres.clone())))?;
+        self.hung_up(fake, "opening other changes").await?;
+        self.notice_says("Other changes were opened in Reader")?;
+        self.seen("the other changes").await?;
+        same("The article among other changes", &(self.article_there()?, fake.generations().len()), &(None, count))?;
+
+        self.read_action(Read::Open(Scope::Branch { branch: FEATURE.into(), base: Base::Suggested }))?;
+        self.seen("the branch again").await?;
+        self.on_air(fake, "a walkthrough compared anew").await?;
+        self.read_action(Read::Base(Base::Commit(atlas.metres.clone())))?;
+        self.hung_up(fake, "another base").await?;
+        self.notice_says("compared with something else")?;
+        self.seen("the branch from another base").await?;
+
+        self.on_air(fake, "a walkthrough whose account goes").await?;
+        self.agreed(openai::Action::Disconnect(plan.to_owned()), "the account disconnected").await?;
+        self.hung_up(fake, "disconnecting").await?;
+        self.previewed("the preview without its account").await?;
+        let told = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().and_then(|preview| preview.told().map(str::to_owned)))?.unwrap_or_default();
+        let ready = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().is_some_and(|preview| preview.ready()))?;
+        same("What disconnecting leaves", &(told.contains("changed or disconnected"), ready, self.article_there()?), &(true, false, None))?;
+        self.action(Action::OpenAi(openai::Action::Connect))?;
+        self.signing_in(openai::Who::Saved { id: plan.to_owned(), consent: false }, "the account signed in again").await?;
+        self.previewed("the preview with its account again").await?;
+
+        self.on_air(fake, "a walkthrough that Reader is closed on").await?;
+        self.read_closed().await?;
+        self.hung_up(fake, "closing Reader").await?;
+        self.notice_says("Reader was closed")?;
+        self.choose(&local(FEATURE), "branch.read")?;
+        self.seen("the branch after closing Reader").await?;
+        same("The article after closing Reader", &(self.article_there()?, fake.generations().len()), &(None, count + 3))
+    }
+
+    async fn behind_another_tab(&mut self, dir: &Path, fake: &Fake) -> Result<()> {
+        let home = self.tab.read_with(self.cx, |tab, _| tab.repo.as_ref().map(|repo| repo.root.clone()))?.ok_or("No repository is open")?;
+        let first = self.tab.tabs(self.cx)?.1;
+        let count = self.on_air(fake, "a walkthrough behind another tab").await?;
+        let other = Self::sheet(dir, "beside", Remote::Absent)?;
+        let (path, root) = (other.root.clone(), other.root.clone());
+        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx))?;
+        self.until("the other tab in front", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&local("main")).is_some()).await?;
+        let second = self.tab.tabs(self.cx)?.1;
+        fake.set(|stage| stage.paused = false);
+        for _ in 0..400 {
+            if self.tab.read_tab(self.cx, first, |tab, _| tab.ui.reader.telling())?.unwrap_or_default() {
+                break;
+            }
+            self.cx.background_executor().timer(Duration::from_millis(5)).await;
+        }
+        let front = self.tab.read_with(self.cx, |tab, _| (tab.repo.as_ref().map(|repo| repo.root.clone()), tab.ui.reader.open(), tab.ui.reader.walkthrough().is_some()))?;
+        same("The tab in front when the article came", &(self.tab.tabs(self.cx)?.1, front), &(second, (Some(other.root.clone()), false, false)))?;
+        self.action(Action::Tabs(tabs::Action::Show(first)))?;
+        self.until("the first tab with its article", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == home) && tab.ui.reader.telling()).await?;
+        self.landed("the article written behind another tab").await?;
+        self.says("Every fifth line now says how high it is")?;
+        same("The requests for a tab that was behind", &fake.generations().len(), &count)
+    }
+
+    async fn commits_arrive_meanwhile(&mut self, atlas: &Atlas, fake: &Fake) -> Result<()> {
+        let count = self.on_air(fake, "a walkthrough overtaken by a commit").await?;
+        let coast = atlas.commit(91, &[&atlas.guide], &[Edit::write("src/coast.rs", "pub struct Coast;\n")], "Start the coast")?;
+        atlas.branch(FEATURE, &coast)?;
+        self.tip_listed(FEATURE, &coast).await?;
+        self.until("the new commit in Reader", move |tab| tab.ui.reader.resolved().is_some_and(|found| found.commits.contains(&coast))).await?;
+        same("Whether it is still written", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.writing())?, &true)?;
+        fake.set(|stage| stage.paused = false);
+        self.until("the overtaken article", |tab| tab.ui.reader.telling() && !tab.ui.reader.proposing()).await?;
+        self.landed("the overtaken article").await?;
+        same("Whether the article is told to be of before", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.outdated())?, &true)?;
+        let there = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        self.read_action(Read::Follow(To::Cite(0)))?;
+        self.landed("an excerpt of before").await?;
+        self.read_action(Read::Follow(To::Source(0)))?;
+        self.landed("a source of before").await?;
+        self.notice_says("The commits changed after this was written")?;
+        let after = self.tab.read_with(self.cx, |tab, _| (tab.ui.reader.at().cloned(), tab.ui.reader.telling()))?;
+        same("Where a source of before leads", &after, &(there, true))?;
+        self.ask(Step::Open)?;
+        self.previewed("a fresh preview after the commit").await?;
+        let commits = lines(atlas, &["rev-list", &format!("{}..{FEATURE}", atlas.metres)])?.len();
+        let held = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.resolved().map(|found| found.commits.len()))?;
+        let request = self.drafted()?;
+        same("What a fresh preview holds", &(request.input.contains("src/coast.rs"), held >= Some(commits)), &(true, true))?;
+        self.cx.background_executor().timer(Duration::from_millis(50)).await;
+        same("The requests after a new commit", &fake.generations().len(), &count)?;
+        self.read_closed().await
+    }
+}

@@ -182,7 +182,7 @@ fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
 }
 
 pub(crate) fn walkthrough_offer(ui: &Ui) -> Option<Result<(), &'static str>> {
-    let open = ui.reader.open.as_ref().filter(|open| ui.reader.walkthroughs() && !ui.reader.quiet && open.proposing().is_none())?;
+    let open = ui.reader.open.as_ref().filter(|open| !ui.reader.quiet && open.proposing().is_none())?;
     Some(proposal::offered(open).map_or(Ok(()), Err))
 }
 
@@ -264,7 +264,11 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         })
         .children(walkthrough_offer(ui).map(|offer| {
             let tip = offer.err().unwrap_or("Have these changes explained in an article. You see what would be sent first");
-            let create = kit::btn("reader-walkthrough", "Create walkthrough…").icon("pencil").enabled(offer.is_ok()).tip(tip).bare(!roomy);
+            let create = if ui.reader.writing() {
+                kit::btn("reader-walkthrough", "Writing walkthrough…").icon("pencil").selected(true).tip("See how far it is, or cancel it")
+            } else {
+                kit::btn("reader-walkthrough", "Create walkthrough…").icon("pencil").enabled(offer.is_ok()).tip(tip).bare(!roomy)
+            };
             view::held(create.on(reader(Action::Propose(Step::Open)), cx))
         }))
         .when(plain, |d| {

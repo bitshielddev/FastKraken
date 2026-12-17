@@ -2,13 +2,16 @@ use super::{
     grant::{Grant, SCOPE},
     trouble::{Kind, Said, Trouble, clean, held, shape},
 };
+pub(crate) use crate::reader::Model;
 use crate::reader::Means;
 use serde_json::{Value, json};
 use std::{sync::OnceLock, time::Duration};
 use ureq::{
     Agent, Body,
+    config::ConfigBuilder,
     http::Response,
     tls::{RootCerts, TlsConfig},
+    typestate::AgentScope,
 };
 use url::Url;
 
@@ -47,12 +50,6 @@ pub(crate) fn serve_replay_from(base: &str) -> Result<(), String> {
         return Err("The replay already stands in for OpenAI at another address.".into());
     }
     Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Model {
-    pub(crate) slug: String,
-    pub(crate) name: String,
 }
 
 pub(super) struct Exchange<'a> {
@@ -94,20 +91,21 @@ pub(super) enum Renewed {
 pub(crate) struct Service {
     http: Agent,
     sign_in: String,
-    api: String,
+    pub(super) api: String,
 }
 
-fn agent(loopback: bool) -> Agent {
+pub(super) fn safe(loopback: bool) -> ConfigBuilder<AgentScope> {
     let builder = Agent::config_builder()
         .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .https_only(!loopback)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_connect(Some(CONNECT))
-        .timeout_global(Some(OVERALL))
         .user_agent(concat!("FastKraken/", env!("CARGO_PKG_VERSION")));
-    let builder = if loopback { builder.proxy(None) } else { builder };
-    builder.build().into()
+    if loopback { builder.proxy(None) } else { builder }
+}
+
+fn agent(loopback: bool) -> Agent {
+    safe(loopback).timeout_connect(Some(CONNECT)).timeout_global(Some(OVERALL)).build().into()
 }
 
 impl Service {
@@ -124,9 +122,12 @@ impl Service {
         Self { http: agent(true), sign_in: origin.clone(), api: origin }
     }
 
-    fn allowed(&self) -> Result<(), Trouble> {
-        let local = [&self.sign_in, &self.api].iter().all(|origin| origin.starts_with("http://127.0.0.1:"));
-        if (cfg!(test) || crate::acceptance::replaying()) && !local {
+    pub(super) fn local(&self) -> bool {
+        [&self.sign_in, &self.api].iter().all(|origin| origin.starts_with("http://127.0.0.1:"))
+    }
+
+    pub(super) fn allowed(&self) -> Result<(), Trouble> {
+        if (cfg!(test) || crate::acceptance::replaying()) && !self.local() {
             return Err(Trouble::new(Kind::Local, "Tests and replays never contact OpenAI.", ""));
         }
         Ok(())
@@ -312,7 +313,7 @@ impl Service {
 }
 
 pub(super) const UNCONFIRMED: &str = "OpenAI did not confirm the sign-out.";
-const LATER: &str = "Try again in a while. If it keeps happening, this version of FastKraken may no longer match OpenAI's service.";
+pub(super) const LATER: &str = "Try again in a while. If it keeps happening, this version of FastKraken may no longer match OpenAI's service.";
 pub(super) const OVER: &[&str] =
     &["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"];
 
@@ -320,7 +321,7 @@ fn host(place: &str) -> String {
     Url::parse(place).ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default()
 }
 
-fn reason(error: &ureq::Error) -> String {
+pub(super) fn reason(error: &ureq::Error) -> String {
     match error {
         ureq::Error::Timeout(_) => "It did not answer in time.".to_owned(),
         ureq::Error::HostNotFound => "The address could not be found.".to_owned(),
@@ -347,7 +348,7 @@ pub(crate) fn denied(means: Means, said: &Said) -> Trouble {
             (Kind::NotEligible, "OpenAI says that this ChatGPT account cannot use its plan in other apps.", "Signing in again will not change that. Use another ChatGPT account, or an OpenAI API key.")
         }
         (Means::Plan, _) if said.coded(&["subscription_sharing_usage_limit_exceeded"]) => {
-            (Kind::Limit, "A usage limit was reached. It may be the limit of your ChatGPT plan, or one set for FastKraken.", "Choose Manage usage to see which.")
+            (Kind::Limit, "A usage limit was reached. It may be the limit of your ChatGPT plan, or one set for FastKraken.", "Choose Manage usage to see which limit it was.")
         }
         (Means::Plan, _) if said.coded(&["chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"]) => {
             (Kind::Registration, "OpenAI does not accept the way FastKraken is registered for using a ChatGPT plan.", "The fault is not in your account. Remove this connection and add it again to register anew, or use an OpenAI API key.")

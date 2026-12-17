@@ -28,7 +28,31 @@ pub(crate) const HELP: &[(&str, &str)] = &[
         "Open the same branch, commit or selection again and you carry on from the same file, chapter and line. Files and chapters you have opened have a tick. Your choices under Aa are kept for every repository, and do not change the ordinary diff.",
     ),
     (
+        "Have the changes explained",
+        "Choose Create walkthrough… in Reader to have an OpenAI model write an article about the changes, with numbered references that open what each claim rests on. A preview shows every message and file that would be sent. Untick what should stay here, and read the exact text before you decide. Nothing from your repository is sent until you choose Generate walkthrough.",
+    ),
+    (
+        "Two ways to connect",
+        "Continue with ChatGPT signs you in with your browser and uses your ChatGPT plan. Set up API key uses a key from platform.openai.com. Choose one for each repository. FastKraken never switches to the other by itself. Choose the model under Model in the preview. Each connection remembers its own.",
+    ),
+    (
+        "Who pays, and limits",
+        "With a ChatGPT plan, a walkthrough counts toward the plan's limits, or uses your ChatGPT credits if you allow that in ChatGPT. Manage usage opens the page that shows what is used. With an API key, the organization that owns the key pays for every token sent and received, and no ChatGPT plan covers it. When a limit is reached FastKraken says so, and asks nothing again by itself.",
+    ),
+    (
+        "What leaves this computer",
+        "Only what is ticked in the preview: commit messages, changed lines and the lines around them. FastKraken adds no authors, dates or commit IDs, no uncommitted changes, and not where the repository is. It asks OpenAI not to store the response for later retrieval. OpenAI's own terms say what else it may keep, and for how long.",
+    ),
+    (
+        "While it is written",
+        "Writing can take a few minutes. Read on, or work in another tab. The article opens once it is whole and its references have been checked. Cancel stops it at once, and so does closing Reader or opening other changes in it. What OpenAI had already written may still count toward your usage. The article is kept until you close Reader, and is not saved.",
+    ),
+    (
+        "Disconnect",
+        "Open Preferences and choose OpenAI to disconnect a ChatGPT account or remove a key. The sign-in or key is deleted from where your passwords are kept. FastKraken then asks, in each repository that used it, what to use instead.",
+    ),
+    (
         "What stays here",
-        "Reader only reads what is already in your clone. It never fetches, pushes or changes anything, and a web link opens only when you choose Open in browser. FastKraken remembers where you were, but not the text you read.",
+        "Without a walkthrough, Reader only reads what is already in your clone. It never fetches, pushes or changes anything, and a web link opens only when you choose Open in browser. FastKraken remembers where you were, but not the text you read.",
     ),
 ];

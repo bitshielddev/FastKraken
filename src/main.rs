@@ -253,6 +253,25 @@ impl Tab {
         .detach();
     }
 
+    fn work_apart<R: Send + 'static>(
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> R + Send + 'static,
+        done: impl FnOnce(&mut Self, Option<R>, &mut Context<Self>) + 'static,
+    ) {
+        let (say, heard) = async_channel::bounded(1);
+        let spawned = std::thread::Builder::new().name("walkthrough".into()).spawn(move || say.send_blocking(activity::traced(work)).is_ok());
+        cx.spawn(async move |tab, cx| {
+            let (result, trail) = heard.recv().await.map_or_else(|_| (None, None), |(result, trail)| (Some(result), Some(trail)));
+            let _ = tab.update(cx, |tab, cx| {
+                let outer = std::mem::replace(&mut tab.trail, trail.unwrap_or_default());
+                done(tab, result, cx);
+                tab.trail = outer;
+            });
+        })
+        .detach();
+        drop(spawned);
+    }
+
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.open_then(path, |_, _| {}, cx);
     }

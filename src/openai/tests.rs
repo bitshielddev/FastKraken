@@ -1,3 +1,5 @@
+mod writing;
+
 use super::{
     callback::{self, Door},
     courier::Connected,
@@ -11,7 +13,7 @@ use super::{
 use crate::{
     acceptance::openai_mock::{Bearer, Consent, Fake, LENA, OMAR, Spoil, browse, claims, fetched, header, listed_keys, request, sent_back, token},
     auth::secret::{self, Locked},
-    reader::{Courier, Means, request_for},
+    reader::{Courier, Flight, Means, request_for},
     repository::bundled_command,
     storage::tests::Folder,
 };
@@ -102,8 +104,6 @@ fn put(connection: &Connection, bytes: &[u8]) {
     secret::put_named(subject, service, &connection.id, bytes).unwrap();
 }
 
-fn query(url: &str) -> BTreeMap<String, String> {
-    Url::parse(url).unwrap().query_pairs().into_owned().collect()
 fn closed(port: u16) -> bool {
     (0..600).any(|_| {
         let refused = TcpStream::connect(("127.0.0.1", port)).is_err();
@@ -114,6 +114,8 @@ fn closed(port: u16) -> bool {
     })
 }
 
+fn query(url: &str) -> BTreeMap<String, String> {
+    Url::parse(url).unwrap().query_pairs().into_owned().collect()
 }
 
 #[test]
@@ -224,8 +226,6 @@ fn the_answer_from_the_browser_is_read_strictly() {
     let answer = at("code=abc&state=right&client_id=oaiapp_1").map_err(|trouble| trouble.text()).unwrap();
     assert_eq!((answer.code.as_str(), answer.client.as_deref()), ("abc", Some("oaiapp_1")));
     assert_eq!(at("code=abc&state=right").map_err(|trouble| trouble.text()).unwrap().client, None);
-    let refused = [
-        ("code=abc", Kind::Unsafe, "did not belong to this sign-in"),
     let issued = |issuer: &str| at(&format!("code=abc&state=right&iss={issuer}"));
     assert_eq!(issued("https%3A%2F%2Fauth.openai.com").map_err(|trouble| trouble.text()).unwrap().code, "abc");
     for issuer in ["https%3A%2F%2Fauth.example.invalid", "https%3A%2F%2Fauth.openai.com%2F", "", "https%3A%2F%2Fauth.openai.com&iss=https%3A%2F%2Fauth.example.invalid"] {
@@ -234,6 +234,8 @@ fn the_answer_from_the_browser_is_read_strictly() {
     }
     assert_eq!(at("error=access_denied&state=right&iss=https%3A%2F%2Fauth.example.invalid").err().unwrap().kind, Kind::Unsafe);
     assert_eq!(at("error=access_denied&state=right&iss=https%3A%2F%2Fauth.openai.com").err().unwrap().kind, Kind::Declined);
+    let refused = [
+        ("code=abc", Kind::Unsafe, "did not belong to this sign-in"),
         ("code=abc&state=wrong", Kind::Unsafe, "did not belong to this sign-in"),
         ("error=access_denied&state=wrong", Kind::Unsafe, "did not belong to this sign-in"),
         ("code=abc&state=right&state=right", Kind::Unsafe, "same thing twice"),
@@ -587,7 +589,7 @@ fn a_second_workspace_of_the_same_person_is_a_connection_of_its_own() {
 
 #[test]
 fn every_fixed_address_and_code_is_the_one_openai_publishes() {
-    let fixed = [wire::SIGN_IN, wire::API, wire::ISSUER, wire::RESOURCE, wire::AUTHORIZE, wire::TOKEN, wire::KEYS, wire::DISCOVERY, wire::MODELS, wire::FIRST_CLIENT, super::SETTINGS, SCOPE];
+    let fixed = [wire::SIGN_IN, wire::API, wire::ISSUER, wire::RESOURCE, wire::AUTHORIZE, wire::TOKEN, wire::KEYS, wire::DISCOVERY, wire::MODELS, wire::FIRST_CLIENT, super::SETTINGS, super::BILLING, super::LIMITS, super::generate::RESPONSES, SCOPE];
     let published = [
         "https://auth.openai.com",
         "https://api.openai.com",
@@ -600,6 +602,9 @@ fn every_fixed_address_and_code_is_the_one_openai_publishes() {
         "/v1/models",
         "dynamic_agent_client",
         "https://chatgpt.com/settings/usage",
+        "https://platform.openai.com/settings/organization/billing",
+        "https://platform.openai.com/settings/organization/limits",
+        "/v1/responses",
         "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
     ];
     assert_eq!(fixed, published);
@@ -716,17 +721,21 @@ fn an_approval_for_one_key_never_sends_another() {
     let work = with_key(&desk, "Work", KEY);
     desk.office.assign(&atlas, Some(&work.id)).unwrap();
     let courier = Connected { office: desk.office.clone(), directory: atlas.clone() };
+    let send = |courier: &Connected, request| courier.send(request, &Flight::new()).unwrap_err().text;
+    courier.find_models().unwrap();
     let request = request_for(&courier.account().unwrap());
-    assert!(courier.send(&request).unwrap_err().contains("cannot write walkthroughs yet"));
     desk.office.keep_key(Some(&work.id), "", OTHER_KEY).unwrap();
-    let told = courier.send(&request).unwrap_err();
+    let told = send(&courier, &request);
     assert!(told.contains("changed") && told.contains("Nothing was sent."), "{told}");
     let elsewhere = desk.reopened();
-    desk.office.keep_key(Some(&work.id), "", KEY).unwrap();
     let courier = Connected { office: elsewhere.clone(), directory: atlas };
+    desk.fake.set(|stage| stage.keys.insert(OTHER_KEY.to_owned()));
+    courier.find_models().unwrap();
+    desk.office.keep_key(Some(&work.id), "", KEY).unwrap();
     let request = request_for(&courier.account().unwrap());
     assert_eq!(elsewhere.find(&work.id).unwrap().ending.as_deref(), Some("9f1a"));
-    assert!(courier.send(&request).unwrap_err().contains("changed"), "the key read while lending is compared too");
+    assert!(send(&courier, &request).contains("changed"), "the key read while lending is compared too");
+    assert_eq!(desk.fake.generations().len(), 0);
 }
 
 #[test]

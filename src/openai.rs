@@ -1,19 +1,23 @@
 mod callback;
 mod courier;
 mod form;
+mod generate;
 mod grant;
 mod identity;
+mod models;
 mod office;
 mod pose;
 mod signin;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod trouble;
 mod wire;
 
 pub(crate) use form::{dialog, preferences};
+pub(crate) use generate::{Patience, hurry_replay};
 pub(crate) use office::{Choice, Connection, Health, Office};
-pub(crate) use pose::pose;
+pub(crate) use pose::{pose, posed_refusal};
 pub(crate) use signin::{Attempt, Who};
 pub(crate) use trouble::{Kind, Trouble};
 pub(crate) use wire::serve_replay_from;
@@ -35,7 +39,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use trouble::SETTINGS;
+use trouble::{BILLING, LIMITS, SETTINGS};
 
 pub(crate) struct Shared(Arc<Office>);
 
@@ -88,6 +92,8 @@ pub(crate) enum Action {
     Disconnect(String),
     Remove(String),
     Usage,
+    Billing,
+    Limits,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +151,7 @@ impl State {
             let rows = shared(cx).map_or(0, |office| office.connections().len());
             let stops = &mut tab.ui.openai.stops;
             stops.resize_with(rows.max(stops.len()), || std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
-            crate::reader::account_changed(tab);
+            crate::reader::account_changed(tab, cx);
             cx.notify();
         })
         .detach();
@@ -243,9 +249,6 @@ pub(crate) fn shown(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
-    if !tab.ui.reader.walkthroughs() {
-        return;
-    }
     let office = office(cx);
     match action {
         Action::Connect => {
@@ -320,6 +323,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Disconnect(id) => ask(tab, &office, id, false, cx),
         Action::Remove(id) => ask(tab, &office, id, true, cx),
         Action::Usage => handoff::open_url(cx, SETTINGS),
+        Action::Billing => handoff::open_url(cx, BILLING),
+        Action::Limits => handoff::open_url(cx, LIMITS),
     }
     cx.notify();
 }

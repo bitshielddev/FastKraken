@@ -1,5 +1,5 @@
 use super::{
-    openai_mock::{Bearer, Consent, Fake, LENA, OMAR, Seen, Spoil, browse},
+    openai_mock::{Bearer, Consent, Fake, LENA, OMAR, Script, Seen, Spoil, browse},
     reader::{kept, local, same},
     *,
 };
@@ -10,8 +10,8 @@ use crate::{
     openai::{self, Choice, Health, Kind, Page, Who},
     preferences, prompt,
     reader::{
-        Means, Sending, Step,
-        atlas::{FEATURE, Remote},
+        Format, Help, Means, Sending, Step,
+        atlas::{Atlas, FEATURE, Remote},
     },
     tabs,
 };
@@ -40,6 +40,14 @@ const TOLD: [&str; 18] = [
     "state",
     "token",
 ];
+
+fn barred() -> serde_json::Value {
+    json!({"error": {"code": "subscription_sharing_user_not_eligible", "message": "Not eligible"}})
+}
+
+fn limited_by(code: &str) -> Script {
+    Script::refused(429, &json!({"error": {"code": code, "message": "The limit was reached"}}))
+}
 
 fn act(action: openai::Action) -> Action {
     Action::OpenAi(action)
@@ -104,7 +112,7 @@ impl Replay<'_> {
     async fn offered_for_real(&mut self) -> Result<()> {
         self.choose(&local(FEATURE), "branch.read")?;
         self.seen("the branch to write about").await?;
-        self.tab.update(self.cx, |tab, _, _| tab.ui.reader.offer())?;
+        self.unrehearsed()?;
         self.ask(Step::Open)?;
         self.previewed("the preview of what would be sent").await
     }
@@ -116,7 +124,7 @@ impl Replay<'_> {
         Ok(url)
     }
 
-    async fn signing_in(&mut self, who: Who, what: &str) -> Result<()> {
+    pub(super) async fn signing_in(&mut self, who: Who, what: &str) -> Result<()> {
         self.action(act(openai::Action::SignIn(who)))?;
         let url = self.page_opened(what).await?;
         browse(&url)?;
@@ -143,7 +151,7 @@ impl Replay<'_> {
         if told.contains("Nothing was sent.") { Ok(told) } else { Err(format!("{what} said {told:?}").into()) }
     }
 
-    async fn agreed(&mut self, action: openai::Action, what: &str) -> Result<()> {
+    pub(super) async fn agreed(&mut self, action: openai::Action, what: &str) -> Result<()> {
         self.action(act(action))?;
         self.until("the question before it", |tab| tab.ui.prompt.open()).await?;
         self.action(Action::Prompt(prompt::Action::Confirm))?;
@@ -173,6 +181,7 @@ impl Replay<'_> {
         self.start("RDR08");
         let fake = Fake::start()?;
         openai::serve_replay_from(&fake.base())?;
+        self.relaunched()?;
         let atlas = self.atlas(dir, "plan", Remote::Plain).await?;
         let before = kept(&atlas)?;
         self.offered_for_real().await?;
@@ -182,11 +191,13 @@ impl Replay<'_> {
         self.the_session_ends(&fake, &id).await?;
         let seen = fake.seen();
         nothing_of_the_repository(&seen)?;
-        same("The API keys used along the way", &seen.iter().filter(|seen| seen.bearer == Bearer::Key).count(), &0)?;
+        let generations = fake.generations();
+        same("The API keys used along the way", &(seen.iter().any(|seen| seen.bearer == Bearer::Key), generations.iter().any(|made| made.bearer == Bearer::Key)), &(false, false))?;
         self.no_secret_is_left_lying_about(&fake.secrets())?;
         same("The repository after connecting", &kept(&atlas)?, &before)?;
         self.pass();
-        self.keep_repositories_apart(dir, &fake).await
+        self.keep_repositories_apart(dir, &atlas, &fake).await?;
+        self.write_walkthroughs(dir, &fake).await
     }
 
     async fn nothing_comes_of_a_bad_sign_in(&mut self, fake: &Fake) -> Result<()> {
@@ -279,8 +290,9 @@ impl Replay<'_> {
             return Err(format!("An outage says {told:?}").into());
         }
         fake.set(|stage| stage.renewal = None);
-        self.generated("generating with a renewed session").await?;
+        self.written(fake, "an article paid by a renewed session").await?;
         same("The renewals", &(fake.asked("/token") - renewals, fake.set(|stage| stage.live())), &(2, sessions))?;
+        self.refused_by_openai(fake, limited_by("subscription_sharing_usage_limit_exceeded"), "usage limit was reached", Some(Help::Usage)).await?;
         same("Who pays after a renewal", &self.payer()?.is_some(), &true)?;
 
         let limited = json!({"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "The limit was reached"}});
@@ -292,8 +304,9 @@ impl Replay<'_> {
         self.action(act(openai::Action::Usage))?;
         same("Where usage is managed", &handoff::opened().last().map(String::as_str), &Some("https://chatgpt.com/settings/usage"))?;
         same("Who pays at the limit", &self.payer()?.is_some(), &true)?;
-        fake.set(|stage| stage.models = Some((403, json!({"error": {"code": "subscription_sharing_user_not_eligible", "message": "Not eligible"}}))));
         let pages = fake.asked("/authorize");
+        self.refused_by_openai(fake, Script::refused(403, &barred()), "cannot use its plan in other apps", Some(Help::Connection)).await?;
+        fake.set(|stage| stage.models = Some((403, barred())));
         self.action(act(openai::Action::Check(id.to_owned())))?;
         self.until("the plan that cannot be shared", |tab| tab.ui.reader.preview().is_some_and(|preview| preview.account().is_none())).await?;
         fake.set(|stage| stage.models = None);
@@ -304,7 +317,14 @@ impl Replay<'_> {
 
     async fn the_session_ends(&mut self, fake: &Fake, id: &str) -> Result<()> {
         let whole = (None, false);
+        let count = fake.generations().len();
+        fake.set(|stage| stage.end_access());
+        let renewed = self.written(fake, "an article after the access token was refused").await;
+        same("The article after a refused access token", &renewed.err().map(|error| error.to_string()), &None)?;
+        same("The bearers shown for it", &fake.generations()[count..].iter().map(|made| made.bearer).collect::<Vec<_>>(), &vec![Bearer::Plan])?;
         fake.set(|stage| stage.end_sessions());
+        self.ask(Step::Open)?;
+        self.previewed("the preview before access is taken away").await?;
         let told = self.generated("generating after access was taken away").await?;
         if !told.contains("refresh_token_reused") || !told.contains("Sign in again") {
             return Err(format!("Access taken away says {told:?}").into());
@@ -389,7 +409,7 @@ impl Replay<'_> {
         self.until("the other tab in front", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.reader.proposing()).await
     }
 
-    async fn keep_repositories_apart(&mut self, dir: &Path, fake: &Fake) -> Result<()> {
+    async fn keep_repositories_apart(&mut self, dir: &Path, home_atlas: &Atlas, fake: &Fake) -> Result<()> {
         self.start("RDR09");
         let personal = self.all_connections()?.first().map(|connection| connection.id.clone()).ok_or("The plan is gone")?;
         self.action(act(openai::Action::Connect))?;
@@ -427,12 +447,21 @@ impl Replay<'_> {
         fake.set(|stage| stage.keys.insert(WORK_KEY.to_owned()));
         self.key("enter")?;
         self.until("the key saved", |tab| !tab.ui.openai.open()).await?;
+        self.previewed("the preview for the work key").await?;
         let work = Some(("Work, ending 4c7e".to_owned(), Means::Key));
         same("Who pays for the work repository", &(self.payer()?, self.can_generate()?), &(work.clone(), true))?;
         let typed = self.tab.read_with(self.cx, |tab, cx| tab.ui.openai.key.read(cx).text().to_owned())?;
         same("The key left in its field", &typed.as_str(), &"")?;
-        self.generated("generating with the work key").await?;
+        self.ask(Step::Write(Format::Html))?;
+        let made = self.written(fake, "an article paid by the work key").await?;
+        same("The work article", &(made.bearer, made.body["model"].as_str(), made.body["max_output_tokens"].is_u64()), &(Bearer::Key, Some("gpt-api"), true))?;
+        let by_key = self.written_there()?;
+        self.cites_lead_somewhere(&orchard).await?;
         let seen = fake.seen().len();
+        for (code, words, help) in [("credit_balance_exhausted", "no credit left", Help::Billing), ("project_spend_limit_exceeded", "set for the project", Help::Limits)] {
+            self.refused_by_openai(fake, limited_by(code), words, Some(help)).await?;
+            same("Who pays after the key was refused", &(self.payer()?, self.can_generate()?), &(work.clone(), true))?;
+        }
         self.action(act(openai::Action::Connect))?;
         self.signing_in(Who::Saved { id: personal.clone(), consent: false }, "another repository's account signed in from here").await?;
         same("The form after signing in for another repository", &(self.page()?, self.payer()?), &(Page::Choose, work.clone()))?;
@@ -443,12 +472,17 @@ impl Replay<'_> {
         self.action(act(openai::Action::Close))?;
         same("What was shown to OpenAI for the other account", &fake.seen()[seen..].iter().any(|seen| seen.bearer == Bearer::Key), &false)?;
         let bearers: Vec<Bearer> = fake.seen()[quiet..seen].iter().map(|seen| seen.bearer).collect();
-        same("What was shown to OpenAI for the key", &bearers, &vec![Bearer::Key, Bearer::Key])?;
+        same("What was shown to OpenAI for the key", &bearers, &vec![Bearer::Key; 3])?;
 
         self.relaunched()?;
         self.front(first, &home).await?;
         same("Who pays after switching back", &self.payer()?, &lena)?;
-        self.generated("generating with the plan").await?;
+        let made = self.written(fake, "an article paid by the plan").await?;
+        same("The home article", &(made.bearer, made.body["model"].as_str(), made.body["max_output_tokens"].is_null()), &(Bearer::Plan, Some("gpt-plan"), true))?;
+        same("The same article from either connection", &self.written_there()?, &by_key)?;
+        self.cites_lead_somewhere(home_atlas).await?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview at home again").await?;
         self.front(second, &orchard.root).await?;
         same("Who pays after switching again", &self.payer()?, &work)?;
 

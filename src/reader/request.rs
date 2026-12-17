@@ -37,12 +37,14 @@ pub(crate) enum Refusal {
     Nothing,
     Large { bytes: usize, tokens: usize, largest: Vec<(String, usize)> },
     Account,
+    Model,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Changed {
     Scope,
     Account,
+    Model,
     Format,
     Sources,
 }
@@ -52,6 +54,7 @@ impl Changed {
         match self {
             Self::Scope => "The commits being read changed",
             Self::Account => "The account changed",
+            Self::Model => "The model changed",
             Self::Format => "The format changed",
             Self::Sources => "What is included changed",
         }
@@ -95,7 +98,7 @@ impl Identity {
             return Some(Changed::Scope);
         }
         if self.account != now.account {
-            return Some(Changed::Account);
+            return Some(if self.account.pays_like(&now.account) { Changed::Model } else { Changed::Account });
         }
         if self.format != now.format {
             return Some(Changed::Format);
@@ -171,7 +174,10 @@ pub(crate) fn refused(material: &Material, included: &BTreeSet<Key>, tally: &Tal
         let largest = chosen.into_iter().take(LARGEST).map(|part| (part.title.clone(), part.text.len())).collect();
         return Some(Refusal::Large { bytes: tally.bytes, tokens: tally.tokens, largest });
     }
-    account.is_none().then_some(Refusal::Account)
+    match account {
+        None => Some(Refusal::Account),
+        Some(account) => account.model.is_none().then_some(Refusal::Model),
+    }
 }
 
 impl Refusal {
@@ -187,7 +193,8 @@ impl Refusal {
                 };
                 format!("{held} Untick some of it, or read fewer commits. The largest: {named}.")
             }
-            Self::Account => "There is no usable connection, so this cannot be sent.".to_owned(),
+            Self::Account => "Choose a connection to go on. Connecting sends nothing from this repository.".to_owned(),
+            Self::Model => "Choose the model that writes the walkthrough first.".to_owned(),
         }
     }
 }

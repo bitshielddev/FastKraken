@@ -2,8 +2,8 @@ use super::{
     Local, Resolved, Scope,
     article::{Article, Block, Kind, Words},
     brief::Format,
-    courier::{Account, Courier},
-    limits::Limits,
+    courier::{Account, Courier, Flight, Help, Leash, Model, Offer, Stage, Told},
+    limits::{LIMITS, Limits},
     material::{Key, Material, Part, Refused, Spot},
     pieces::Prose,
     progress, proposal_page,
@@ -13,7 +13,7 @@ use super::{
     telling,
     trail::{self, Aim, Kept, Stop},
     View,
-    walkthrough::{Fault, Walkthrough},
+    walkthrough::Walkthrough,
 };
 use crate::{
     Tab,
@@ -21,7 +21,7 @@ use crate::{
     notice::Notice,
     pull_request::Known,
     settings::{Settings, settings},
-    view::{self, Ui},
+    view::{self, Tone, Ui},
 };
 use gpui::{Context, FocusHandle, Pixels, ScrollHandle, Window, point};
 use std::{
@@ -31,14 +31,18 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 const AGAIN: &str = "Nothing was sent. Check the preview, then choose Generate walkthrough again.";
 const AFTER: &str = "The commits being read changed after the request was sent. The preview below is of the commits as they are now.";
 pub(super) const LEAVE: &str = "Close the preview of the request first";
 const NOBODY: &str = "No account is connected.";
+const STARTED: &str = "The walkthrough could not be written, because FastKraken could not finish its own work on it. Try again.";
+const LASTING: Duration = Duration::from_secs(12);
+const BEAT: Duration = Duration::from_millis(500);
 type Payer = Result<Account, String>;
 static TICKETS: AtomicU64 = AtomicU64::new(1);
 
@@ -54,6 +58,10 @@ pub(crate) enum Step {
     Copy,
     Again,
     Generate,
+    Cancel,
+    Models(bool),
+    Model(Model),
+    FindModels,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,7 +76,7 @@ pub(crate) enum Sending {
 
 struct Gone {
     identity: Identity,
-    error: Option<String>,
+    error: Option<Told>,
     heard: bool,
 }
 
@@ -86,12 +94,17 @@ pub(super) struct Proposal {
     pub(super) included: BTreeSet<Key>,
     pub(super) tally: Tally,
     pub(super) refusal: Option<Refusal>,
-    pub(super) told: Option<String>,
+    pub(super) told: Option<Told>,
+    pub(super) offer: Offer,
+    pub(super) asking: bool,
+    pub(super) picking: bool,
+    unlisted: bool,
     pub(super) sending: Sending,
     pub(super) scroll: ScrollHandle,
     pub(super) stops: Vec<[FocusHandle; 2]>,
     pub(super) followed: Cell<Option<usize>>,
     pub(super) pressed: Rc<Cell<bool>>,
+    leash: Option<Leash>,
     gone: Option<Gone>,
     resolved: Resolved,
     off: HashSet<Key>,
@@ -100,8 +113,15 @@ pub(super) struct Proposal {
     brush: Brush,
 }
 
-fn since(error: Option<&str>) -> String {
-    error.map_or_else(|| AFTER.to_owned(), |error| format!("{error} {AFTER}"))
+fn since(error: Option<&Told>) -> Told {
+    error.map_or_else(|| AFTER.to_owned().into(), |error| Told { text: format!("{} {AFTER}", error.text), help: error.help })
+}
+
+fn broken_off(why: &str, stage: Stage, service: &str) -> String {
+    match stage {
+        Stage::Preparing => format!("{why} Nothing was sent."),
+        _ => format!("{why} {service} may still count what it had written toward your usage."),
+    }
 }
 
 fn ticket() -> u64 {
@@ -125,11 +145,16 @@ impl Proposal {
             tally: Tally::default(),
             refusal: None,
             told: None,
+            offer: Offer::default(),
+            asking: false,
+            picking: false,
+            unlisted: false,
             sending: Sending::Waiting,
             scroll: ScrollHandle::new(),
             stops: Vec::new(),
             followed: Cell::new(None),
             pressed: Rc::default(),
+            leash: None,
             gone: None,
             resolved,
             off: HashSet::new(),
@@ -163,7 +188,23 @@ impl Proposal {
         self.told = self.recall(Some(scope), limits);
     }
 
-    fn recall(&mut self, scope: Option<&Scope>, limits: &Limits) -> Option<String> {
+    pub(super) fn flight(&self) -> Option<&Flight> {
+        self.leash.as_ref().filter(|_| self.locked()).map(Leash::flight)
+    }
+
+    fn break_off(&mut self, why: &str) -> Option<String> {
+        let stage = self.flight()?.stage();
+        let account = self.account.as_ref().map_or("The service", |account| account.service.as_str());
+        let text = broken_off(why, stage, account);
+        (self.leash, self.ticket, self.sending) = (None, ticket(), Sending::Failed);
+        if let Some(gone) = &mut self.gone {
+            (gone.error, gone.heard) = (Some(text.clone().into()), true);
+        }
+        self.told = Some(text.clone().into());
+        Some(text)
+    }
+
+    fn recall(&mut self, scope: Option<&Scope>, limits: &Limits) -> Option<Told> {
         self.gone.as_ref()?;
         let now = scope.filter(|_| self.refusal.is_none()).and_then(|scope| self.request(scope, limits)).map(|request| request.identity);
         let gone = self.gone.as_mut()?;
@@ -172,11 +213,11 @@ impl Proposal {
         let to = gone.identity.account().shown();
         match &gone.error {
             Some(error) if again => Some(error.clone()),
-            None if again => Some(format!("This was already sent to {to}. Generate walkthrough sends it again.")),
+            None if again => Some(format!("This was already sent to {to}. Generate walkthrough sends it again.").into()),
             _ if !fresh => None,
-            error if scope.is_none() => Some(since(error.as_deref())),
+            error if scope.is_none() => Some(since(error.as_ref())),
             Some(error) => Some(error.clone()),
-            None => Some(format!("The last request was sent to {to}.")),
+            None => Some(format!("The last request was sent to {to}.").into()),
         }
     }
 
@@ -265,26 +306,35 @@ impl Open {
 }
 
 impl State {
-    pub(crate) fn walkthroughs(&self) -> bool {
-        self.walkthroughs
-    }
-
     pub(crate) fn rehearse(&mut self, courier: Arc<dyn Courier>, limits: Limits) {
-        (self.walkthroughs, self.rehearsed, self.courier, self.limits) = (true, true, Some(courier), limits);
+        (self.rehearsed, self.courier, self.limits) = (true, Some(courier), limits);
     }
 
-    pub(crate) fn offer(&mut self) {
-        (self.walkthroughs, self.rehearsed, self.courier) = (true, false, None);
+    pub(crate) fn unrehearse(&mut self) {
+        (self.rehearsed, self.courier, self.limits) = (false, None, LIMITS);
+    }
+
+    pub(crate) fn drafted(&self) -> Option<Request> {
+        let open = self.open.as_ref()?;
+        open.proposing().filter(|proposal| proposal.ready())?.request(&open.scope, &self.limits)
     }
 
     pub(crate) fn wants_connection(&self) -> bool {
-        self.walkthroughs && !self.rehearsed
+        !self.rehearsed
     }
 
     pub(crate) fn connect(&mut self, courier: Arc<dyn Courier>) {
         if self.wants_connection() {
             self.courier = Some(courier);
         }
+    }
+
+    pub(crate) fn writing(&self) -> bool {
+        self.sending() == Some(Sending::Going)
+    }
+
+    fn offer(&self) -> Offer {
+        self.courier.as_ref().map(|courier| courier.offer()).unwrap_or_default()
     }
 
     pub(crate) fn proposing(&self) -> bool {
@@ -297,7 +347,7 @@ impl State {
 
     pub(super) fn proposed(&self) -> bool {
         let proposal = self.open.as_ref().and_then(Open::proposing);
-        proposal.is_none_or(|proposal| !proposal.reading && !matches!(proposal.sending, Sending::Checking | Sending::Going))
+        proposal.is_none_or(|proposal| !proposal.reading && !proposal.asking && !matches!(proposal.sending, Sending::Checking | Sending::Going))
     }
 
     pub(crate) fn preview(&self) -> Option<Preview<'_>> {
@@ -318,7 +368,23 @@ impl Preview<'_> {
     }
 
     pub(crate) fn told(&self) -> Option<&str> {
-        self.0.told.as_deref()
+        self.0.told.as_ref().map(|told| told.text.as_str())
+    }
+
+    pub(crate) fn help(&self) -> Option<Help> {
+        self.0.told.as_ref()?.help
+    }
+
+    pub(crate) fn stage(&self) -> Option<Stage> {
+        self.0.flight().map(Flight::stage)
+    }
+
+    pub(crate) fn offer(&self) -> &Offer {
+        &self.0.offer
+    }
+
+    pub(crate) fn asking(&self) -> bool {
+        self.0.asking
     }
 
     pub(crate) fn account(&self) -> Option<&Account> {
@@ -392,15 +458,31 @@ pub(super) fn offered(open: &Open) -> Option<&'static str> {
     open.resolved.as_ref().is_some_and(|found| found.commits.is_empty()).then_some("There are no commits to write about")
 }
 
-pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
-    if !tab.ui.reader.walkthroughs() {
-        return;
+fn cancelled(text: String) -> Notice {
+    Notice::new(Tone::Info, "The walkthrough was cancelled", text).lasting(LASTING)
+}
+
+pub(super) fn abandoned(open: &Open, why: &str) -> Option<Notice> {
+    let proposal = open.proposal.as_deref()?;
+    let stage = proposal.flight()?.stage();
+    let service = proposal.account.as_ref().map_or("The service", |account| account.service.as_str());
+    Some(cancelled(broken_off(why, stage, service)))
+}
+
+pub(super) fn abandon(tab: &mut Tab, why: &str) {
+    let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) else { return };
+    let shown = proposal.shown;
+    if let Some(text) = proposal.break_off(why).filter(|_| !shown) {
+        tab.ui.notices.show(cancelled(text));
     }
+}
+
+pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
     progress::remember(tab, cx);
     crate::openai::attach(tab, cx);
     let format = settings(cx).walkthrough;
     let reader = &mut tab.ui.reader;
-    let (account, limits, rehearsed) = (reader.account(), reader.limits.clone(), reader.rehearsed);
+    let (account, offer, limits, rehearsed) = (reader.account(), reader.offer(), reader.limits.clone(), reader.rehearsed);
     (reader.quiet, reader.contents, reader.looking) = (false, false, false);
     reader.picker.close();
     let Some(open) = reader.open.as_mut().filter(|open| offered(open).is_none()) else { return };
@@ -413,13 +495,45 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     proposal.charge(account);
-    (proposal.format, proposal.rehearsed) = (format, rehearsed);
+    (proposal.format, proposal.rehearsed, proposal.offer, proposal.picking, proposal.unlisted) = (format, rehearsed, offer, false, false);
     if proposal.resolved == resolved && proposal.material.is_some() {
         proposal.reconsider(&open.scope, &limits);
     } else {
         proposal.told = proposal.recall(None, &limits);
         gather(tab, resolved, cx);
     }
+    find_models(tab, cx);
+}
+
+fn find_models(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let Some(courier) = tab.ui.reader.courier.clone() else { return };
+    let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()).filter(|proposal| proposal.shown) else { return };
+    if proposal.asking || !proposal.offer.stale {
+        return;
+    }
+    let Some(asked) = proposal.account.clone() else { return };
+    proposal.asking = true;
+    Tab::work(
+        cx,
+        move || courier.find_models(),
+        move |tab, found, cx| {
+            account_changed(tab, cx);
+            crate::openai::settled(tab, cx);
+            cx.notify();
+            let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) else { return };
+            proposal.asking = false;
+            if proposal.account.as_ref().is_some_and(|now| !now.pays_like(&asked)) {
+                return find_models(tab, cx);
+            }
+            proposal.unlisted = found.is_err();
+            if let Err(told) = found
+                && !proposal.locked()
+                && proposal.account.as_ref().is_none_or(|account| account.model.is_none())
+            {
+                proposal.told = Some(told);
+            }
+        },
+    );
 }
 
 fn gather(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
@@ -472,7 +586,7 @@ pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
     match proposal.sending {
         Sending::Going => {}
         Sending::Sent | Sending::Failed => {
-            let told = since(proposal.gone.as_ref().and_then(|gone| gone.error.as_deref()));
+            let told = since(proposal.gone.as_ref().and_then(|gone| gone.error.as_ref()));
             gather(tab, resolved, cx);
             if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) {
                 proposal.told = Some(told);
@@ -489,7 +603,7 @@ fn moved(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
 
 fn tell(tab: &mut Tab, changed: Changed) {
     if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) {
-        proposal.told = Some(format!("{}. {AGAIN}", changed.text()));
+        proposal.told = Some(format!("{}. {AGAIN}", changed.text()).into());
     }
 }
 
@@ -498,6 +612,7 @@ fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
     let (epoch, limits, suggested) = (tab.epoch, tab.ui.reader.limits.clone(), suggested(tab));
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let Some(request) = open.proposing().filter(|proposal| proposal.ready()).and_then(|proposal| proposal.request(&open.scope, &limits)) else { return };
+    open.refold();
     let scope = open.scope.clone();
     let Some(proposal) = open.proposal.as_deref_mut() else { return };
     (proposal.sending, proposal.ticket, proposal.told) = (Sending::Checking, ticket(), None);
@@ -524,7 +639,7 @@ fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
                 }
                 Err(problem) => {
                     if let Some(proposal) = standing(tab, epoch, held) {
-                        proposal.told = Some(format!("{} {AGAIN}", problem.text()));
+                        proposal.told = Some(format!("{} {AGAIN}", problem.text()).into());
                     }
                     rest(tab);
                     state::load(tab, cx);
@@ -573,58 +688,124 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
     let epoch = tab.epoch;
     let Some(courier) = tab.ui.reader.courier.clone() else { return };
     let Some(repo) = tab.repo.clone() else { return };
-    let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) else { return };
-    (proposal.sending, proposal.ticket) = (Sending::Going, ticket());
+    let Some(open) = tab.ui.reader.open.as_mut() else { return };
+    let Some(proposal) = open.proposal.as_deref_mut() else { return };
+    let flight = Flight::new();
+    (proposal.sending, proposal.ticket, proposal.told) = (Sending::Going, ticket(), None);
+    proposal.leash = Some(flight.held());
+    proposal.gone = Some(Gone { identity: request.identity.clone(), error: None, heard: true });
     let held = proposal.ticket;
-    Tab::work(
+    Tab::work_apart(
         cx,
         move || {
-            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, &AtomicBool::new(false)).map_err(Fault::text);
-            let answer = courier.send(&request).and_then(|answer| answer.map(read).transpose());
-            (answer, request.identity)
+            let answer = courier.send(&request, &flight)?;
+            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.text().into());
+            answer.map(read).transpose()
         },
-        move |tab, (answer, identity), cx| {
+        move |tab, answer, cx| {
+            landed(tab, epoch, held, answer.unwrap_or_else(|| Err(STARTED.to_owned().into())), cx);
             crate::openai::settled(tab, cx);
-            let Some(proposal) = standing(tab, epoch, held) else { return };
-            let (told, error) = match answer {
-                Ok(told) => (told, None),
-                Err(error) => (None, Some(error)),
-            };
-            proposal.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
-            proposal.told = error.clone();
-            proposal.gone = Some(Gone { identity, error, heard: proposal.shown });
-            match told {
-                Some(told) => telling::arrive(tab, told, cx),
-                None => reread(tab, cx),
-            }
             cx.notify();
         },
     );
+    cx.spawn(async move |tab, cx| {
+        loop {
+            cx.background_executor().timer(BEAT).await;
+            let going = tab.update(cx, |tab, cx| {
+                let going = standing(tab, epoch, held).is_some_and(|proposal| proposal.locked());
+                if going {
+                    cx.notify();
+                }
+                going
+            });
+            if !matches!(going, Ok(true)) {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
-pub(crate) fn account_changed(tab: &mut Tab) {
-    let reader = &mut tab.ui.reader;
-    if !reader.wants_connection() {
-        return;
+fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthrough>, Told>, cx: &mut Context<Tab>) {
+    let Some(proposal) = standing(tab, epoch, held) else { return };
+    let (told, error) = match answer {
+        Ok(told) => (told, None),
+        Err(error) => (None, Some(error)),
+    };
+    proposal.leash = None;
+    proposal.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
+    proposal.told = error.clone();
+    let shown = proposal.shown;
+    if let Some(gone) = &mut proposal.gone {
+        (gone.error, gone.heard) = (error.clone(), shown);
     }
-    let (payer, limits) = (reader.account(), reader.limits.clone());
-    let Some(open) = reader.open.as_mut() else { return };
-    let Some(proposal) = open.proposal.as_deref_mut().filter(|proposal| proposal.shown && !proposal.locked()) else { return };
-    let before = proposal.account.clone();
+    match (told, error) {
+        (Some(told), _) => return telling::arrive(tab, told, cx),
+        (None, Some(error)) if !shown => {
+            let offer = view::Action::Reader(super::Action::Propose(Step::Open));
+            tab.ui.notices.show(Notice::new(Tone::Error, "The walkthrough was not written", error.text).sticky().offer("Back to the preview", offer));
+        }
+        _ => {}
+    }
+    reread(tab, cx);
+}
+
+pub(crate) fn account_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let reader = &tab.ui.reader;
+    let (payer, offer, limits) = (reader.account(), reader.offer(), reader.limits.clone());
+    let Some(proposal) = reader.open.as_ref().and_then(|open| open.proposal.as_deref()) else { return };
+    if let Some(flight) = proposal.flight() {
+        let pays = |now: &Account| proposal.account.as_ref().is_some_and(|approved| approved.pays_like(now));
+        if flight.stage() == Stage::Landed || payer.as_ref().is_ok_and(pays) {
+            return;
+        }
+        abandon(tab, "The connection it was using was changed or disconnected, so the walkthrough was cancelled.");
+    }
+    let Some(open) = tab.ui.reader.open.as_mut() else { return };
+    let Some(proposal) = open.proposal.as_deref_mut().filter(|proposal| proposal.shown) else { return };
+    let (before, stopped) = (proposal.account.clone(), proposal.told.clone());
     proposal.charge(payer);
-    if proposal.account == before {
-        return;
+    proposal.offer = offer;
+    let fresh = match (&before, &proposal.account) {
+        (Some(before), Some(now)) => !before.pays_like(now),
+        (None, now) => now.is_some(),
+        (Some(_), None) => false,
+    };
+    let unknown = proposal.account.as_ref().is_some_and(|account| account.model.is_none()) && !proposal.unlisted;
+    if proposal.account != before && proposal.material.is_some() {
+        let failed = proposal.sending == Sending::Failed;
+        proposal.reconsider(&open.scope, &limits);
+        let changed = match (&before, &proposal.account) {
+            (Some(before), Some(now)) if before.pays_like(now) => (before.model.is_some() && now.model.is_some()).then_some(Changed::Model),
+            (Some(_), _) => Some(Changed::Account),
+            (None, _) => None,
+        };
+        if failed {
+            (proposal.sending, proposal.told) = (Sending::Failed, stopped);
+        } else if let Some(changed) = changed {
+            tell(tab, changed);
+        }
     }
-    let failed = if proposal.sending == Sending::Failed { proposal.told.clone() } else { None };
-    if proposal.material.is_none() {
-        return;
+    if fresh || unknown {
+        find_models(tab, cx);
     }
-    proposal.reconsider(&open.scope, &limits);
-    if failed.is_some() {
-        (proposal.sending, proposal.told) = (Sending::Failed, failed);
-    } else if before.is_some() {
-        tell(tab, Changed::Account);
+}
+
+fn pick(tab: &mut Tab, model: &Model, cx: &mut Context<Tab>) {
+    let Some(courier) = tab.ui.reader.courier.clone() else { return };
+    let picked = courier.pick(model);
+    let reader = &tab.ui.reader;
+    let (payer, offer, limits) = (reader.account(), reader.offer(), reader.limits.clone());
+    let Some(Open { proposal: Some(proposal), scope, .. }) = tab.ui.reader.open.as_mut() else { return };
+    match picked {
+        Ok(()) => {
+            proposal.charge(payer);
+            (proposal.offer, proposal.picking) = (offer, false);
+            proposal.reconsider(scope, &limits);
+        }
+        Err(why) => proposal.told = Some(why.into()),
     }
+    crate::openai::altered(cx);
 }
 
 fn look(tab: &mut Tab, key: &Key, window: &mut Window, cx: &mut Context<Tab>) {
@@ -660,12 +841,17 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         show(tab, cx);
         return view::focus(&tab.ui, window);
     }
+    if let Step::Cancel = step {
+        abandon(tab, "You cancelled the walkthrough.");
+        reread(tab, cx);
+        return view::focus(&tab.ui, window);
+    }
     let limits = tab.ui.reader.limits.clone();
     let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.proposing().is_some()) else { return };
     let Open { proposal: Some(proposal), scope, .. } = open else { return };
     match step {
-        Step::Open => {}
-        Step::Include(..) | Step::IncludeAll(_) | Step::Write(_) | Step::Again if proposal.locked() => {}
+        Step::Open | Step::Cancel => {}
+        Step::Include(..) | Step::IncludeAll(_) | Step::Write(_) | Step::Again | Step::Model(_) if proposal.locked() => {}
         Step::Leave => {
             hide(&mut tab.ui);
             view::focus(&tab.ui, window);
@@ -712,6 +898,18 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
             gather(tab, resolved, cx);
         }
         Step::Generate => generate(tab, cx),
+        Step::Models(on) => {
+            proposal.picking = on;
+            if on {
+                proposal.scroll.set_offset(point(Pixels::ZERO, Pixels::ZERO));
+            }
+        }
+        Step::Model(model) => pick(tab, &model, cx),
+        Step::FindModels => {
+            proposal.told = None;
+            proposal.offer.stale = true;
+            find_models(tab, cx);
+        }
     }
 }
 

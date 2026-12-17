@@ -3,7 +3,6 @@ use super::{
     *,
 };
 use crate::{
-    commands::{self, Target},
     reader::{
         Action as Read, Base, Format, Key, LIMITS, Limits, Means, Mistake, Origin, Refusal, Refused, Rehearsal, Request, Scope, Sending, Step, View,
         atlas::{Atlas, Edit, FEATURE, Remote, STAGED, UNSTAGED},
@@ -13,7 +12,7 @@ use crate::{
 use std::sync::Arc;
 
 const APART: &str = "the estuary sentinel of the other repository";
-const COMMAND: &str = "reader.walkthrough";
+pub(super) const COMMAND: &str = "reader.walkthrough";
 
 fn count(atlas: &Atlas, from: &str, to: &str, path: &str) -> Result<(usize, usize)> {
     let told = atlas.git(&["diff", "--numstat", from, to, "--", path])?;
@@ -118,7 +117,7 @@ impl Replay<'_> {
         let second = Self::sheet(dir, "apart", Remote::Plain)?;
         let apart = second.commit(80, &[&second.guide], &[Edit::write("src/estuary.rs", format!("pub const SAID: &str = \"{APART}\";\n"))], APART)?;
         second.branch(FEATURE, &apart)?;
-        self.nothing_offered_yet().await?;
+        self.offered_from_the_start().await?;
         let before = kept(&atlas)?;
         let (mark, pages) = (crate::activity::newest(), crate::handoff::opened().len());
         let courier = Arc::new(Rehearsal::new(None));
@@ -139,24 +138,43 @@ impl Replay<'_> {
         Ok(())
     }
 
-    async fn nothing_offered_yet(&mut self) -> Result<()> {
+    pub(super) fn unrehearsed(&mut self) -> Result<()> {
+        Ok(self.tab.update(self.cx, |tab, _, _| tab.ui.reader.unrehearse())?)
+    }
+
+    async fn offered_from_the_start(&mut self) -> Result<()> {
         self.choose(&local(FEATURE), "branch.read")?;
-        self.seen("the branch before walkthroughs are on").await?;
-        self.ask(Step::Open)?;
-        self.seen("the branch still").await?;
-        let (proposing, entry, rows, keys) = self.tab.read_with(self.cx, |tab, cx| {
-            let entry = commands::find(COMMAND).and_then(|command| commands::entry(command, &tab.ui, &Target::Repo, cx)).map(|entry| entry.id);
-            let rows: Vec<&str> = commands::menu(&tab.ui, &Target::Repo, cx).into_iter().map(|entry| entry.id).filter(|id| *id == COMMAND).collect();
-            let listed = crate::help::reader_keys(&tab.ui).into_iter().chain(crate::help::listing(&tab.ui));
-            (tab.ui.reader.proposing() || tab.ui.reader.walkthroughs(), entry, rows, listed.map(|item| item.title).collect::<Vec<_>>())
-        })?;
-        same("What is offered while walkthroughs are off", &(proposing, entry, rows), &(false, None, Vec::new()))?;
-        same("The button while walkthroughs are off", &self.offered_in_the_toolbar()?, &None)?;
-        let words = crate::reader::HELP.iter().flat_map(|(title, text)| [(*title).to_owned(), (*text).to_owned()]).chain(keys);
-        match words.into_iter().find(|text| text.to_lowercase().contains("walkthrough") || text.contains("OpenAI")) {
-            Some(text) => Err(format!("The help says {text:?} while walkthroughs are off").into()),
-            None => Ok(()),
+        self.seen("the branch on a first visit").await?;
+        self.unrehearsed()?;
+        same("The button on a first visit", &self.offered_in_the_toolbar()?, &Some(Ok(())))?;
+        for word in ["reader", "walkthrough", "explain"] {
+            let rows = self.palette_choose(word, |row| row.id == COMMAND).await?;
+            if !rows.iter().any(|row| row.id == COMMAND && row.disabled.is_none()) {
+                return Err(format!("Searching for {word} does not lead to a walkthrough").into());
+            }
+            self.previewed("the preview found by searching").await?;
+            self.ask(Step::Leave)?;
+            self.seen("the branch after searching").await?;
         }
+        self.ask(Step::Open)?;
+        self.previewed("the preview on a first visit").await?;
+        let first = self.tab.read_with(self.cx, |tab, _| {
+            let preview = tab.ui.reader.preview()?;
+            Some((preview.account().is_none(), preview.ready(), preview.refusal().cloned(), preview.lacking().to_owned()))
+        })?;
+        let nobody = "No connection is chosen for this repository.".to_owned();
+        same("The preview on a first visit", &first, &Some((true, false, Some(Refusal::Account), nobody)))?;
+        self.ask(Step::Generate)?;
+        self.previewed("nothing asked on a first visit").await?;
+        self.read_closed().await?;
+        let help: String = crate::reader::HELP.iter().map(|(title, text)| format!("{title}\n{text}\n")).collect();
+        for word in ["Create walkthrough", "ChatGPT plan", "API key", "leaves this", "pays", "Cancel", "limit", "Disconnect"] {
+            if !help.contains(word) {
+                return Err(format!("The help does not mention {word:?}").into());
+            }
+        }
+        self.choose(&local(FEATURE), "branch.read")?;
+        self.seen("the branch on another visit").await.map(drop)
     }
 
     fn offered_in_the_toolbar(&mut self) -> Result<Option<std::result::Result<(), &'static str>>> {

@@ -1,0 +1,177 @@
+use super::trouble::Said;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+const EVENT: usize = 8 * 1024 * 1024;
+const WHOLE: usize = 64 * 1024 * 1024;
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    Whole(String),
+    Declined(String),
+    Failed(Box<Said>),
+    Short(String),
+    Long,
+    Garbled,
+}
+
+#[derive(Default)]
+pub(super) struct Events {
+    line: Vec<u8>,
+    name: String,
+    data: Vec<u8>,
+    filled: bool,
+    returned: bool,
+    started: bool,
+    taken: usize,
+}
+
+impl Events {
+    pub(super) fn take(&mut self, bytes: &[u8], mut heard: impl FnMut(&str, &str) -> Option<End>) -> Option<End> {
+        self.taken += bytes.len();
+        if self.taken > WHOLE {
+            return Some(End::Garbled);
+        }
+        for &byte in bytes {
+            let returned = std::mem::replace(&mut self.returned, byte == b'\r');
+            if byte == b'\n' && returned {
+                continue;
+            }
+            if byte != b'\n' && byte != b'\r' {
+                self.line.push(byte);
+                if self.line.len() + self.data.len() > EVENT {
+                    return Some(End::Garbled);
+                }
+                continue;
+            }
+            if let Some(end) = self.ended(&mut heard) {
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    fn ended(&mut self, heard: &mut impl FnMut(&str, &str) -> Option<End>) -> Option<End> {
+        let mut line = std::mem::take(&mut self.line);
+        if !std::mem::replace(&mut self.started, true) && line.starts_with(MARK) {
+            line.drain(..MARK.len());
+        }
+        if line.is_empty() {
+            let (name, data) = (std::mem::take(&mut self.name), std::mem::take(&mut self.data));
+            if !std::mem::take(&mut self.filled) {
+                return None;
+            }
+            let Ok(data) = std::str::from_utf8(&data) else { return Some(End::Garbled) };
+            return heard(&name, data);
+        }
+        let at = line.iter().position(|byte| *byte == b':').unwrap_or(line.len());
+        let value = line.get(at + 1..).unwrap_or_default();
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        match &line[..at] {
+            b"event" => self.name = String::from_utf8_lossy(value).into_owned(),
+            b"data" => {
+                if std::mem::replace(&mut self.filled, true) {
+                    self.data.push(b'\n');
+                }
+                self.data.extend_from_slice(value);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+pub(super) struct Writing<'a> {
+    parts: BTreeMap<(u64, u64), String>,
+    aside: HashSet<u64>,
+    declined: String,
+    longest: usize,
+    words: usize,
+    apart: bool,
+    secrets: &'a [&'a str],
+}
+
+fn written(item: &Value) -> bool {
+    item["type"] == "message" && item["phase"] != "commentary"
+}
+
+fn spoken(output: &Value, kind: &str, field: &str) -> Vec<String> {
+    let items = output.as_array().into_iter().flatten().filter(|item| written(item));
+    let parts = items.flat_map(|item| item["content"].as_array().into_iter().flatten());
+    parts.filter(|part| part["type"] == kind).filter_map(|part| part[field].as_str()).map(str::to_owned).collect()
+}
+
+impl<'a> Writing<'a> {
+    pub(super) fn new(longest: usize, secrets: &'a [&'a str]) -> Self {
+        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, secrets }
+    }
+
+    pub(super) fn words(&self) -> usize {
+        self.words
+    }
+
+    fn long(&self) -> bool {
+        self.parts.values().map(String::len).sum::<usize>() > self.longest
+    }
+
+    fn count(&mut self, text: &str) {
+        for c in text.chars() {
+            let space = c.is_whitespace();
+            self.words += usize::from(self.apart && !space);
+            self.apart = space;
+        }
+    }
+
+    pub(super) fn hear(&mut self, name: &str, data: &str) -> Option<End> {
+        if data.trim() == "[DONE]" {
+            return None;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else { return Some(End::Garbled) };
+        let place = (event["output_index"].as_u64().unwrap_or(0), event["content_index"].as_u64().unwrap_or(0));
+        match event["type"].as_str().unwrap_or(name) {
+            "response.output_item.added" | "response.output_item.done" if event["item"]["phase"] == "commentary" => {
+                self.aside.insert(place.0);
+                self.parts.retain(|at, _| at.0 != place.0);
+            }
+            "response.output_text.delta" if !self.aside.contains(&place.0) => {
+                let Some(text) = event["delta"].as_str() else { return Some(End::Garbled) };
+                self.parts.entry(place).or_default().push_str(text);
+                self.count(text);
+                return self.long().then_some(End::Long);
+            }
+            "response.output_text.done" if !self.aside.contains(&place.0) => {
+                let Some(text) = event["text"].as_str() else { return Some(End::Garbled) };
+                self.parts.insert(place, text.to_owned());
+                return self.long().then_some(End::Long);
+            }
+            "response.refusal.delta" => self.declined.push_str(event["delta"].as_str().unwrap_or_default()),
+            "response.refusal.done" => self.declined = event["refusal"].as_str().unwrap_or_default().to_owned(),
+            "response.completed" => return Some(self.completed(&event["response"])),
+            "response.incomplete" => return Some(End::Short(event["response"]["incomplete_details"]["reason"].as_str().unwrap_or_default().to_owned())),
+            "response.failed" => return Some(self.failed(&event["response"])),
+            "error" => return Some(self.failed(&event)),
+            _ => {}
+        }
+        None
+    }
+
+    fn failed(&self, body: &Value) -> End {
+        End::Failed(Box::new(Said::read(0, body, None, self.secrets)))
+    }
+
+    fn completed(&mut self, response: &Value) -> End {
+        if response["status"].as_str().is_some_and(|status| status != "completed") {
+            return End::Garbled;
+        }
+        let told = spoken(&response["output"], "output_text", "text");
+        let told = if told.iter().all(String::is_empty) { std::mem::take(&mut self.parts).into_values().collect() } else { told };
+        let text = told.concat();
+        if text.len() > self.longest {
+            return End::Long;
+        }
+        let declined = spoken(&response["output"], "refusal", "refusal").concat();
+        let declined = if declined.is_empty() { std::mem::take(&mut self.declined) } else { declined };
+        if declined.trim().is_empty() || !text.trim().is_empty() { End::Whole(text) } else { End::Declined(declined) }
+    }
+}

@@ -134,7 +134,7 @@ impl Replay<'_> {
         self.key("cmd-,")?;
         self.key("down")?;
         let at = self.tab.read_with(self.cx, |tab, _| (tab.ui.preferences.open(), tab.ui.preferences.section()))?;
-        if at != (true, Section::Appearance) || preferences::sections(true, false)[1] != Section::Appearance {
+        if at != (true, Section::Appearance) || preferences::sections(true)[1] != Section::Appearance {
             return Err(format!("Down from General went to {at:?}").into());
         }
         self.action(Action::Appearance(appearance::Action::Choose(Choice::Light)))?;

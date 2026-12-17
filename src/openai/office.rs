@@ -1,10 +1,15 @@
 use super::{
     grant::Grant,
     identity::Identity,
+    models::{documented, offered, suggested},
     trouble::{Kind, Trouble, local, stored},
     wire::{Model, Renewed, Service, UNCONFIRMED},
 };
-use crate::{auth::secret, reader::Means, storage};
+use crate::{
+    auth::secret,
+    reader::{Means, Offer},
+    storage,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +19,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FILE: &str = "openai.json";
@@ -24,6 +29,8 @@ const SHORTEST: usize = 20;
 const LONGEST: usize = 512;
 const NAME: usize = 60;
 const TAIL: usize = 4;
+const FRESH: Duration = Duration::from_secs(60 * 60);
+const UNLISTED: &str = "This key may not list its models, so these are the ones OpenAI documents. It may not be allowed to use all of them.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Health {
@@ -52,6 +59,8 @@ pub(crate) struct Connection {
     pub(super) email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) ending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<Model>,
 }
 
 impl Health {
@@ -143,6 +152,12 @@ pub(crate) struct Loan {
     bearer: String,
 }
 
+struct Offered {
+    models: Vec<Model>,
+    note: Option<&'static str>,
+    at: Instant,
+}
+
 struct Unsaved {
     grant: Grant,
     spent: Grant,
@@ -170,6 +185,7 @@ pub(crate) struct Office {
     unsaved: Mutex<BTreeMap<String, Unsaved>>,
     unkept: Mutex<Option<Trouble>>,
     problem: Mutex<Option<String>>,
+    offers: Mutex<BTreeMap<String, Offered>>,
 }
 
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -220,13 +236,24 @@ impl Office {
     }
 
     fn holding(dir: Option<PathBuf>, service: Service, saved: Saved, problem: Option<String>) -> Self {
-        Self { dir, service, saved: Mutex::new(saved), turn: Mutex::default(), unsaved: Mutex::default(), unkept: Mutex::default(), problem: Mutex::new(problem) }
+        Self {
+            dir,
+            service,
+            saved: Mutex::new(saved),
+            turn: Mutex::default(),
+            unsaved: Mutex::default(),
+            unkept: Mutex::default(),
+            problem: Mutex::new(problem),
+            offers: Mutex::default(),
+        }
     }
 
     pub(crate) fn posed(connections: Vec<Connection>, directory: &Path, chosen: Option<&str>) -> Self {
         let mut saved = Saved { connections, ..Saved::default() };
         saved.assign(directory, chosen);
-        Self::holding(None, Service::current(), saved, None)
+        let office = Self::holding(None, Service::current(), saved, None);
+        office.connections().iter().for_each(|connection| office.learn(&connection.id, documented(), None));
+        office
     }
 
     pub(crate) fn problem(&self) -> Option<String> {
@@ -291,6 +318,48 @@ impl Office {
         match saved.repositories.iter().find(|binding| binding.directory == bytes) {
             None => Choice::None,
             Some(binding) => saved.find(&binding.connection).cloned().map_or(Choice::Gone, Choice::One),
+        }
+    }
+
+    fn learn(&self, id: &str, models: Vec<Model>, note: Option<&'static str>) {
+        guard(&self.offers).insert(id.to_owned(), Offered { models, note, at: Instant::now() });
+    }
+
+    pub(super) fn model(&self, connection: &Connection) -> Option<Model> {
+        let offers = guard(&self.offers);
+        let Some(offered) = offers.get(&connection.id) else { return connection.model.clone() };
+        match &connection.model {
+            Some(picked) => offered.models.iter().find(|model| model.slug == picked.slug).cloned(),
+            None => suggested(&offered.models).cloned(),
+        }
+    }
+
+    pub(super) fn offer(&self, connection: &Connection) -> Offer {
+        let offers = guard(&self.offers);
+        let Some(offered) = offers.get(&connection.id) else { return Offer { stale: true, picked: connection.model.is_some(), ..Offer::default() } };
+        let listed = |picked: &Model| offered.models.iter().any(|model| model.slug == picked.slug);
+        let gone = connection.model.as_ref().filter(|picked| !listed(picked)).map(|picked| format!("{} is no longer offered to this connection. Choose another model.", picked.name));
+        Offer {
+            models: offered.models.clone(),
+            note: gone.or_else(|| offered.note.map(str::to_owned)),
+            picked: connection.model.is_some(),
+            stale: offered.at.elapsed() > FRESH,
+        }
+    }
+
+    pub(super) fn pick(&self, id: &str, model: &Model) -> Result<Connection, Trouble> {
+        self.alter(id, |connection| connection.model = Some(model.clone()))
+    }
+
+    pub(super) fn find_models(&self, id: &str) -> Result<(), Trouble> {
+        let key = self.find(id).is_some_and(|connection| connection.means == Means::Key);
+        match self.models(id) {
+            Ok(_) => Ok(()),
+            Err(trouble) if key && trouble.kind == Kind::Refused => {
+                self.learn(id, documented(), Some(UNLISTED));
+                Ok(())
+            }
+            Err(trouble) => Err(trouble),
         }
     }
 
@@ -397,11 +466,12 @@ impl Office {
             subject: Some(who.subject.clone()),
             email: who.email.clone().or_else(|| before.as_ref().and_then(|before| before.email.clone())),
             ending: None,
+            model: before.as_ref().and_then(|before| before.model.clone()),
         };
         self.keep_grant(&connection, grant)?;
         let written = self.change(|saved| match saved.connections.iter_mut().find(|kept| kept.id == id) {
             Some(kept) => {
-                *kept = Connection { name: kept.name.clone(), ..connection.clone() };
+                *kept = Connection { name: kept.name.clone(), model: kept.model.clone(), ..connection.clone() };
                 Ok(kept.clone())
             }
             None if before.is_some() => Err(gone()),
@@ -447,7 +517,9 @@ impl Office {
             subject: None,
             email: None,
             ending: Some(key[key.len() - TAIL..].to_owned()),
+            model: before.as_ref().and_then(|before| before.model.clone()),
         };
+        guard(&self.offers).remove(&id);
         self.keep(&connection, key.as_bytes())?;
         let written = self.change(|saved| {
             let named = Connection { name: saved.named(&connection.name, &id), ..connection.clone() };
@@ -534,6 +606,9 @@ impl Office {
             let renewed = self.lend_anew(&loan)?;
             found = self.service.models(renewed.means, renewed.bearer());
         }
+        if let Ok(models) = &found {
+            self.learn(id, offered(loan.means, models), None);
+        }
         let health = match &found {
             Ok(_) => Health::Ready,
             Err(trouble) => match trouble.kind {
@@ -546,6 +621,17 @@ impl Office {
             self.alter(id, |connection| connection.health = health)?;
         }
         found
+    }
+
+    pub(super) fn refused(&self, id: &str, kind: Kind) {
+        let health = match kind {
+            Kind::NotEligible => Health::Barred,
+            Kind::KeyRefused => Health::Over,
+            _ => return,
+        };
+        if self.find(id).is_some_and(|connection| !connection.health.left()) {
+            let _ = self.alter(id, |connection| connection.health = health);
+        }
     }
 
     pub(crate) fn disconnect(&self, id: &str) -> Result<Option<Trouble>, Trouble> {

@@ -10,7 +10,7 @@ use ring::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     process::Command,
@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
@@ -98,6 +98,61 @@ pub(crate) struct Seen {
     pub(crate) status: u16,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum Act {
+    Say(Vec<u8>),
+    Wait(Duration),
+    Hold,
+    Cut,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Script {
+    pub(crate) status: u16,
+    pub(crate) kind: &'static str,
+    pub(crate) heads: Vec<(&'static str, String)>,
+    pub(crate) acts: Vec<Act>,
+}
+
+impl Script {
+    pub(crate) fn streamed(acts: Vec<Act>) -> Self {
+        Self { status: 200, kind: "text/event-stream; charset=utf-8", heads: Vec::new(), acts }
+    }
+
+    pub(crate) fn refused(status: u16, body: &Value) -> Self {
+        Self { status, kind: "application/json", heads: Vec::new(), acts: vec![Act::Say(body.to_string().into_bytes())] }
+    }
+
+    pub(crate) fn article(text: &str) -> Self {
+        let mut acts = started(text);
+        acts.push(Act::Say(event(&json!({"type": "response.completed", "response": {"status": "completed", "output": []}}))));
+        Self::streamed(acts)
+    }
+}
+
+pub(crate) fn event(body: &Value) -> Vec<u8> {
+    format!("event: {}\ndata: {body}\n\n", body["type"].as_str().unwrap_or("error")).into_bytes()
+}
+
+pub(crate) fn started(text: &str) -> Vec<Act> {
+    let mut bytes = event(&json!({"type": "response.created", "response": {"status": "in_progress"}}));
+    bytes.extend(event(&json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "phase": "final_answer"}})));
+    let letters: Vec<char> = text.chars().collect();
+    for part in letters.chunks(37) {
+        let part: String = part.iter().collect();
+        bytes.extend(event(&json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": part})));
+    }
+    bytes.chunks(1_301).map(|part| Act::Say(part.to_vec())).collect()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Generation {
+    pub(crate) bearer: Bearer,
+    pub(crate) body: Value,
+    pub(crate) status: u16,
+    pub(crate) hung_up: bool,
+}
+
 #[derive(Clone)]
 struct Session {
     client: String,
@@ -123,6 +178,10 @@ pub(crate) struct Stage {
     pub(crate) discovery: Option<String>,
     pub(crate) keys: BTreeSet<String>,
     pub(crate) held: bool,
+    pub(crate) paused: bool,
+    pub(crate) scripts: VecDeque<Script>,
+    pub(crate) article: String,
+    pub(crate) generations: Vec<Generation>,
     clients: BTreeMap<String, String>,
     codes: BTreeMap<String, Pending>,
     refresh: BTreeMap<String, Session>,
@@ -221,6 +280,10 @@ impl Stage {
             discovery: None,
             keys: BTreeSet::new(),
             held: false,
+            paused: false,
+            scripts: VecDeque::new(),
+            article: String::new(),
+            generations: Vec::new(),
             clients: BTreeMap::new(),
             codes: BTreeMap::new(),
             refresh: BTreeMap::new(),
@@ -234,7 +297,6 @@ impl Stage {
         self.refresh.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn end_access(&mut self) {
         self.access.clear();
     }
@@ -287,6 +349,7 @@ impl Stage {
         {
             let mut query = back.query_pairs_mut();
             query.append_pair("state", if spoil == Some(Spoil::State) { "another-state" } else { &state });
+            query.append_pair("iss", "https://auth.openai.com");
             if self.consent == Consent::Refused {
                 query.append_pair("error", "access_denied").append_pair("error_description", "The user denied the request");
             } else {
@@ -349,7 +412,6 @@ impl Stage {
 
     fn offered(&self, bearer: Bearer, token: Option<&str>) -> (u16, Value) {
         if let Some((status, body)) = &self.models {
-            query.append_pair("iss", "https://auth.openai.com");
             return (*status, body.clone());
         }
         let known = token.is_some_and(|token| self.keys.contains(token.trim_start_matches("Bearer ")));
@@ -366,6 +428,93 @@ impl Stage {
             _ => (401, json!({"error": {"code": "subscription_sharing_invalid_user", "message": "The user could not be found."}})),
         }
     }
+}
+
+fn malformed(body: &Value, plan: bool) -> Option<(u16, Value)> {
+    let wrong = |param: &str| {
+        let code = if plan { "subscription_sharing_unsupported_capability" } else { "invalid_value" };
+        Some((400, json!({"error": {"code": code, "type": "invalid_request_error", "param": param, "message": format!("Unsupported parameter: {param}")}})))
+    };
+    let Some(fields) = body.as_object() else { return wrong("body") };
+    let mut known = vec!["input", "instructions", "model", "store", "stream"];
+    if !plan {
+        known.push("max_output_tokens");
+    }
+    if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
+        return wrong(name);
+    }
+    let input = body["input"].as_array().is_some_and(|input| input.len() == 1 && input[0]["role"] == "user" && input[0]["content"].as_str().is_some_and(|text| !text.is_empty()));
+    let checks = [
+        ("input", input),
+        ("instructions", body["instructions"].as_str().is_some_and(|text| !text.is_empty())),
+        ("store", body["store"] == false),
+        ("stream", body["stream"] == true),
+        ("max_output_tokens", plan || body["max_output_tokens"].as_u64().is_some_and(|most| most >= 1_000)),
+    ];
+    checks.iter().find(|(_, right)| !right).and_then(|(name, _)| wrong(name))
+}
+
+fn perform(stream: &mut TcpStream, script: &Script, stage: &Mutex<Stage>, stop: &AtomicBool) -> io::Result<()> {
+    let heads: String = script.heads.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+    write!(stream, "HTTP/1.1 {} Replay\r\n{heads}Content-Type: {}\r\nx-request-id: req_written\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", script.status, script.kind)?;
+    for act in &script.acts {
+        match act {
+            Act::Say(bytes) => {
+                write!(stream, "{:x}\r\n", bytes.len())?;
+                stream.write_all(bytes)?;
+                stream.write_all(b"\r\n")?;
+                stream.flush()?;
+            }
+            Act::Wait(time) => attend(stream, *time, || stop.load(Ordering::Acquire))?,
+            Act::Hold => attend(stream, Duration::from_secs(60), || stop.load(Ordering::Acquire) || !lock(stage).paused)?,
+            Act::Cut => return Ok(()),
+        }
+    }
+    stream.write_all(b"0\r\n\r\n")?;
+    stream.flush()
+}
+
+fn attend(stream: &mut TcpStream, time: Duration, over: impl Fn() -> bool) -> io::Result<()> {
+    let until = Instant::now() + time;
+    stream.set_read_timeout(Some(Duration::from_millis(5)))?;
+    while Instant::now() < until && !over() {
+        match stream.read(&mut [0; 16]) {
+            Ok(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(error) if !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &AtomicBool) -> io::Result<()> {
+    let body: Value = serde_json::from_str(&asked.body).unwrap_or(Value::Null);
+    let (script, at) = {
+        let mut stage = lock(stage);
+        let token = asked.authorization.as_deref();
+        let bearer = stage.carried(token);
+        let known = stage.offered(bearer, token);
+        let listed = |list: &str, name: &str| known.1[list].as_array().into_iter().flatten().any(|model| model[name] == body["model"]);
+        let refusal = match bearer {
+            Bearer::Plan => malformed(&body, true),
+            Bearer::Key if known.0 == 401 => Some(known.clone()),
+            Bearer::Key => malformed(&body, false),
+            _ => Some((401, json!({"detail": "The access token is not valid."}))),
+        };
+        let missing = || (404, json!({"error": {"code": "model_not_found", "type": "invalid_request_error", "param": "model", "message": "The model does not exist or you do not have access to it."}}));
+        let refusal = refusal.or_else(|| (known.0 == 200 && !listed("models", "slug") && !listed("data", "id")).then(missing));
+        let script = match refusal {
+            Some((status, told)) => Script::refused(status, &told),
+            None => stage.scripts.pop_front().unwrap_or_else(|| Script::article(&stage.article)),
+        };
+        stage.generations.push(Generation { bearer, body, status: script.status, hung_up: false });
+        (script, stage.generations.len() - 1)
+    };
+    let performed = perform(&mut stream, &script, stage, stop);
+    if performed.is_err() {
+        lock(stage).generations[at].hung_up = true;
+    }
+    performed
 }
 
 struct Asked {
@@ -413,6 +562,9 @@ fn handle(mut stream: TcpStream, stage: &Mutex<Stage>, stop: &AtomicBool) -> io:
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let asked = heard(&mut stream)?;
     let url = Url::parse(&format!("http://{}{}", stream.local_addr()?, asked.target)).map_err(io::Error::other)?;
+    if (asked.method.as_str(), url.path()) == ("POST", "/v1/responses") {
+        return generate(stream, &asked, stage, stop);
+    }
     let mut fields: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
     fields.extend(url::form_urlencoded::parse(asked.body.as_bytes()).into_owned());
     while url.path().ends_with("/token") && lock(stage).held && !stop.load(Ordering::Acquire) {
@@ -489,6 +641,14 @@ impl Fake {
 
     pub(crate) fn seen(&self) -> Vec<Seen> {
         self.set(|stage| stage.seen.clone())
+    }
+
+    pub(crate) fn generations(&self) -> Vec<Generation> {
+        self.set(|stage| stage.generations.clone())
+    }
+
+    pub(crate) fn answer(&self, script: Script) {
+        self.set(|stage| stage.scripts.push_back(script));
     }
 
     pub(crate) fn asked(&self, path: &str) -> usize {

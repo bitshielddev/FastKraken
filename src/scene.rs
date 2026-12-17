@@ -226,7 +226,11 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             };
             let request = words.next().and_then(|most| most.parse().ok()).unwrap_or(LIMITS.request);
             let courier = Rehearsal::new(account);
-            courier.answer(if words.next() == Some("other") { crate::reader::other_article } else { crate::reader::atlas_article });
+            let how = words.next().unwrap_or_default();
+            courier.answer(if how == "other" { crate::reader::other_article } else { crate::reader::atlas_article });
+            courier.hold(matches!(how, "held" | "writing"));
+            courier.write(if how == "writing" { 640 } else { 0 });
+            courier.refuse(crate::openai::posed_refusal(how));
             tab.ui.reader.rehearse(std::sync::Arc::new(courier), Limits { request, ..LIMITS });
             Some(ask(Step::Open))
         }
@@ -242,6 +246,8 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         }
         "askformat" => Some(ask(Step::Write(if argument == "markdown" { Format::Markdown } else { Format::Html }))),
         "askgenerate" => Some(ask(Step::Generate)),
+        "askcancel" => Some(ask(Step::Cancel)),
+        "askmodels" => Some(ask(Step::Models(argument != "back"))),
         "tell" => Some(Action::Reader(Read::Tell(argument != "original"))),
         "tellsection" => Some(Action::Reader(Read::Section(index))),
         "tellcite" => Some(Action::Reader(Read::Follow(crate::reader::To::Cite(index)))),

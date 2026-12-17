@@ -952,7 +952,7 @@ impl Replay<'_> {
         let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
         same("The net result after the revisions", &(at, self.line_read()?, self.top()?), &(Some(At::Together), net[1], before))?;
         self.tab.update(self.cx, |tab, window, _| crate::view::focus(&tab.ui, window))?;
-        let (toolbar, fold) = (7, 1);
+        let (toolbar, fold) = (8, 1);
         for _ in 0..toolbar + fold + 1 {
             self.key("tab")?;
         }

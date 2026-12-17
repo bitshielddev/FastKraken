@@ -1,20 +1,44 @@
 use super::{
     Page, Shared, Trouble, Who,
+    courier::told,
+    generate::{Asked, interrupted, refused},
     office::{Connection, Health, Office, unusable},
     trouble::{Kind, Said},
     wire::denied,
 };
-use crate::{Tab, reader::Means};
+use crate::{
+    Tab,
+    reader::{Means, Model, Told},
+};
 use gpui::{BorrowAppContext, Context};
 use std::{path::PathBuf, sync::Arc};
 
 fn made(id: &str, means: Means, name: &str, health: Health) -> Connection {
     let ending = (means == Means::Key).then(|| "4c7e".to_owned());
-    Connection { id: id.to_owned(), means, name: name.to_owned(), health, client: None, subject: None, email: None, ending }
+    Connection { id: id.to_owned(), means, name: name.to_owned(), health, client: None, subject: None, email: None, ending, model: None }
 }
 
 fn said(status: u16, code: &str, message: &str) -> Said {
-    Said { status, code: Some(code.to_owned()), message: Some(message.to_owned()), request: Some("req_4f19c2".to_owned()) }
+    Said { status, code: Some(code.to_owned()), message: Some(message.to_owned()), param: None, request: Some("req_4f19c2".to_owned()) }
+}
+
+pub(crate) fn posed_refusal(what: &str) -> Option<Told> {
+    let (status, code, message) = match what {
+        "limit" => (429, "subscription_sharing_usage_limit_exceeded", "The usage limit was reached."),
+        "funds" => (429, "credit_balance_exhausted", "You exceeded your current quota."),
+        "spend" => (429, "project_spend_limit_exceeded", "The project reached its limit."),
+        "busy" => (429, "rate_limit_exceeded", "Rate limit reached."),
+        "model" => (404, "model_not_found", "The model does not exist or you do not have access to it."),
+        "large" => (400, "context_length_exceeded", "Your input exceeds the context window of this model."),
+        "ended" => (401, "invalid_token", "The token is not valid."),
+        "denied" => (403, "insufficient_permissions", "You have insufficient permissions for this operation."),
+        "cut" => return Some(told(&interrupted("The connection ended early."))),
+        _ => return None,
+    };
+    let means = if matches!(what, "funds" | "spend" | "denied") { Means::Key } else { Means::Plan };
+    let model = Model { slug: "rehearsal-large".to_owned(), name: "Rehearsal Large".to_owned() };
+    let asked = Asked { means, bearer: "", model: &model, instruction: "", input: "", longest: 0 };
+    Some(told(&refused(&asked, &said(status, code, message), None)))
 }
 
 pub(crate) fn pose(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
@@ -38,7 +62,6 @@ pub(crate) fn pose(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
         _ => (everything, Some("plan")),
     };
     cx.set_global(Shared(Arc::new(Office::posed(connections, &directory, chosen))));
-    tab.ui.reader.offer();
     super::attach(tab, cx);
     let new = Who::New { client: None };
     let unchecked = |status, code, message| Page::Unchecked(denied(Means::Plan, &said(status, code, message)), "lena@example.com".to_owned());

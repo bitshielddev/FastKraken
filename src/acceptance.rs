@@ -40,6 +40,7 @@ mod reversals;
 mod stashes;
 mod upstream;
 mod walkthrough;
+mod writing;
 
 use crate::{
     Tab, inspection, refs, repository, settings, storage,
@@ -79,7 +80,7 @@ const OVERVIEW: &[&str] = &[
     "OVW54", "OVW55", "OVW56", "OVW57", "OVW58", "OVW59", "OVW60", "OVW61", "OVW62", "OVW63",
 ];
 
-const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05", "RDR06", "RDR07", "RDR08", "RDR09"];
+const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05", "RDR06", "RDR07", "RDR08", "RDR09", "RDR10"];
 
 const GAP_WAVES: &[(u8, &[&str])] =
     &[

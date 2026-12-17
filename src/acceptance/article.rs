@@ -167,6 +167,12 @@ impl Replay<'_> {
         same(&format!("The walkthrough after closing the citation of {claim:?}"), &(self.written_there()?.len(), self.height_of(claim)?), &(count, before))
     }
 
+    pub(super) async fn cites_lead_somewhere(&mut self, atlas: &Atlas) -> Result<()> {
+        let file = |view, line, old| Cited { there: There { at: Some(At::Together), file: Some("src/contours.rs".to_owned()), view: Some(view) }, line, old };
+        self.look_up(atlas, "The count is the whole trick", "Read the file", file(View::File, 16, false)).await?;
+        self.look_up(atlas, "before these changes", "Read the diff", file(View::Diff, 9, true)).await
+    }
+
     pub(super) async fn read_walkthroughs(&mut self, dir: &Path) -> Result<()> {
         let atlas = self.atlas(dir, "told", Remote::Plain).await?;
         let before = kept(&atlas)?;
@@ -506,7 +512,7 @@ impl Replay<'_> {
         self.launched_again(atlas, FEATURE).await?;
         self.choose(&local(FEATURE), "branch.read")?;
         self.landed("the atlas after a relaunch").await?;
-        let held = self.tab.read_with(self.cx, |tab, _| (tab.ui.reader.walkthrough().is_some(), tab.ui.reader.telling(), tab.ui.reader.walkthroughs()))?;
+        let held = self.tab.read_with(self.cx, |tab, _| (tab.ui.reader.walkthrough().is_some(), tab.ui.reader.telling(), tab.ui.reader.writing()))?;
         same("The walkthrough after a relaunch", &held, &(false, false, false))?;
         let commits = lines(atlas, &["rev-list", &format!("main..{FEATURE}")])?;
         let (oid, _) = self.chapter()?;

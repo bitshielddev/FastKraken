@@ -417,7 +417,7 @@ fn managed<T: Desk>(index: usize, connection: &Connection, users: usize, busy: b
 fn chosen_here(cx: &App, directory: &Path) -> (String, String) {
     match super::uses(cx, directory) {
         Choice::One(connection) if connection.health == Health::Ready => {
-            (account(&connection).shown(), format!("{}.", pays(connection.means)))
+            (account(&connection, None).shown(), format!("{}.", pays(connection.means)))
         }
         choice => ("No connection".to_owned(), lacking(&choice).unwrap_or_default()),
     }

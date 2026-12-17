@@ -46,7 +46,7 @@ pub(crate) const COMMANDS: &[commands::Command] = {
             |_, target, _| always(target),
             |_, _| Some(view::Action::Help(Action::Reader)),
         )
-        .words(&["reader help", "chapters", "read changes locally", "how to"])
+        .words(&["reader help", "chapters", "read changes locally", "how to", "walkthrough", "explain", "openai", "chatgpt"])
         .icon("book")
         .bar(Bar::Help),
     ]

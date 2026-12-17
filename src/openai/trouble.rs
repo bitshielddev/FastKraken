@@ -3,6 +3,8 @@ use serde_json::Value;
 const LONGEST: usize = 300;
 const OPAQUE: usize = 48;
 pub(crate) const SETTINGS: &str = "https://chatgpt.com/settings/usage";
+pub(crate) const BILLING: &str = "https://platform.openai.com/settings/organization/billing";
+pub(crate) const LIMITS: &str = "https://platform.openai.com/settings/organization/limits";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -19,6 +21,13 @@ pub(crate) enum Kind {
     Busy,
     KeyRefused,
     Refused,
+    Model,
+    Large,
+    Funds,
+    Spend,
+    Content,
+    Cut,
+    Other,
     Unsafe,
     Store,
     Local,
@@ -104,6 +113,7 @@ pub(crate) struct Said {
     pub(crate) status: u16,
     pub(crate) code: Option<String>,
     pub(crate) message: Option<String>,
+    pub(crate) param: Option<String>,
     pub(crate) request: Option<String>,
 }
 
@@ -116,12 +126,13 @@ impl Said {
             status,
             code: named.iter().find_map(|value| code(value.as_str()?)),
             message: told.iter().find_map(|value| value.as_str()).map(|text| clean(text, secrets)).filter(|text| !text.is_empty()),
+            param: [&error["param"], &body["param"]].iter().find_map(|value| code(value.as_str()?)),
             request: request.as_deref().and_then(code),
         }
     }
 
     pub(crate) fn text(&self) -> String {
-        let mut text = format!("OpenAI answered {}", self.status);
+        let mut text = if self.status == 0 { "OpenAI stopped".to_owned() } else { format!("OpenAI answered {}", self.status) };
         match (&self.code, &self.message) {
             (Some(code), Some(message)) => text.push_str(&format!(", {code}: “{message}”")),
             (Some(code), None) => text.push_str(&format!(", {code}")),
