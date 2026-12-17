@@ -6,12 +6,12 @@ use super::{
     office::{self, Choice, Connection, Health, Office, key_problem},
     signin::{Attempt, Heard, Outcome, Who, begin, begin_for},
     trouble::{Kind, Said, Trouble, clean},
-    wire::{Asking, Exchange, RESOURCE, Service},
+    wire::{self, Asking, Exchange, Model, RESOURCE, Service},
 };
 use crate::{
     acceptance::openai_mock::{Bearer, Consent, Fake, LENA, OMAR, Spoil, browse, claims, fetched, header, listed_keys, request, sent_back, token},
-    auth::secret,
-    reader::{Courier, Means},
+    auth::secret::{self, Locked},
+    reader::{Courier, Means, request_for},
     repository::bundled_command,
     storage::tests::Folder,
 };
@@ -151,6 +151,29 @@ fn an_identity_is_believed_only_when_every_part_of_it_is_right() {
         assert!(trouble.kind == Kind::Unsafe && trouble.what.contains(why), "{claims}: {}", trouble.what);
         assert!(trouble.what.contains("nothing was saved"));
     }
+    let told = |claims: Value| check(&header(), &claims).unwrap_err().answer.unwrap();
+    assert_eq!(told(alter("iss", json!("https://login.example.invalid"))), "It came from https://login.example.invalid. FastKraken expects https://auth.openai.com.");
+    assert_eq!(told(alter("aud", json!("oaiapp_other"))), "It is for oaiapp_other. This registration is oaiapp_ours.");
+    assert_eq!(told(alter("aud", json!(["oaiapp_ours", "oaiapp_other"]))), "It is for oaiapp_ours and oaiapp_other, and azp names nothing. This registration is oaiapp_ours.");
+    assert!(told(alter("sub", json!(7))).contains("sub (number)") && !told(without("sub")).contains("sub ("));
+    assert!(!told(without("nonce")).contains("nonce (") && told(alter("nonce", json!("nonce-2"))).contains("not the one FastKraken sent"));
+    assert!(told(alter("exp", json!(now - 30))).contains("seconds ago"));
+    assert!(!told(without("iat")).contains(LENA.email), "the claims are named without what they hold");
+}
+
+#[test]
+fn an_address_that_looks_like_a_token_is_still_an_address() {
+    let keys = listed_keys();
+    let found = |email: &str| {
+        let mut claims = claims(LENA, "oaiapp_ours", "nonce-1");
+        claims["email"] = json!(email);
+        identity::verified(&token(&header(), &claims), &keys, "oaiapp_ours", "nonce-1").unwrap().email
+    };
+    for email in ["sk-meyer@example.invalid", "at_home@example.invalid", "ac_dunn@example.invalid", "o'brien@example.invalid"] {
+        assert_eq!(found(email).as_deref(), Some(email));
+    }
+    assert_eq!(found("le\u{202e}na@example.invalid\n").as_deref(), Some("lena@example.invalid"));
+    assert_eq!(found("nobody"), None);
 }
 
 #[test]
@@ -165,6 +188,9 @@ fn an_identity_signed_any_other_way_is_refused() {
         let mut header = header();
         header[name] = value.clone();
         assert!(check(&token(&header, &claims), &keys).is_err(), "{name} {value}");
+        let told = identity::verified(&token(&header, &claims), &keys, "oaiapp_ours", "nonce-1").unwrap_err().answer.unwrap();
+        let wanted = if name == "alg" || value == "other" { value.as_str().unwrap() } else { "alg (text)" };
+        assert!(told.contains(wanted), "{name} {value}: {told}");
     }
     let parts: Vec<&str> = good.split('.').collect();
     let body = token(&header(), &others);
@@ -207,6 +233,11 @@ fn the_answer_from_the_browser_is_read_strictly() {
     assert!(told.contains("server_error") && told.contains("Broken here"), "{told}");
     let names = at("state=right&surprise=1").err().unwrap().text();
     assert!(names.contains("state, surprise") && !names.contains("right"), "{names}");
+    let strange = at("error=invalid_scope&error_description=Unknown+scope").err().unwrap();
+    assert_eq!(strange.answer.as_deref(), Some("It held no state. It held only: error, error_description. OpenAI's page answered invalid_scope: “Unknown scope”."));
+    let other = at("code=ac_0123456789&state=wrong").err().unwrap().text();
+    assert!(other.contains("was not the one FastKraken sent. It held only: code, state.") && !other.contains("ac_0"), "{other}");
+    assert!(at("code=abc&code=abd&state=right").err().unwrap().text().contains("It held code more than once."));
 }
 
 fn port(redirect: &str) -> u16 {
@@ -224,13 +255,14 @@ fn only_the_one_way_back_is_listened_to_and_only_once() {
     slow.write_all(b"GET /auth/callback?code=slow").unwrap();
     let _idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
     let here = format!("127.0.0.1:{port}");
+    let cookies = "cookie=1234; ".repeat(4_000);
     let ask = |method: &str, target: &str, host: &str| request("127.0.0.1", port, &format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n\r\n")).unwrap().0;
     assert_eq!(ask("GET", "/favicon.ico", &here), 404);
     assert_eq!(ask("GET", "/auth/callback/more?code=a&state=right", &here), 404);
     assert_eq!(ask("GET", "/auth/callback?code=a&state=right", "openai.example.invalid"), 404);
     assert_eq!(ask("GET", "/auth/callback?code=a&state=right", &format!("localhost:{port}")), 404);
     assert_eq!(ask("POST", "/auth/callback?code=a&state=right", &here), 404);
-    let (status, head, page) = fetched(&format!("{redirect}?code=kept&state=right")).unwrap();
+    let (status, head, page) = request("127.0.0.1", port, &format!("GET /auth/callback?code=kept&state=right HTTP/1.1\r\nHost: {here}\r\nCookie: {cookies}\r\n\r\n")).unwrap();
     assert_eq!(status, 200);
     for wanted in ["Cache-Control: no-store", "Referrer-Policy: no-referrer", "default-src 'none'"] {
         assert!(head.contains(wanted), "{head}");
@@ -453,6 +485,7 @@ fn a_sign_in_without_the_plan_is_kept_but_never_used() {
     desk.fake.set(|stage| stage.consent = Consent::WithoutPlan);
     let (trouble, again) = failed(desk.sign_in(new()));
     assert_eq!(trouble.kind, Kind::NoPlan);
+    assert!(trouble.text().contains("OpenAI allowed only: openid, profile, email, offline_access. FastKraken needs chatgpt.tokens.use.direct."), "{}", trouble.text());
     let saved = desk.office.connections().remove(0);
     assert_eq!((saved.health, &again), (Health::NoPlan, &Who::Saved { id: saved.id.clone(), consent: true }));
     assert_eq!(desk.office.lend(&saved.id).err().unwrap().kind, Kind::NoPlan);
@@ -491,7 +524,7 @@ fn a_limit_or_an_outage_leaves_the_connection_as_it_is() {
     let (connection, told) = desk.sign_in(new()).ended.map_err(|trouble| trouble.text()).unwrap();
     let told = told.unwrap();
     assert!(told.kind == Kind::Limit && told.text().contains("Manage usage"), "{}", told.text());
-    for (status, kind) in [(503, Kind::Busy), (429, Kind::Busy), (500, Kind::Busy), (401, Kind::Refused), (403, Kind::Refused), (404, Kind::Refused)] {
+    for (status, kind) in [(503, Kind::Busy), (429, Kind::Busy), (500, Kind::Busy), (401, Kind::Doubted), (403, Kind::Refused), (404, Kind::Refused)] {
         desk.fake.set(|stage| stage.models = Some((status, Value::Null)));
         assert_eq!(desk.office.models(&connection.id).unwrap_err().kind, kind, "{status}");
         assert_eq!(desk.office.find(&connection.id).unwrap().health, Health::Ready, "{status}");
@@ -510,10 +543,204 @@ fn signing_in_as_someone_else_changes_nothing() {
     assert_eq!(desk.fake.set(|stage| stage.live()), 1);
     let (other, _) = desk.sign_in(new()).ended.map_err(|trouble| trouble.text()).unwrap();
     assert_eq!((other.name.as_str(), desk.office.connections().len()), (OMAR.email, 2));
-    desk.fake.set(|stage| stage.person = LENA);
-    let (same, _) = desk.sign_in(new()).ended.map_err(|trouble| trouble.text()).unwrap();
-    assert_eq!((same.id, desk.office.connections().len()), (connection.id, 2));
-    assert_eq!(desk.fake.set(|stage| stage.live()), 2, "the replaced session is given back");
+}
+
+#[test]
+fn a_second_workspace_of_the_same_person_is_a_connection_of_its_own() {
+    let desk = Desk::new();
+    let (atlas, orchard) = (desk.repository("atlas"), desk.repository("orchard"));
+    let personal = desk.connected();
+    desk.office.assign(&atlas, Some(&personal.id)).unwrap();
+    let (before, lent) = (kept(&personal), desk.office.lend(&personal.id).map_err(|trouble| trouble.text()).unwrap().bearer().to_owned());
+    let work = desk.connected();
+    desk.office.assign(&orchard, Some(&work.id)).unwrap();
+    assert!(work.subject == personal.subject && work.client != personal.client && work.id != personal.id);
+    assert_eq!((personal.name.as_str(), work.name.as_str()), (LENA.email, "lena@example.invalid (2)"));
+    assert_eq!((kept(&personal), desk.office.connections()), (before, vec![personal.clone(), work.clone()]));
+    assert_eq!((desk.fake.asked("/revoke"), desk.fake.set(|stage| stage.live())), (0, 2), "no session is taken from the first");
+    assert_eq!(desk.office.lend(&personal.id).map_err(|trouble| trouble.text()).unwrap().bearer(), lent);
+    let paid = |directory: &Path| Connected { office: desk.office.clone(), directory: directory.to_owned() }.account().unwrap();
+    assert_eq!((paid(&atlas).name, paid(&orchard).name), (personal.name.clone(), work.name.clone()));
+
+    let (again, _) = desk.sign_in(Who::Saved { id: work.id.clone(), consent: false }).ended.map_err(|trouble| trouble.text()).unwrap();
+    assert_eq!(again, work);
+    assert_eq!((desk.office.lend(&personal.id).map_err(|trouble| trouble.text()).unwrap().bearer(), desk.office.connections().len()), (lent.as_str(), 2));
+}
+
+#[test]
+fn every_fixed_address_and_code_is_the_one_openai_publishes() {
+    let fixed = [wire::SIGN_IN, wire::API, wire::ISSUER, wire::RESOURCE, wire::AUTHORIZE, wire::TOKEN, wire::KEYS, wire::DISCOVERY, wire::MODELS, wire::FIRST_CLIENT, super::SETTINGS, SCOPE];
+    let published = [
+        "https://auth.openai.com",
+        "https://api.openai.com",
+        "https://auth.openai.com",
+        "https://api.openai.com/v1",
+        "/api/accounts/authorize",
+        "/api/accounts/oauth/token",
+        "/.well-known/jwks.json",
+        "/.well-known/openid-configuration",
+        "/v1/models",
+        "dynamic_agent_client",
+        "https://chatgpt.com/settings/usage",
+        "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+    ];
+    assert_eq!(fixed, published);
+    assert_eq!(wire::OVER, ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]);
+}
+
+#[test]
+fn a_plan_that_could_not_be_checked_is_told_after_signing_in() {
+    let usable = json!({"slug": "gpt-plan", "display_name": "GPT Plan", "visibility": "list"});
+    let nameless = json!({"id": "gpt-plan", "visibility": "list"});
+    let answers = [
+        (403, json!({"detail": "This region is not served"}), Kind::Refused, "This region is not served"),
+        (404, Value::Null, Kind::Refused, "404"),
+        (200, json!({"data": [usable]}), Kind::Refused, "The answer held only: data."),
+        (200, json!({"models": []}), Kind::Refused, "The list was empty."),
+        (200, json!({"models": [nameless, usable.as_str()]}), Kind::Refused, "It listed 2. The first held id (text), visibility (text)."),
+        (403, json!({"error": {"code": "chatpass_v2_scope_not_authorized", "message": "No"}}), Kind::Registration, "The fault is not in your account"),
+        (403, json!({"error": {"code": "chatpass_v2_invalid_authorization_context", "message": "No"}}), Kind::Registration, "chatpass_v2_invalid_authorization_context"),
+    ];
+    for (status, body, kind, words) in answers {
+        let desk = Desk::new();
+        desk.fake.set(|stage| stage.models = Some((status, body.clone())));
+        let (connection, told) = desk.sign_in(new()).ended.map_err(|trouble| trouble.text()).unwrap();
+        let told = told.unwrap_or_else(|| panic!("{status} {body} passed for a plan that works"));
+        assert!(told.kind == kind && told.text().contains(words), "{status} {body}: {}", told.text());
+        assert!(!told.text().contains("Allow plan use"), "{}", told.text());
+        assert_eq!(desk.office.find(&connection.id).unwrap().health, Health::Ready);
+    }
+}
+
+#[test]
+fn access_taken_away_is_found_out_by_one_renewal() {
+    let desk = Desk::new();
+    let connection = desk.connected();
+    let before = desk.office.lend(&connection.id).map_err(|trouble| trouble.text()).unwrap().bearer().to_owned();
+    desk.fake.set(|stage| stage.end_access());
+    assert_eq!(desk.office.models(&connection.id).map_err(|trouble| trouble.text()).unwrap(), [Model { slug: "gpt-plan".into(), name: "GPT Plan".into() }]);
+    assert_ne!(desk.office.lend(&connection.id).map_err(|trouble| trouble.text()).unwrap().bearer(), before, "a token OpenAI refused is not lent again");
+
+    let exchanges = desk.fake.asked("/token");
+    desk.fake.set(|stage| stage.end_sessions());
+    let trouble = desk.office.models(&connection.id).unwrap_err();
+    assert!(trouble.kind == Kind::Ended && trouble.text().contains("Sign in again"), "{}", trouble.text());
+    assert_eq!((desk.office.find(&connection.id).unwrap().health, kept(&connection), desk.fake.asked("/token")), (Health::Over, None, exchanges + 1));
+    assert_eq!(desk.office.lend(&connection.id).err().unwrap().kind, Kind::Ended);
+}
+
+#[test]
+fn a_renewed_session_the_keychain_refuses_is_told_and_never_put_over_a_newer_one() {
+    let desk = Desk::new();
+    let connection = desk.stale();
+    desk.fake.set(|stage| stage.lasts = 3600);
+    let spent = kept(&connection);
+    secret::lock(&connection.id, Some(Locked::Saving));
+    let lend = |office: &Office| office.lend(&connection.id).map(|loan| loan.bearer().to_owned()).map_err(|trouble| trouble.text()).unwrap();
+    let renewed = lend(&desk.office);
+    let told = desk.office.unkept().expect("a word about the session that was not saved").text();
+    assert!(told.contains("could not be saved") && told.contains("sign in again") && !told.contains(&renewed), "{told}");
+    assert_eq!((lend(&desk.office), desk.office.unkept(), kept(&connection) == spent), (renewed.clone(), None, true));
+    secret::lock(&connection.id, None);
+    assert_eq!(lend(&desk.office), renewed);
+    assert_eq!(lend(&desk.reopened()), renewed, "what was held is saved as soon as it can be");
+
+    let desk = Desk::new();
+    let connection = desk.stale();
+    desk.fake.set(|stage| stage.lasts = 3600);
+    secret::lock(&connection.id, Some(Locked::Saving));
+    desk.office.lend(&connection.id).map_err(|trouble| trouble.text()).unwrap();
+    secret::lock(&connection.id, None);
+    let other = desk.reopened();
+    let (_attempt, heard) = begin(other.clone(), Who::Saved { id: connection.id.clone(), consent: false });
+    ended(&heard, |url| drop(browse(url))).ended.map_err(|trouble| trouble.text()).unwrap();
+    let newest = kept(&connection);
+    let lent = desk.office.lend(&connection.id).map_err(|trouble| trouble.text()).unwrap();
+    assert_eq!(kept(&connection), newest, "a session from another window is not overwritten");
+    assert!(String::from_utf8(newest.unwrap()).unwrap().contains(lent.bearer()));
+}
+
+#[test]
+fn a_disconnect_the_keychain_stopped_can_be_done_again() {
+    let desk = Desk::new();
+    let connection = desk.connected();
+    let health = || desk.office.find(&connection.id).unwrap().health;
+    let live = || desk.fake.set(|stage| stage.live());
+    secret::lock(&connection.id, Some(Locked::Everything));
+    assert_eq!(desk.office.disconnect(&connection.id).unwrap_err().kind, Kind::Store);
+    assert_eq!((health(), live(), desk.fake.asked("/revoke")), (Health::Leaving, 1, 0));
+    assert!(desk.office.lend(&connection.id).err().unwrap().text().contains("not deleted"));
+    assert_eq!(failed(desk.sign_in(Who::Saved { id: connection.id.clone(), consent: false })).0.kind, Kind::Store);
+    assert!(desk.office.remove(&connection.id).is_err() && desk.office.find(&connection.id).is_some(), "nothing is forgotten while its sign-in is kept");
+    secret::lock(&connection.id, None);
+    assert_eq!(desk.office.disconnect(&connection.id).unwrap(), None);
+    assert_eq!((health(), live(), kept(&connection)), (Health::SignedOut, 0, None));
+
+    let who = Who::Saved { id: connection.id.clone(), consent: false };
+    for (revocation, left, sessions) in [(None, false, 1), (Some(500), true, 2)] {
+        desk.sign_in(who.clone()).ended.map_err(|trouble| trouble.text()).unwrap();
+        secret::lock(&connection.id, Some(Locked::Everything));
+        assert!(desk.office.disconnect(&connection.id).is_err());
+        secret::lock(&connection.id, None);
+        desk.fake.set(|stage| stage.revocation = revocation);
+        let outcome = desk.sign_in(who.clone());
+        assert_eq!((outcome.left.is_some(), live()), (left, sessions), "the session left behind is ended first, or told");
+        assert_eq!(outcome.ended.map_err(|trouble| trouble.text()).unwrap().0.health, Health::Ready);
+        desk.fake.set(|stage| stage.revocation = None);
+        desk.office.disconnect(&connection.id).unwrap();
+    }
+}
+
+#[test]
+fn an_approval_for_one_key_never_sends_another() {
+    let desk = Desk::new();
+    let atlas = desk.repository("atlas");
+    let work = with_key(&desk, "Work", KEY);
+    desk.office.assign(&atlas, Some(&work.id)).unwrap();
+    let courier = Connected { office: desk.office.clone(), directory: atlas.clone() };
+    let request = request_for(&courier.account().unwrap());
+    assert!(courier.send(&request).unwrap_err().contains("cannot write walkthroughs yet"));
+    desk.office.keep_key(Some(&work.id), "", OTHER_KEY).unwrap();
+    let told = courier.send(&request).unwrap_err();
+    assert!(told.contains("changed") && told.contains("Nothing was sent."), "{told}");
+    let elsewhere = desk.reopened();
+    desk.office.keep_key(Some(&work.id), "", KEY).unwrap();
+    let courier = Connected { office: elsewhere.clone(), directory: atlas };
+    let request = request_for(&courier.account().unwrap());
+    assert_eq!(elsewhere.find(&work.id).unwrap().ending.as_deref(), Some("9f1a"));
+    assert!(courier.send(&request).unwrap_err().contains("changed"), "the key read while lending is compared too");
+}
+
+#[test]
+fn reading_the_settings_again_never_brings_back_an_older_choice() {
+    let desk = Desk::new();
+    let atlas = desk.repository("atlas");
+    let keys = [with_key(&desk, "Work", KEY), with_key(&desk, "Home", OTHER_KEY)];
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (office, stop) = (desk.office.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    office.look_again();
+                }
+            })
+        })
+        .collect();
+    let mut older = 0;
+    for at in 0..300 {
+        let key = &keys[at % 2];
+        desk.office.assign(&atlas, Some(&key.id)).unwrap();
+        let until = Instant::now() + Duration::from_micros(500);
+        let mut brought_back = false;
+        while Instant::now() < until {
+            brought_back |= desk.office.chosen(&atlas) != Choice::One(key.clone());
+        }
+        older += usize::from(brought_back);
+    }
+    stop.store(true, Ordering::Relaxed);
+    readers.into_iter().for_each(|reader| reader.join().unwrap());
+    assert_eq!(older, 0);
 }
 
 #[test]
@@ -611,7 +838,10 @@ fn disconnecting_ends_the_session_at_openai_and_here() {
     for (status, discovery) in [(Some(500), None), (Some(400), None), (None, Some("https://evil.example.invalid/revoke".to_owned())), (None, Some(String::new()))] {
         desk.fake.set(|stage| (stage.revocation, stage.discovery) = (status, discovery.clone()));
         let told = desk.office.disconnect(&connection.id).unwrap().unwrap_or_else(|| panic!("{status:?} {discovery:?} was confirmed"));
-        assert!(told.text().contains("did not confirm"), "{}", told.text());
+        assert_eq!(told.text().matches("did not confirm").count(), 1, "{}", told.text());
+        if let Some(led) = discovery.filter(|led| !led.is_empty()) {
+            assert!(led.starts_with("https://evil.example.invalid") && told.text().contains("It led to https://evil.example.invalid."), "{}", told.text());
+        }
         assert_eq!(kept(&connection), None);
         desk.fake.set(|stage| (stage.revocation, stage.discovery) = (None, None));
         desk.sign_in(Who::Saved { id: connection.id.clone(), consent: false }).ended.map_err(|trouble| trouble.text()).unwrap();
@@ -629,7 +859,7 @@ fn a_renewal_that_comes_back_after_a_sign_out_is_not_used() {
     thread::sleep(Duration::from_millis(80));
     let leaving = thread::spawn(move || office.disconnect(&id));
     let patience = Instant::now() + Duration::from_secs(10);
-    while desk.office.find(&connection.id).unwrap().health != Health::SignedOut && Instant::now() < patience {
+    while desk.office.find(&connection.id).unwrap().health != Health::Leaving && Instant::now() < patience {
         thread::sleep(Duration::from_millis(2));
     }
     desk.fake.set(|stage| stage.held = false);

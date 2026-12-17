@@ -3684,7 +3684,7 @@ pub fn render<T: Desk>(
         .children(crate::refs::dialog(app, cx))
         .children(crate::clone::dialog(app, cx))
         .children(crate::init::dialog(app, cx))
-        .children(crate::openai::dialog(app, cx))
+        .children(crate::openai::dialog(app, window, cx))
         .children(crate::publish::dialog(app, cx))
         .children(crate::help::render(app, cx))
         .children(crate::palette::render(app, cx))

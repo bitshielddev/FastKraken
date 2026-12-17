@@ -45,6 +45,11 @@ impl Desk {
     }
 }
 
+pub(crate) fn request_for(account: &Account) -> Request {
+    let (resolved, material) = Desk::new().read(&feature());
+    Outgoing::new(&material, &all(&material), Format::Html, &LIMITS).addressed(&feature(), &resolved, account, &material, &LIMITS)
+}
+
 fn branch(name: &str, base: &str) -> Scope {
     Scope::Branch { branch: name.into(), base: Base::Ref(base.into()) }
 }
@@ -451,7 +456,7 @@ fn the_page_says_what_goes_where_who_pays_and_what_stays() {
         proposal.settle(&LIMITS);
         let facts = proposal_page::facts(&proposal, &material);
         assert!(facts[1] == ("To", vec!["No account is connected.".to_owned()]) && facts.iter().all(|(name, _)| *name != "Paid by"));
-        assert!(proposal_page::standing(&proposal, &LIMITS).contains("nowhere to send"));
+        assert!(proposal_page::standing(&proposal, &LIMITS).contains("no usable connection"));
     }
     desk.atlas.assets().unwrap();
     let (resolved, material) = desk.read(&branch("feature/assets", "refs/heads/feature/contours"));

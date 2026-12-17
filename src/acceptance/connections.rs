@@ -127,6 +127,10 @@ impl Replay<'_> {
         Ok(self.cx.update(|cx| openai::office(cx).connections())?)
     }
 
+    fn told_in_the_form(&mut self) -> Result<String> {
+        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.openai.told().unwrap_or_default().to_owned())?)
+    }
+
     fn relaunched(&mut self) -> Result<()> {
         Ok(self.cx.update(openai::start_again)?)
     }
@@ -207,6 +211,11 @@ impl Replay<'_> {
         fake.set(|stage| stage.consent = Consent::Given);
         self.action(act(openai::Action::SignIn(Who::New { client: None })))?;
         let url = self.page_opened("the sign-in to cancel").await?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        self.action(act(openai::Action::CopyPage))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        same("The address copied for another browser", &copied.as_deref(), &Some(url.as_str()))?;
         self.key("escape")?;
         same("The form after cancelling", &self.page()?, &Page::Choose)?;
         for _ in 0..200 {
@@ -236,7 +245,7 @@ impl Replay<'_> {
         same("A sign-in without the plan", &(kind, self.can_generate()?, fake.asked("/v1/models")), &(Kind::NoPlan, false, 0))?;
         fake.set(|stage| stage.consent = Consent::Given);
         self.signing_in(again, "the plan allowed").await?;
-        same("The first welcome", &self.page()?, &Page::Welcome(None))?;
+        same("The first welcome", &self.page()?, &Page::Welcome)?;
         self.action(act(openai::Action::Close))?;
         self.previewed("the preview after connecting").await?;
         let lena = Some((LENA.email.to_owned(), Means::Plan));
@@ -281,7 +290,7 @@ impl Replay<'_> {
         let offered = self.tab.read_with(self.cx, |tab, _| tab.ui.notices.newest().map(|notice| notice.actions.iter().map(|(label, _)| label.to_string()).collect::<Vec<_>>()))?;
         same("What a limit offers", &offered, &Some(vec!["Manage usage".to_owned()]))?;
         self.action(act(openai::Action::Usage))?;
-        same("Where usage is managed", &handoff::opened().last().map(String::as_str), &Some(openai::SETTINGS))?;
+        same("Where usage is managed", &handoff::opened().last().map(String::as_str), &Some("https://chatgpt.com/settings/usage"))?;
         same("Who pays at the limit", &self.payer()?.is_some(), &true)?;
         fake.set(|stage| stage.models = Some((403, json!({"error": {"code": "subscription_sharing_user_not_eligible", "message": "Not eligible"}}))));
         let pages = fake.asked("/authorize");
@@ -322,7 +331,15 @@ impl Replay<'_> {
         fake.set(|stage| stage.revocation = None);
         fake.set(|stage| stage.end_sessions());
         self.action(act(openai::Action::Connect))?;
+        fake.set(|stage| stage.models = Some((429, json!({"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "The limit was reached"}}))));
         self.signing_in(Who::Saved { id: id.to_owned(), consent: false }, "signing in a last time").await?;
+        fake.set(|stage| stage.models = None);
+        match self.page()? {
+            Page::Unchecked(trouble, account) if trouble.kind == Kind::Limit && account == LENA.email => {}
+            page => return Err(format!("A limit met while signing in leaves {page:?}").into()),
+        }
+        same("Who pays after a sign-in that met a limit", &self.payer()?.is_some(), &true)?;
+        self.action(act(openai::Action::Close))?;
         self.agreed(openai::Action::Disconnect(id.to_owned()), "the sign-out").await?;
         self.relaunched()?;
         self.previewed("the preview after signing out").await?;
@@ -348,6 +365,22 @@ impl Replay<'_> {
         })?;
         self.key("enter")?;
         self.until("the key checked", |tab| !matches!(tab.ui.openai.page(), Page::Key { saving: true, .. })).await
+    }
+
+    fn far_connections_come_into_view(&mut self) -> Result<()> {
+        self.tab.update(self.cx, |tab, _, cx| openai::pose(tab, "many", cx))?;
+        let mut reached = Vec::new();
+        for _ in 0..8 {
+            self.key("tab")?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| {
+                window.draw(cx).clear();
+                window.draw(cx).clear();
+            })?;
+            reached.extend(self.tab.read_with(self.cx, |tab, _| tab.ui.openai.reached())?);
+        }
+        same("The connections reached with Tab, and whether each can be seen", &reached, &(1..9).map(|at| (at, true)).collect::<Vec<_>>())?;
+        self.action(act(openai::Action::Close))?;
+        self.relaunched()
     }
 
     async fn front(&mut self, index: usize, root: &Path) -> Result<()> {
@@ -399,7 +432,17 @@ impl Replay<'_> {
         let typed = self.tab.read_with(self.cx, |tab, cx| tab.ui.openai.key.read(cx).text().to_owned())?;
         same("The key left in its field", &typed.as_str(), &"")?;
         self.generated("generating with the work key").await?;
-        let bearers: Vec<Bearer> = fake.seen()[quiet..].iter().map(|seen| seen.bearer).collect();
+        let seen = fake.seen().len();
+        self.action(act(openai::Action::Connect))?;
+        self.signing_in(Who::Saved { id: personal.clone(), consent: false }, "another repository's account signed in from here").await?;
+        same("The form after signing in for another repository", &(self.page()?, self.payer()?), &(Page::Choose, work.clone()))?;
+        let told = self.told_in_the_form()?;
+        if !told.contains("atlas still uses Work, ending 4c7e") {
+            return Err(format!("Signing in for another repository says {told:?}").into());
+        }
+        self.action(act(openai::Action::Close))?;
+        same("What was shown to OpenAI for the other account", &fake.seen()[seen..].iter().any(|seen| seen.bearer == Bearer::Key), &false)?;
+        let bearers: Vec<Bearer> = fake.seen()[quiet..seen].iter().map(|seen| seen.bearer).collect();
         same("What was shown to OpenAI for the key", &bearers, &vec![Bearer::Key, Bearer::Key])?;
 
         self.relaunched()?;
@@ -447,6 +490,7 @@ impl Replay<'_> {
         let choice = self.cx.update(|cx| openai::office(cx).chosen(&directory))?;
         same("What no connection leads to", &(self.payer()?, choice), &(None, Choice::None))?;
 
+        self.far_connections_come_into_view()?;
         same("The Git passwords afterwards", &others(&self.keychain(|_| {})?), &git_before)?;
         same("The saved Git sign-in", &Saved::current()?.find("https", "git.example.invalid", None)?, &Some(("lena".to_owned(), "orchard-gate".to_owned())))?;
         nothing_of_the_repository(&fake.seen())?;

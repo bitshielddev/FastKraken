@@ -584,7 +584,7 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
             (answer, request.identity)
         },
         move |tab, (answer, identity), cx| {
-            crate::openai::altered(cx);
+            crate::openai::settled(tab, cx);
             let Some(proposal) = standing(tab, epoch, held) else { return };
             let (told, error) = match answer {
                 Ok(told) => (told, None),

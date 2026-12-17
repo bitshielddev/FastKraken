@@ -1,6 +1,6 @@
 use super::{
     Page, Shared, Trouble, Who,
-    office::{Connection, Health, Office},
+    office::{Connection, Health, Office, unusable},
     trouble::{Kind, Said},
     wire::denied,
 };
@@ -20,14 +20,17 @@ fn said(status: u16, code: &str, message: &str) -> Said {
 pub(crate) fn pose(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
     let health = match what {
         "ended" => Health::Over,
+        "leaving" => Health::Leaving,
         "noplan" => Health::NoPlan,
         _ => Health::Ready,
     };
-    let everything = vec![
+    let more = if what == "many" { 6 } else { 0 };
+    let mut everything = vec![
         made("plan", Means::Plan, "lena@example.com", health),
         made("key", Means::Key, "Work", Health::Ready),
         made("old", Means::Plan, "orchard@example.com", Health::SignedOut),
     ];
+    everything.extend((1..=more).map(|at| made(&format!("key-{at}"), Means::Key, &format!("Project {at}"), Health::Ready)));
     let directory = tab.repo.as_ref().map_or_else(PathBuf::new, |repo| repo.common_dir().to_owned());
     let (connections, chosen) = match what {
         "first" | "waiting" | "declined" | "signature" => (Vec::new(), None),
@@ -38,18 +41,24 @@ pub(crate) fn pose(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
     tab.ui.reader.offer();
     super::attach(tab, cx);
     let new = Who::New { client: None };
+    let unchecked = |status, code, message| Page::Unchecked(denied(Means::Plan, &said(status, code, message)), "lena@example.com".to_owned());
     let page = match what {
-        "first" | "choose" | "ended" => Page::Choose,
+        "first" | "choose" | "many" | "ended" | "leaving" => Page::Choose,
         "waiting" => Page::Waiting("https://auth.openai.com/".to_owned()),
-        "welcome" => Page::Welcome(None),
+        "welcome" => Page::Welcome,
         "keyform" => Page::Key { replaced: None, saving: false, told: None },
         "declined" => {
             let what = "The sign-in was turned down on OpenAI's page, so FastKraken is not connected.";
             Page::Failed(Trouble::new(Kind::Declined, what, "If that was not what you meant, try again and allow FastKraken to use your plan. An OpenAI API key works too.").answered("OpenAI's page answered access_denied."), new)
         }
-        "noplan" => Page::Failed(denied(Means::Plan, &said(403, "chatpass_v2_scope_not_authorized", "The token does not carry the required scope.")), new),
+        "noplan" => {
+            let lena = made("plan", Means::Plan, "lena@example.com", Health::NoPlan);
+            Page::Failed(unusable(&lena).answered("OpenAI allowed only: openid, profile, email. FastKraken needs chatgpt.tokens.use.direct."), new)
+        }
+        "registration" => unchecked(403, "chatpass_v2_scope_not_authorized", "The token does not carry the required scope."),
+        "unchecked" => unchecked(403, "unsupported_region", "This region is not served."),
         "barred" => Page::Failed(denied(Means::Plan, &said(403, "subscription_sharing_user_not_eligible", "The user is not eligible.")), new),
-        "limit" => Page::Failed(denied(Means::Plan, &said(429, "subscription_sharing_usage_limit_exceeded", "The usage limit was reached.")), new),
+        "limit" => unchecked(429, "subscription_sharing_usage_limit_exceeded", "The usage limit was reached."),
         _ => Page::Closed,
     };
     tab.ui.openai.directory = Some(directory);

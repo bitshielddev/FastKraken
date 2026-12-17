@@ -1,4 +1,4 @@
-use super::trouble::{Kind, Trouble, clean, local};
+use super::trouble::{Kind, Trouble, clean, code, local};
 use std::{
     io::{ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -11,7 +11,7 @@ use url::Url;
 pub(super) const PATH: &str = "/auth/callback";
 const BEAT: Duration = Duration::from_millis(15);
 const SLOW: Duration = Duration::from_secs(10);
-const HEAD: usize = 32 * 1024;
+const HEAD: usize = 1024 * 1024;
 const VISITORS: usize = 24;
 
 const BACK: &str = "FastKraken has the answer. Go back to it to see how the sign-in went. You can close this page.";
@@ -20,6 +20,7 @@ const NOT_HERE: &str = "There is nothing to see here. FastKraken is waiting for 
 pub(super) struct Answer {
     pub(super) code: String,
     pub(super) client: Option<String>,
+    pub(super) held: String,
 }
 
 pub(super) struct Door {
@@ -55,7 +56,7 @@ impl Visitor {
             }
         }
         if let Some(end) = self.head.windows(4).position(|part| part == b"\r\n\r\n") {
-            return String::from_utf8(self.head[..end].to_vec()).map_or(Heard::Gone, Heard::Asked);
+            return Heard::Asked(String::from_utf8_lossy(&self.head[..end]).into_owned());
         }
         if self.since.elapsed() > SLOW { Heard::Gone } else { Heard::More }
     }
@@ -104,7 +105,7 @@ impl Door {
             if Instant::now() >= until {
                 let minutes = patience.as_secs().div_ceil(60);
                 let what = format!("No answer came from the browser in {minutes} minutes, so FastKraken stopped waiting.");
-                return Err(Trouble::new(Kind::Refused, what, "Try again, and finish the sign-in on OpenAI's page."));
+                return Err(Trouble::new(Kind::Refused, what, "Try again, and finish the sign-in on OpenAI's page. If that page showed an error, its words say what went wrong."));
             }
             while let Ok((stream, _)) = self.listener.accept() {
                 if visitors.len() >= VISITORS {
@@ -154,29 +155,38 @@ pub(super) fn cancelled() -> Trouble {
     Trouble::new(Kind::Cancelled, "The sign-in was cancelled.", "Nothing was changed.")
 }
 
+fn names(url: &Url) -> String {
+    let names: Vec<String> = url.query_pairs().filter_map(|(name, _)| code(&name)).take(8).collect();
+    if names.is_empty() { "It held nothing.".to_owned() } else { format!("It held only: {}.", names.join(", ")) }
+}
+
 fn answered(url: &Url, state: &str) -> Result<Answer, Trouble> {
-    let one = |name: &str| {
+    let one = |name: &'static str| {
         let mut values = url.query_pairs().filter(|(key, _)| key == name).map(|(_, value)| value.into_owned());
         let first = values.next();
-        if values.next().is_some() { Err(()) } else { Ok(first.filter(|value| !value.is_empty())) }
+        if values.next().is_some() { Err(name) } else { Ok(first.filter(|value| !value.is_empty())) }
     };
-    let twice = |()| Trouble::new(Kind::Unsafe, "The answer from the browser said the same thing twice, so FastKraken did not use it.", "Try again.");
-    if one("state").map_err(twice)?.as_deref() != Some(state) {
-        return Err(Trouble::new(Kind::Unsafe, "The answer that came back did not belong to this sign-in, so FastKraken did not use it.", "Try again, and use only the page that FastKraken opens."));
+    let twice = |name: &str| Trouble::new(Kind::Unsafe, "The answer from the browser said the same thing twice, so FastKraken did not use it.", "Try again.").answered(format!("It held {name} more than once."));
+    let held = names(url);
+    let given = one("state").map_err(twice)?;
+    let error = one("error").map_err(twice)?.map(|error| turned_down(&error, one("error_description").ok().flatten().as_deref()));
+    if given.as_deref() != Some(state) {
+        let fault = if given.is_some() { "Its state was not the one FastKraken sent." } else { "It held no state." };
+        let said = error.and_then(|error| error.answer);
+        let told: Vec<&str> = [Some(fault), Some(held.as_str()), said.as_deref()].into_iter().flatten().collect();
+        let what = "The answer that came back did not belong to this sign-in, so FastKraken did not use it.";
+        return Err(Trouble::new(Kind::Unsafe, what, "Try again, and use only the page that FastKraken opens.").answered(told.join(" ")));
     }
-    if let Some(error) = one("error").map_err(twice)? {
-        return Err(turned_down(&error, one("error_description").map_err(twice)?.as_deref()));
+    if let Some(error) = error {
+        return Err(error);
     }
-    let code = one("code").map_err(twice)?.ok_or_else(|| {
-        let names: Vec<String> = url.query_pairs().filter_map(|(name, _)| super::trouble::code(&name)).take(8).collect();
-        Trouble::new(Kind::Refused, "The answer from the browser held no sign-in code.", "Try again.").answered(format!("It held only: {}.", names.join(", ")))
-    })?;
-    Ok(Answer { code, client: one("client_id").map_err(twice)? })
+    let code = one("code").map_err(twice)?.ok_or_else(|| Trouble::new(Kind::Refused, "The answer from the browser held no sign-in code.", "Try again.").answered(held.clone()))?;
+    Ok(Answer { code, client: one("client_id").map_err(twice)?, held })
 }
 
 fn turned_down(error: &str, description: Option<&str>) -> Trouble {
     let told = description.map(|text| clean(text, &[])).filter(|text| !text.is_empty());
-    let name = super::trouble::code(error).unwrap_or_else(|| "an unreadable error".to_owned());
+    let name = code(error).unwrap_or_else(|| "an unreadable error".to_owned());
     let said = match told {
         Some(told) => format!("OpenAI's page answered {name}: “{told}”."),
         None => format!("OpenAI's page answered {name}."),

@@ -1,6 +1,6 @@
 use super::{
     grant::{Grant, SCOPE},
-    trouble::{Kind, Said, Trouble, clean, held},
+    trouble::{Kind, Said, Trouble, clean, held, shape},
 };
 use crate::reader::Means;
 use serde_json::{Value, json};
@@ -12,17 +12,17 @@ use ureq::{
 };
 use url::Url;
 
-const SIGN_IN: &str = "https://auth.openai.com";
-const API: &str = "https://api.openai.com";
-pub(crate) const ISSUER: &str = "https://auth.openai.com";
-pub(crate) const RESOURCE: &str = "https://api.openai.com/v1";
+pub(super) const SIGN_IN: &str = "https://auth.openai.com";
+pub(super) const API: &str = "https://api.openai.com";
+pub(super) const ISSUER: &str = "https://auth.openai.com";
+pub(super) const RESOURCE: &str = "https://api.openai.com/v1";
 pub(crate) const FIRST_CLIENT: &str = "dynamic_agent_client";
 const APP: &str = "FastKraken";
-const AUTHORIZE: &str = "/api/accounts/authorize";
-const TOKEN: &str = "/api/accounts/oauth/token";
-const KEYS: &str = "/.well-known/jwks.json";
-const DISCOVERY: &str = "/.well-known/openid-configuration";
-const MODELS: &str = "/v1/models";
+pub(super) const AUTHORIZE: &str = "/api/accounts/authorize";
+pub(super) const TOKEN: &str = "/api/accounts/oauth/token";
+pub(super) const KEYS: &str = "/.well-known/jwks.json";
+pub(super) const DISCOVERY: &str = "/.well-known/openid-configuration";
+pub(super) const MODELS: &str = "/v1/models";
 const CONNECT: Duration = Duration::from_secs(10);
 const OVERALL: Duration = Duration::from_secs(30);
 const PAUSES: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
@@ -196,7 +196,7 @@ impl Service {
         self.read(request.call(), place)
     }
 
-    pub(super) fn exchange(&self, exchange: &Exchange, now: u64) -> Result<(Grant, Option<String>), Trouble> {
+    pub(super) fn exchange(&self, exchange: &Exchange, now: u64) -> Result<(Grant, Result<String, Trouble>), Trouble> {
         let secrets = [exchange.code, exchange.verifier];
         let reply = self.form(
             &format!("{}{TOKEN}", self.sign_in),
@@ -214,8 +214,9 @@ impl Service {
             return Err(refused(&said, "OpenAI did not complete the sign-in.", "Try again. The code from the browser works only once and for a short time."));
         }
         let grant = Grant::read(&reply.body, None, now)?;
-        let identity = reply.body["id_token"].as_str().filter(|token| !token.is_empty());
-        Ok((grant, identity.map(str::to_owned)))
+        let nameless = || Trouble::new(Kind::Refused, "OpenAI's answer to the sign-in was incomplete. It did not say who signed in, so nothing was saved.", LATER).answered(held(&reply.body));
+        let identity = reply.body["id_token"].as_str().filter(|token| !token.is_empty()).map(str::to_owned).ok_or_else(nameless);
+        Ok((grant, identity))
     }
 
     pub(super) fn signing_keys(&self) -> Result<Value, Trouble> {
@@ -253,8 +254,12 @@ impl Service {
         }
         let place = reply.body["revocation_endpoint"].as_str().unwrap_or_default();
         let same = Url::parse(place).is_ok_and(|url| url.origin().ascii_serialization() == self.sign_in && url.username().is_empty() && url.password().is_none());
+        if place.is_empty() {
+            return Err(Trouble::new(Kind::Refused, "OpenAI did not name its sign-out address.", "").answered(held(&reply.body)));
+        }
         if !same {
-            return Err(Trouble::new(Kind::Unsafe, "OpenAI's sign-out address was missing or led somewhere else, so nothing was sent to it.", ""));
+            let led = Url::parse(place).map_or_else(|_| "somewhere FastKraken cannot read".to_owned(), |url| clean(&url.origin().ascii_serialization(), &[]));
+            return Err(Trouble::new(Kind::Unsafe, "OpenAI's sign-out address led somewhere else, so nothing was sent to it.", "").answered(format!("It led to {led}. FastKraken expects {}.", self.sign_in)));
         }
         Ok(place.to_owned())
     }
@@ -265,7 +270,7 @@ impl Service {
         if reply.status == 200 {
             return Ok(());
         }
-        Err(refused(&reply.said(&[refresh]), "OpenAI did not confirm the sign-out.", ""))
+        Err(refused(&reply.said(&[refresh]), UNCONFIRMED, ""))
     }
 
     pub(super) fn revoke(&self, client: &str, refresh: &str) -> Result<(), Trouble> {
@@ -294,10 +299,19 @@ impl Service {
         })?;
         let shown = listed.iter().filter(|model| means == Means::Key || model["visibility"] == "list");
         let word = |value: &Value| value.as_str().map(|text| clean(text, &[])).filter(|text| !text.is_empty());
-        Ok(shown.filter_map(|model| Some(Model { slug: super::trouble::code(model[slug].as_str()?)?, name: word(&model[name])? })).collect())
+        let models: Vec<Model> = shown.filter_map(|model| Some(Model { slug: super::trouble::code(model[slug].as_str()?)?, name: word(&model[name])? })).collect();
+        if models.is_empty() && means == Means::Plan {
+            let told = match listed.first() {
+                Some(first) => format!("It listed {}. {}", listed.len(), shape("The first", first)),
+                None => "The list was empty.".to_owned(),
+            };
+            return Err(Trouble::new(Kind::Refused, "OpenAI's list of models held none that FastKraken can use.", LATER).answered(told));
+        }
+        Ok(models)
     }
 }
 
+pub(super) const UNCONFIRMED: &str = "OpenAI did not confirm the sign-out.";
 const LATER: &str = "Try again in a while. If it keeps happening, this version of FastKraken may no longer match OpenAI's service.";
 pub(super) const OVER: &[&str] =
     &["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"];
@@ -336,9 +350,9 @@ pub(crate) fn denied(means: Means, said: &Said) -> Trouble {
             (Kind::Limit, "A usage limit was reached. It may be the limit of your ChatGPT plan, or one set for FastKraken.", "Choose Manage usage to see which.")
         }
         (Means::Plan, _) if said.coded(&["chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"]) => {
-            (Kind::NoPlan, "OpenAI does not let this sign-in use the ChatGPT plan.", "Choose Allow plan use to ask for that permission again.")
+            (Kind::Registration, "OpenAI does not accept the way FastKraken is registered for using a ChatGPT plan.", "The fault is not in your account. Remove this connection and add it again to register anew, or use an OpenAI API key.")
         }
-        (Means::Plan, 401) => (Kind::Refused, "OpenAI did not accept this ChatGPT sign-in.", "Try again. If it keeps happening, disconnect and sign in again."),
+        (Means::Plan, 401) => (Kind::Doubted, "OpenAI did not accept this ChatGPT sign-in.", "Disconnect it and sign in again. If it keeps happening, this version of FastKraken may no longer match OpenAI's service."),
         (Means::Plan, 403) => (Kind::Refused, "OpenAI does not let this ChatGPT account in here. It may be a rule of the workspace or the country you are in.", "Use another account, or an OpenAI API key."),
         (Means::Key, 401) if said.coded(&["invalid_api_key"]) => {
             (Kind::KeyRefused, "OpenAI did not accept this API key.", "Copy the key again, or make a new one at platform.openai.com.")

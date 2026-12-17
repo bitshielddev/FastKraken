@@ -181,7 +181,7 @@ pub(crate) mod secret {
     use std::{
         collections::BTreeMap,
         path::{Path, PathBuf},
-        sync::Mutex,
+        sync::{Mutex, MutexGuard},
     };
 
     const SUBJECT: &str = "saved password";
@@ -210,6 +210,34 @@ pub(crate) mod secret {
 
     static MEMORY: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Locked {
+        Saving,
+        Everything,
+    }
+
+    #[cfg(test)]
+    static LOCKED: Mutex<BTreeMap<String, Locked>> = Mutex::new(BTreeMap::new());
+
+    #[cfg(test)]
+    pub(crate) fn lock(account: &str, locked: Option<Locked>) {
+        let mut all = LOCKED.lock().unwrap();
+        match locked {
+            Some(locked) => drop(all.insert(account.to_owned(), locked)),
+            None => drop(all.remove(account)),
+        }
+    }
+
+    #[cfg_attr(not(test), expect(unused_variables))]
+    fn memory(account: &str, reading: bool) -> Result<MutexGuard<'static, BTreeMap<String, Vec<u8>>>, String> {
+        #[cfg(test)]
+        if LOCKED.lock().unwrap().get(account).is_some_and(|locked| !reading || *locked == Locked::Everything) {
+            return Err("Keychain needs your approval.".to_owned());
+        }
+        Ok(MEMORY.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn key(service: &str, account: &str) -> String {
         format!("{service}\0{account}")
     }
@@ -236,7 +264,7 @@ pub(crate) mod secret {
                 let map: BTreeMap<String, Vec<u8>> = crate::storage::load(dir, name, "test keychain")?;
                 Ok(map.get(&key(service, account)).cloned())
             }
-            Store::Memory => Ok(MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get(&key(service, account)).cloned()),
+            Store::Memory => Ok(memory(account, true)?.get(&key(service, account)).cloned()),
         }
     }
 
@@ -251,7 +279,7 @@ pub(crate) mod secret {
                 map.insert(key(service, account), secret.to_owned());
             }),
             Store::Memory => {
-                MEMORY.lock().unwrap_or_else(|e| e.into_inner()).insert(key(service, account), secret.to_owned());
+                memory(account, false)?.insert(key(service, account), secret.to_owned());
                 Ok(())
             }
         }
@@ -268,7 +296,7 @@ pub(crate) mod secret {
                 map.remove(&key(service, account));
             }),
             Store::Memory => {
-                MEMORY.lock().unwrap_or_else(|e| e.into_inner()).remove(&key(service, account));
+                memory(account, false)?.remove(&key(service, account));
                 Ok(())
             }
         }

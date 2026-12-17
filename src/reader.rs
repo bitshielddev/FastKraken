@@ -73,6 +73,8 @@ pub(crate) use proposal::{Sending, Step, account_changed};
 pub(crate) use prose::{dragged, overrun, point_of, press, rolled};
 pub(crate) use push::{offer, told};
 pub(crate) use request::{Refusal, Request};
+#[cfg(test)]
+pub(crate) use request_tests::request_for;
 pub(crate) use scope::{Base, Empty, Note, Problem, Remedy, Resolved, Scope};
 pub(crate) use screen::{render, toolbar, walkthrough_offer};
 pub(crate) use state::{

@@ -187,7 +187,7 @@ impl Refusal {
                 };
                 format!("{held} Untick some of it, or read fewer commits. The largest: {named}.")
             }
-            Self::Account => "No account is connected, so there is nowhere to send this.".to_owned(),
+            Self::Account => "There is no usable connection, so this cannot be sent.".to_owned(),
         }
     }
 }

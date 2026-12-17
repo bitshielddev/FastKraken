@@ -1,4 +1,3 @@
-use crate::openai::RESOURCE;
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -25,6 +24,7 @@ use std::{
 use url::Url;
 
 const SIGNING: &str = "replay-signing-key";
+const RESOURCE: &str = "https://api.openai.com/v1";
 const FULL: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 pub(crate) const LENA: Person = Person { subject: "user-lena", email: "lena@example.invalid" };
 pub(crate) const OMAR: Person = Person { subject: "user-omar", email: "omar@example.invalid" };
@@ -232,6 +232,11 @@ impl Stage {
 
     pub(crate) fn live(&self) -> usize {
         self.refresh.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn end_access(&mut self) {
+        self.access.clear();
     }
 
     pub(crate) fn end_sessions(&mut self) {

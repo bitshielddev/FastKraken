@@ -1,4 +1,7 @@
-use super::{trouble::Trouble, wire::unusable};
+use super::{
+    trouble::{Trouble, code},
+    wire::unusable,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -47,6 +50,11 @@ impl Grant {
 
     pub(super) fn plan(&self) -> bool {
         self.scopes.iter().any(|scope| scope == PLAN)
+    }
+
+    pub(super) fn allowed(&self) -> String {
+        let names: Vec<String> = self.scopes.iter().filter_map(|scope| code(scope)).take(12).collect();
+        if names.is_empty() { format!("OpenAI's answer named no permissions. FastKraken needs {PLAN}.") } else { format!("OpenAI allowed only: {}. FastKraken needs {PLAN}.", names.join(", ")) }
     }
 
     pub(super) fn stale(&self, now: u64) -> bool {

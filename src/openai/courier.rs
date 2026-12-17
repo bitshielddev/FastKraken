@@ -7,7 +7,8 @@ pub(super) struct Connected {
     pub(super) directory: PathBuf,
 }
 
-pub(super) const PLAN_CHARGE: &str = "Your ChatGPT plan. It counts towards the plan's own limits.";
+pub(super) const PLAN_CHARGE: &str = "Your ChatGPT plan. It counts towards the plan's own limits, or uses your ChatGPT credits if you allow that in ChatGPT.";
+const CHANGED: &str = "The connection for this repository changed.";
 pub(super) const KEY_CHARGE: &str = "The OpenAI organization that owns this key, for every token sent and received. This is separate from any ChatGPT plan.";
 
 pub(super) fn account(connection: &Connection) -> Account {
@@ -44,13 +45,18 @@ impl Courier for Connected {
 
     fn send(&self, request: &Request) -> Result<Option<String>, String> {
         let unsent = |text: String| format!("{text} Nothing was sent.");
-        let approved = &request.identity.account().id;
-        match self.office.chosen(&self.directory) {
-            Choice::One(connection) if connection.id == *approved && connection.health == Health::Ready => {}
-            Choice::One(connection) if connection.id == *approved => return Err(unsent(unusable(&connection).text())),
-            _ => return Err(unsent("The connection for this repository changed.".to_owned())),
+        let approved = request.identity.account();
+        let stands = || match self.office.chosen(&self.directory) {
+            Choice::One(connection) if connection.id == approved.id && connection.health != Health::Ready => Err(unsent(unusable(&connection).text())),
+            Choice::One(connection) if account(&connection) == *approved => Ok(()),
+            _ => Err(unsent(CHANGED.to_owned())),
+        };
+        stands()?;
+        let loan = self.office.lend(&approved.id).map_err(|trouble| unsent(trouble.text()))?;
+        if account(&loan.connection) != *approved {
+            return Err(unsent(CHANGED.to_owned()));
         }
-        self.office.lend(approved).map_err(|trouble| unsent(trouble.text()))?;
+        stands()?;
         Err(unsent("This version of FastKraken cannot write walkthroughs yet.".to_owned()))
     }
 }

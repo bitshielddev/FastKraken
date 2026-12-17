@@ -2,7 +2,7 @@ use super::{
     grant::Grant,
     identity::Identity,
     trouble::{Kind, Trouble, local, stored},
-    wire::{Model, Renewed, Service},
+    wire::{Model, Renewed, Service, UNCONFIRMED},
 };
 use crate::{auth::secret, reader::Means, storage};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -30,6 +30,7 @@ pub(crate) enum Health {
     Ready,
     #[default]
     SignedOut,
+    Leaving,
     Missing,
     Over,
     NoPlan,
@@ -53,6 +54,12 @@ pub(crate) struct Connection {
     pub(super) ending: Option<String>,
 }
 
+impl Health {
+    fn left(self) -> bool {
+        matches!(self, Self::SignedOut | Self::Leaving)
+    }
+}
+
 impl Connection {
     pub(crate) fn title(&self) -> String {
         match &self.ending {
@@ -73,11 +80,12 @@ impl Connection {
         Some(match (self.means, self.health) {
             (_, Health::Ready) => return None,
             (Means::Plan, Health::SignedOut) => format!("{title} is signed out of FastKraken."),
+            (Means::Plan, Health::Leaving) => format!("{title} is signed out of FastKraken. Its sign-in is not deleted from {} yet.", store()),
             (Means::Plan, Health::Missing) => format!("The ChatGPT sign-in for {title} is no longer in {}.", store()),
-            (Means::Plan, Health::NoPlan) => format!("{title} is signed in, but has not allowed FastKraken to use its ChatGPT plan."),
+            (Means::Plan, Health::NoPlan) => format!("{title} is signed in, but FastKraken may not use its ChatGPT plan."),
             (Means::Plan, Health::Barred) => format!("OpenAI says that {title} cannot use its ChatGPT plan in other apps."),
             (Means::Plan, _) => format!("The ChatGPT sign-in for {title} has ended."),
-            (Means::Key, Health::Missing | Health::SignedOut) => format!("The API key {title} is no longer in {}.", store()),
+            (Means::Key, Health::Missing | Health::SignedOut | Health::Leaving) => format!("The API key {title} is no longer in {}.", store()),
             (Means::Key, _) => format!("OpenAI did not accept the API key {title}."),
         })
     }
@@ -131,7 +139,13 @@ pub(crate) enum Choice {
 
 pub(crate) struct Loan {
     pub(crate) means: Means,
+    pub(super) connection: Connection,
     bearer: String,
+}
+
+struct Unsaved {
+    grant: Grant,
+    spent: Grant,
 }
 
 impl Loan {
@@ -152,7 +166,9 @@ pub(crate) struct Office {
     dir: Option<PathBuf>,
     pub(super) service: Service,
     saved: Mutex<Saved>,
-    unsaved: Mutex<BTreeMap<String, Grant>>,
+    turn: Mutex<()>,
+    unsaved: Mutex<BTreeMap<String, Unsaved>>,
+    unkept: Mutex<Option<Trouble>>,
     problem: Mutex<Option<String>>,
 }
 
@@ -200,21 +216,30 @@ fn gone() -> Trouble {
 impl Office {
     pub(crate) fn open(dir: Option<PathBuf>, service: Service) -> Self {
         let (saved, problem) = dir.as_ref().map(|dir| storage::load_or_set_aside(dir, FILE)).unwrap_or_default();
-        Self { dir, service, saved: Mutex::new(saved), unsaved: Mutex::default(), problem: Mutex::new(problem) }
+        Self::holding(dir, service, saved, problem)
+    }
+
+    fn holding(dir: Option<PathBuf>, service: Service, saved: Saved, problem: Option<String>) -> Self {
+        Self { dir, service, saved: Mutex::new(saved), turn: Mutex::default(), unsaved: Mutex::default(), unkept: Mutex::default(), problem: Mutex::new(problem) }
     }
 
     pub(crate) fn posed(connections: Vec<Connection>, directory: &Path, chosen: Option<&str>) -> Self {
         let mut saved = Saved { connections, ..Saved::default() };
         saved.assign(directory, chosen);
-        Self { dir: None, service: Service::current(), saved: Mutex::new(saved), unsaved: Mutex::default(), problem: Mutex::default() }
+        Self::holding(None, Service::current(), saved, None)
     }
 
     pub(crate) fn problem(&self) -> Option<String> {
         guard(&self.problem).take()
     }
 
+    pub(crate) fn unkept(&self) -> Option<Trouble> {
+        guard(&self.unkept).take()
+    }
+
     fn change<R>(&self, change: impl FnOnce(&mut Saved) -> Result<R, Trouble>) -> Result<R, Trouble> {
         let Some(dir) = &self.dir else { return change(&mut guard(&self.saved)) };
+        let _turn = guard(&self.turn);
         let mut refused = None;
         let mut given = None;
         let written = storage::update(dir, FILE, LOCK, WHAT, |saved: &mut Saved| {
@@ -246,6 +271,7 @@ impl Office {
     }
 
     pub(crate) fn look_again(&self) {
+        let _turn = guard(&self.turn);
         if let Some(Ok(saved)) = self.dir.as_ref().map(|dir| storage::load(dir, FILE, WHAT)) {
             *guard(&self.saved) = saved;
         }
@@ -327,19 +353,28 @@ impl Office {
 
     fn keep_grant(&self, connection: &Connection, grant: &Grant) -> Result<(), Trouble> {
         let bytes = serde_json::to_vec(grant).map_err(|_| local("The ChatGPT sign-in could not be written down".to_owned()))?;
-        self.keep(connection, &bytes)
+        self.keep(connection, &bytes)?;
+        guard(&self.unsaved).remove(&connection.id);
+        Ok(())
     }
 
     fn grant(&self, connection: &Connection) -> Result<Option<Grant>, Trouble> {
-        if let Some(grant) = guard(&self.unsaved).get(&connection.id) {
-            return Ok(Some(grant.clone()));
+        let saved: Result<Option<Grant>, Trouble> = self.read(connection).map(|bytes| serde_json::from_slice(&bytes?).ok());
+        let mut unsaved = guard(&self.unsaved);
+        let held = unsaved.get(&connection.id).filter(|held| match &saved {
+            Ok(saved) => saved.as_ref() == Some(&held.spent),
+            Err(_) => true,
+        });
+        if let Some(held) = held {
+            return Ok(Some(held.grant.clone()));
         }
-        Ok(self.read(connection)?.and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+        unsaved.remove(&connection.id);
+        saved
     }
 
     pub(super) fn signed_in(&self, asked: Option<&str>, client: &str, who: &Identity, grant: &Grant) -> Result<Connection, Trouble> {
         self.look_again();
-        let same = |connection: &&Connection| connection.means == Means::Plan && connection.subject.as_deref() == Some(&who.subject);
+        let same = |connection: &&Connection| connection.means == Means::Plan && connection.subject.as_deref() == Some(&who.subject) && connection.client.as_deref() == Some(client);
         let before = match asked {
             Some(id) => Some(self.find(id).ok_or_else(gone)?),
             None => self.connections().iter().find(same).cloned(),
@@ -363,10 +398,7 @@ impl Office {
             email: who.email.clone().or_else(|| before.as_ref().and_then(|before| before.email.clone())),
             ending: None,
         };
-        let other = before.as_ref().filter(|before| before.client.as_deref() != Some(client));
-        let replaced = other.and_then(|before| Some((before.client.clone()?, self.grant(before).ok().flatten()?)));
         self.keep_grant(&connection, grant)?;
-        guard(&self.unsaved).remove(&id);
         let written = self.change(|saved| match saved.connections.iter_mut().find(|kept| kept.id == id) {
             Some(kept) => {
                 *kept = Connection { name: kept.name.clone(), ..connection.clone() };
@@ -379,10 +411,8 @@ impl Office {
                 Ok(named)
             }
         });
-        match (&written, replaced) {
-            (Ok(_), Some((client, old))) => drop(self.service.revoke(&client, &old.refresh)),
-            (Err(_), _) if self.find(&id).is_none() => drop(self.drop_secret(&connection)),
-            _ => {}
+        if written.is_err() && self.find(&id).is_none() {
+            let _ = self.drop_secret(&connection);
         }
         written
     }
@@ -435,18 +465,26 @@ impl Office {
     }
 
     pub(crate) fn lend(&self, id: &str) -> Result<Loan, Trouble> {
+        self.lend_after(id, None)
+    }
+
+    pub(crate) fn lend_anew(&self, refused: &Loan) -> Result<Loan, Trouble> {
+        self.lend_after(&refused.connection.id, Some(&refused.bearer))
+    }
+
+    fn lend_after(&self, id: &str, refused: Option<&str>) -> Result<Loan, Trouble> {
         let _held = self.hold(id)?;
         self.look_again();
         let connection = self.find(id).ok_or_else(gone)?;
-        if matches!(connection.health, Health::SignedOut | Health::Over | Health::Missing | Health::NoPlan) {
+        if !matches!(connection.health, Health::Ready | Health::Barred) {
             return Err(unusable(&connection));
         }
         match connection.means {
             Means::Key => match self.read(&connection)?.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|key| key_problem(key).is_none()) {
-                Some(bearer) => Ok(Loan { means: Means::Key, bearer }),
+                Some(bearer) => Ok(Loan { means: Means::Key, connection, bearer }),
                 None => Err(self.ended(id, Health::Missing)),
             },
-            Means::Plan => self.lend_plan(&connection),
+            Means::Plan => self.lend_plan(&connection, refused),
         }
     }
 
@@ -454,16 +492,17 @@ impl Office {
         self.alter(id, |connection| connection.health = health).map_or_else(|trouble| trouble, |connection| unusable(&connection))
     }
 
-    fn lend_plan(&self, connection: &Connection) -> Result<Loan, Trouble> {
+    fn lend_plan(&self, connection: &Connection, refused: Option<&str>) -> Result<Loan, Trouble> {
         let id = &connection.id;
         let (Some(grant), Some(client)) = (self.grant(connection)?, &connection.client) else { return Err(self.ended(id, Health::Missing)) };
-        let lent = |grant: &Grant| Loan { means: Means::Plan, bearer: grant.access.clone() };
+        let lent = |grant: &Grant| Loan { means: Means::Plan, connection: connection.clone(), bearer: grant.access.clone() };
         if !grant.plan() {
-            return Err(self.ended(id, Health::NoPlan));
+            return Err(self.ended(id, Health::NoPlan).answered(grant.allowed()));
         }
-        if !grant.stale(now()) {
-            if guard(&self.unsaved).contains_key(id) && self.keep_grant(connection, &grant).is_ok() {
-                guard(&self.unsaved).remove(id);
+        if !grant.stale(now()) && refused != Some(&grant.access) {
+            let waiting = guard(&self.unsaved).contains_key(id);
+            if waiting {
+                let _ = self.keep_grant(connection, &grant);
             }
             return Ok(lent(&grant));
         }
@@ -474,55 +513,75 @@ impl Office {
                 return Err(self.ended(id, Health::Over).answered(said.text()));
             }
         };
-        guard(&self.unsaved).insert(id.clone(), renewed.clone());
-        if self.keep_grant(connection, &renewed).is_ok() {
-            guard(&self.unsaved).remove(id);
+        let spent = guard(&self.unsaved).remove(id).map_or(grant, |held| held.spent);
+        guard(&self.unsaved).insert(id.clone(), Unsaved { grant: renewed.clone(), spent });
+        if let Err(why) = self.keep_grant(connection, &renewed) {
+            *guard(&self.unkept) = Some(unsaved(connection, why));
         }
         self.look_again();
         match self.find(id) {
             None => Err(gone()),
-            Some(now) if now.health == Health::SignedOut => Err(unusable(&now)),
-            Some(_) if !renewed.plan() => Err(self.ended(id, Health::NoPlan)),
+            Some(now) if now.health.left() => Err(unusable(&now)),
+            Some(_) if !renewed.plan() => Err(self.ended(id, Health::NoPlan).answered(renewed.allowed())),
             Some(_) => Ok(lent(&renewed)),
         }
     }
 
     pub(crate) fn models(&self, id: &str) -> Result<Vec<Model>, Trouble> {
         let loan = self.lend(id)?;
-        let found = self.service.models(loan.means, loan.bearer());
+        let mut found = self.service.models(loan.means, loan.bearer());
+        if found.as_ref().is_err_and(|trouble| trouble.kind == Kind::Doubted) {
+            let renewed = self.lend_anew(&loan)?;
+            found = self.service.models(renewed.means, renewed.bearer());
+        }
         let health = match &found {
             Ok(_) => Health::Ready,
             Err(trouble) => match trouble.kind {
                 Kind::NotEligible => Health::Barred,
-                Kind::NoPlan => Health::NoPlan,
                 Kind::KeyRefused => Health::Over,
                 _ => return found,
             },
         };
-        if self.find(id).is_some_and(|connection| connection.health != health && connection.health != Health::SignedOut) {
+        if self.find(id).is_some_and(|connection| connection.health != health && !connection.health.left()) {
             self.alter(id, |connection| connection.health = health)?;
         }
         found
     }
 
     pub(crate) fn disconnect(&self, id: &str) -> Result<Option<Trouble>, Trouble> {
-        let connection = self.alter(id, |connection| connection.health = Health::SignedOut)?;
+        self.leave(id, false)
+    }
+
+    fn leave(&self, id: &str, forget: bool) -> Result<Option<Trouble>, Trouble> {
+        self.alter(id, |connection| connection.health = Health::Leaving)?;
         let _held = self.hold(id)?;
-        let grant = self.grant(&connection);
-        let revoked = match (&grant, &connection.client) {
+        self.end(id, forget)
+    }
+
+    fn end(&self, id: &str, forget: bool) -> Result<Option<Trouble>, Trouble> {
+        let connection = self.find(id).ok_or_else(gone)?;
+        let revoked = match (self.grant(&connection), &connection.client) {
             (Ok(Some(grant)), Some(client)) => self.service.revoke(client, &grant.refresh),
-            (Err(trouble), _) => Err(trouble.clone()),
+            (Err(trouble), _) if !forget => return Err(trouble),
+            (Err(trouble), _) => Err(trouble),
             _ => Ok(()),
         };
         self.drop_secret(&connection)?;
+        self.alter(id, |connection| connection.health = Health::SignedOut)?;
         Ok(revoked.err().map(unconfirmed))
+    }
+
+    pub(super) fn finish_leaving(&self, id: &str) -> Result<Option<Trouble>, Trouble> {
+        let _held = self.hold(id)?;
+        self.look_again();
+        if self.find(id).is_some_and(|connection| connection.health == Health::Leaving) { self.end(id, false) } else { Ok(None) }
     }
 
     pub(crate) fn remove(&self, id: &str) -> Result<Option<Trouble>, Trouble> {
         self.look_again();
         let connection = self.find(id).ok_or_else(gone)?;
         let told = match connection.means {
-            Means::Plan => self.disconnect(id)?,
+            Means::Plan => self.leave(id, true)?,
             Means::Key => {
                 let _held = self.hold(id)?;
                 self.drop_secret(&connection)?;
@@ -548,7 +607,13 @@ pub(crate) fn unusable(connection: &Connection) -> Trouble {
 }
 
 fn unconfirmed(why: Trouble) -> Trouble {
-    let what = format!("You are signed out on this computer, but OpenAI did not confirm it. {}", why.what);
+    let more = if why.what == UNCONFIRMED { String::new() } else { format!(" {}", why.what) };
+    let what = format!("You are signed out on this computer, but OpenAI did not confirm it.{more}");
     let next = "To be sure, open ChatGPT, go to Settings, and disconnect FastKraken there.";
     Trouble { kind: why.kind, what, answer: why.answer, next: next.to_owned() }
+}
+
+fn unsaved(connection: &Connection, why: Trouble) -> Trouble {
+    let what = format!("OpenAI renewed the sign-in for {}, but it could not be saved. FastKraken holds it until you quit, and tries to save it each time it is used. If you quit before that, sign in again. {}", connection.title(), why.what);
+    Trouble { what, ..why }
 }

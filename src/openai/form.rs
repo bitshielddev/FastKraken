@@ -16,6 +16,10 @@ use gpui::{AnyElement, App, Context, Div, FontWeight, KeyDownEvent, SharedString
 use std::path::Path;
 
 const WIDTH: f32 = 540.;
+const ROW: f32 = 57.;
+const AROUND: f32 = 386.;
+const NOTE: f32 = 64.;
+const USES: &str = "When you generate a walkthrough, it uses your ChatGPT plan, or your ChatGPT credits if you allow that. In ChatGPT you can see what is used, set a limit for FastKraken and choose whether it may use credits.";
 const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough, and only what is ticked there.";
 
 fn act(action: Action) -> view::Action {
@@ -55,14 +59,14 @@ fn foot() -> Div {
     div().pt_1().flex().items_center().justify_end().gap_2()
 }
 
-fn folder(directory: &Path) -> String {
+pub(super) fn folder(directory: &Path) -> String {
     let named = if directory.ends_with(".git") { directory.parent().unwrap_or(directory) } else { directory };
     named.file_name().map_or_else(|| named.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 fn pays(means: Means) -> &'static str {
     match means {
-        Means::Plan => "Uses this account's ChatGPT plan",
+        Means::Plan => "Uses this account's ChatGPT plan, or its credits if allowed in ChatGPT",
         Means::Key => "Billed to the OpenAI organization that owns the key",
     }
 }
@@ -108,16 +112,27 @@ fn option<T: Desk>(id: impl Into<gpui::ElementId>, chosen: bool, title: String, 
     }
 }
 
+fn follow(state: &State, rows: usize, window: &Window) {
+    let at = state.stops.iter().take(rows).position(|stops| stops.iter().any(|stop| stop.is_focused(window)));
+    let moved = state.followed.replace(at) != at;
+    if let (false, true, Some(at)) = (state.pressed.take(), moved, at) {
+        state.list.scroll_to_item(at);
+    }
+}
+
 fn saved_rows<T: Desk>(connections: &[Connection], choice: &Choice, state: &State, cx: &Context<T>) -> Vec<AnyElement> {
     let rows = connections.iter().enumerate().map(|(index, connection)| {
         let chosen = matches!(choice, Choice::One(current) if current.id == connection.id);
         let usable = connection.health == Health::Ready;
         let about = connection.lacking().unwrap_or_else(|| pays(connection.means).to_owned());
         let choose = (usable && !chosen).then(|| Action::Choose(Some(connection.id.clone())));
-        let row = option(("openai-connection", index), chosen, connection.title(), about, choose, cx);
+        let stop = |control: gpui::Stateful<Div>, beside: usize| control.when_some(state.stops.get(index), |control, stops| control.track_focus(&stops[beside]));
+        let waits = choose.is_some();
+        let row = option(("openai-connection", index), chosen, connection.title(), about, choose, cx).flex_shrink_0();
+        let row = if waits { stop(row, 0) } else { row };
         let busy = state.busy.contains(&connection.id);
         row.when(busy, |d| d.child(kit::spinner(("openai-busy", index))))
-            .children(mend(connection).map(|(label, action)| kit::btn(("openai-mend", index), label).small().enabled(!busy).on(act(action), cx).flex_shrink_0()))
+            .children(mend(connection).map(|(label, action)| stop(kit::btn(("openai-mend", index), label).small().enabled(!busy).on(act(action), cx), 1).flex_shrink_0()))
             .into_any_element()
     });
     rows.collect()
@@ -141,7 +156,7 @@ fn way<T: Desk>(title: &'static str, about: &'static str, button: &'static str, 
         .child(kit::btn(id, button).wide().on(act(action), cx))
 }
 
-fn choosing<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
+fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
     let state = &ui.openai;
     let office = shared(cx);
     let connections = office.map(|office| office.connections()).unwrap_or_default();
@@ -151,9 +166,22 @@ fn choosing<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         Some(place) => format!("An OpenAI model writes the walkthrough. Choose what pays for it in {place}. Other repositories keep their own choice."),
         None => "Add a connection here, then choose it in each repository that should use it.".to_owned(),
     };
-    let standing = state.directory.as_ref().and_then(|_| if choice == Choice::None { None } else { lacking(&choice) });
+    let standing = state.directory.as_ref().filter(|_| choice == Choice::Gone).and_then(|_| lacking(&choice));
     let listed = state.directory.is_some() && !connections.is_empty();
     let rows = if state.directory.is_some() { saved_rows(&connections, &choice, state, cx) } else { Vec::new() };
+    follow(state, rows.len(), window);
+    let notes = usize::from(state.told.is_some()) + usize::from(standing.is_some());
+    let room = (unzoomed(window.viewport_size().height) - AROUND - NOTE * notes as f32).clamp(ROW * 1.9, ROW * 6.);
+    let long = rows.len() as f32 * (ROW + 8.) - 8. > room;
+    let pressed = state.pressed.clone();
+    let none = option(
+        "openai-none",
+        choice == Choice::None,
+        "No connection".to_owned(),
+        "Walkthroughs cannot be generated in this repository".to_owned(),
+        (choice != Choice::None).then_some(Action::Choose(None)),
+        cx,
+    );
     let short = div()
         .flex()
         .flex_wrap()
@@ -166,7 +194,7 @@ fn choosing<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         .gap_2()
         .child(way(
             "ChatGPT plan",
-            "Sign in with ChatGPT in your browser. Walkthroughs count towards your plan's own limits, and are not billed as API usage.",
+            "For ChatGPT Plus and Pro. Sign in with your browser. Walkthroughs use your plan's limits, or your ChatGPT credits if you allow that, and are not billed as API usage. FastKraken cannot see your conversations.",
             "Continue with ChatGPT",
             "openai-plan",
             Action::SignIn(Who::New { client: None }),
@@ -187,15 +215,26 @@ fn choosing<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         .when(listed, |d| {
             d.child(
                 div()
-                    .id("openai-connections")
-                    .max_h(px(204.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(rows)
-                    .child(option("openai-none", choice == Choice::None, "No connection".to_owned(), "Walkthroughs cannot be generated in this repository".to_owned(), (choice != Choice::None).then_some(Action::Choose(None)), cx)),
+                    .relative()
+                    .child(
+                        div()
+                            .id("openai-connections")
+                            .capture_any_mouse_down(move |_, window, _| {
+                                pressed.set(true);
+                                window.refresh();
+                            })
+                            .max_h(px(room))
+                            .when(long, |d| d.pr_3())
+                            .overflow_y_scroll()
+                            .track_scroll(&state.list)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(rows),
+                    )
+                    .child(kit::scrollbar("openai-connections-scrollbar", &state.list)),
             )
+            .child(none)
             .child(kit::label("ADD ANOTHER"))
         })
         .child(if listed { short } else { ways })
@@ -211,10 +250,12 @@ fn waiting<T: Desk>(opened: bool, cx: &Context<T>) -> Div {
     let text = if opened { "Finish signing in on OpenAI's page in your browser. FastKraken continues by itself when you are done." } else { "Opening OpenAI's page in your browser…" };
     kit::dialog("Continue with ChatGPT", WIDTH)
         .child(div().flex().items_start().gap_2().child(div().pt(px(2.)).child(kit::spinner("openai-waiting"))).child(strong(text).flex_1().min_w_0()))
-        .child(words("OpenAI asks whether FastKraken may know who you are and use your ChatGPT plan. FastKraken needs both, and never sees your password."))
+        .child(words("OpenAI asks whether FastKraken may know who you are and use your ChatGPT plan. FastKraken needs both. It never sees your password or your ChatGPT conversations."))
+        .child(words("If the page shows an error, FastKraken is not told about it. Take a picture of the page, then choose Cancel."))
         .child(kit::muted(NOT_YET).line_height(px(17.)))
         .child(
             foot()
+                .child(kit::btn("openai-copy", "Copy the address").tip("To open the page in another browser").enabled(opened).on(act(Action::CopyPage), cx))
                 .child(kit::btn("openai-again", "Open the page again").enabled(opened).on(act(Action::OpenPage), cx))
                 .child(kit::btn("openai-cancel", "Cancel").on(act(Action::Close), cx)),
         )
@@ -226,10 +267,9 @@ fn finishing<T: Desk>(cx: &Context<T>) -> Div {
         .child(foot().child(kit::btn("openai-cancel", "Cancel").on(act(Action::Close), cx)))
 }
 
-fn welcome<T: Desk>(told: Option<&Trouble>, cx: &Context<T>) -> Div {
+fn welcome<T: Desk>(cx: &Context<T>) -> Div {
     kit::dialog("You're using your ChatGPT plan", WIDTH)
-        .child(words("When you generate a walkthrough, it counts towards your ChatGPT plan's limits. You can see what is used, or set a limit for FastKraken, in ChatGPT."))
-        .children(told.map(|told| alert(told.text())))
+        .child(words(USES))
         .child(kit::muted(NOT_YET).line_height(px(17.)))
         .child(
             foot()
@@ -238,19 +278,41 @@ fn welcome<T: Desk>(told: Option<&Trouble>, cx: &Context<T>) -> Div {
         )
 }
 
+fn unchecked<T: Desk>(trouble: &Trouble, account: &str, cx: &Context<T>) -> Div {
+    let limit = trouble.kind == Kind::Limit;
+    let title = match trouble.kind {
+        Kind::Limit => "A usage limit was reached",
+        Kind::Registration => "Signed in, but OpenAI did not accept this app",
+        _ => "Signed in, but the plan could not be checked",
+    };
+    let first = if limit { format!("You are signed in as {account}.") } else { format!("You are signed in as {account}, but OpenAI did not confirm that FastKraken can use its ChatGPT plan.") };
+    let usage = kit::btn("openai-usage", "Manage usage").trailing("external");
+    kit::dialog(title, WIDTH)
+        .child(strong(first))
+        .child(words(trouble.what.clone()))
+        .children(trouble.answer.clone().map(|answer| kit::muted(answer).line_height(px(17.))))
+        .when(!trouble.next.is_empty(), |d| d.child(words(trouble.next.clone())))
+        .when(!limit, |d| d.child(words("To ask OpenAI again, choose Check in Preferences, under OpenAI.")))
+        .child(kit::muted(USES).line_height(px(17.)))
+        .child(
+            foot()
+                .child(kit::btn("openai-back", "Choose another way").on(act(Action::Back), cx))
+                .child(kit::btn("openai-close", "Close").on(act(Action::Close), cx))
+                .when(limit, |d| d.child(usage.primary().on(act(Action::Usage), cx))),
+        )
+}
+
 fn failed<T: Desk>(trouble: &Trouble, again: &Who, cx: &Context<T>) -> Div {
     let title = match trouble.kind {
         Kind::Declined => "Not connected",
-        Kind::NoPlan => "Plan use was not allowed",
+        Kind::NoPlan => "Signed in, but without plan use",
         Kind::Mismatch => "That is a different account",
         Kind::NotEligible => "This account's plan cannot be used",
-        Kind::Limit => "A usage limit was reached",
         _ => "The sign-in did not finish",
     };
     let retry = |label: &'static str, who: Who| kit::btn("openai-retry", label).primary().on(act(Action::SignIn(who)), cx);
     let first = match trouble.kind {
         Kind::NotEligible => kit::btn("openai-key-instead", "Set up API key").primary().on(act(Action::SetUpKey(None)), cx),
-        Kind::Limit => kit::btn("openai-usage", "Manage usage").primary().trailing("external").on(act(Action::Usage), cx),
         Kind::NoPlan => retry("Allow plan use", again.clone()),
         _ => retry("Try again", again.clone()),
     };
@@ -298,15 +360,16 @@ fn entering<T: Desk>(state: &State, saving: bool, told: Option<&Trouble>, replac
         )
 }
 
-pub(crate) fn dialog<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoElement + use<T>> {
+pub(crate) fn dialog<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> Option<impl IntoElement + use<T>> {
     let ui = app.ui();
     let state = &ui.openai;
     let surface = match &state.page {
         Page::Closed => return None,
-        Page::Choose => choosing(ui, cx),
+        Page::Choose => choosing(ui, window, cx),
         Page::Waiting(url) => waiting(!url.is_empty(), cx),
         Page::Finishing => finishing(cx),
-        Page::Welcome(told) => welcome(told.as_ref(), cx),
+        Page::Welcome => welcome(cx),
+        Page::Unchecked(trouble, account) => unchecked(trouble, account, cx),
         Page::Failed(trouble, again) => failed(trouble, again, cx),
         Page::Key { replaced, saving, told } => entering(state, *saving, told.as_ref(), replaced.as_deref(), cx),
     };
@@ -343,7 +406,7 @@ fn managed<T: Desk>(index: usize, connection: &Connection, users: usize, busy: b
         None => push("Check", Action::Check(id())),
     }
     match (connection.means, connection.health) {
-        (Means::Plan, Health::Ready | Health::NoPlan | Health::Barred) => push("Disconnect", Action::Disconnect(id())),
+        (Means::Plan, Health::Ready | Health::NoPlan | Health::Barred | Health::Leaving) => push("Disconnect", Action::Disconnect(id())),
         (Means::Key, Health::Ready) => push("Replace key", Action::SetUpKey(Some(id()))),
         _ => {}
     }

@@ -12,6 +12,8 @@ pub(crate) enum Kind {
     Mismatch,
     Ended,
     NotEligible,
+    Registration,
+    Doubted,
     Limit,
     Unreachable,
     Busy,
@@ -65,8 +67,12 @@ fn opaque(word: &str) -> bool {
     secretive || (word.len() >= OPAQUE && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.~+/=*".contains(&byte)))
 }
 
+pub(super) fn plain(text: &str) -> String {
+    text.chars().filter(|c| !crate::reader::unseen(*c)).map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect()
+}
+
 pub(super) fn clean(text: &str, secrets: &[&str]) -> String {
-    let mut text: String = text.chars().filter(|c| !crate::reader::unseen(*c)).map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
+    let mut text = plain(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         text = text.replace(secret, "[hidden]");
     }
@@ -132,6 +138,20 @@ impl Said {
     pub(super) fn coded(&self, codes: &[&str]) -> bool {
         self.code.as_deref().is_some_and(|code| codes.contains(&code))
     }
+}
+
+pub(super) fn shape(what: &str, value: &Value) -> String {
+    let kind = |value: &Value| match value {
+        Value::Null => "nothing",
+        Value::Bool(_) => "yes or no",
+        Value::Number(_) => "number",
+        Value::String(_) => "text",
+        Value::Array(_) => "list",
+        Value::Object(_) => "group",
+    };
+    let Some(object) = value.as_object() else { return format!("{what} could not be read.") };
+    let named: Vec<String> = object.iter().filter_map(|(name, value)| Some(format!("{} ({})", code(name)?, kind(value)))).take(20).collect();
+    if named.is_empty() { format!("{what} held nothing.") } else { format!("{what} held {}.", named.join(", ")) }
 }
 
 pub(super) fn held(body: &Value) -> String {
