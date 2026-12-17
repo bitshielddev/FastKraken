@@ -35,6 +35,8 @@ const WRITTEN: &str = "AI walkthrough";
 const PROOF: &str = "A numbered reference opens what a claim rests on. It shows where to look and does not prove the claim.";
 const KEPT: &str = "The article is not saved. It is gone once Reader closes.";
 const OUTDATED: &str = "Changes updated";
+const UNREADABLE: &str = "Changes not available";
+const BEFORE: &str = "The article is about the commits as they were, and its sources cannot be opened from here.";
 const SINCE: &str = "The commits changed after this was written, so it may no longer describe them, and its sources cannot be opened from here.";
 const EARLIER: &str = "The file as this commit left it. Later commits here may change it again.";
 
@@ -138,7 +140,23 @@ impl Open {
     }
 }
 
+impl Open {
+    pub(super) fn since(&self) -> Option<(&'static str, String)> {
+        let empty = self.resolved.as_ref().is_some_and(|found| found.commits.is_empty());
+        match &self.problem {
+            _ if !self.outdated() => None,
+            Some(problem) => Some((UNREADABLE, format!("{} {BEFORE}", problem.text()))),
+            None if empty => Some((OUTDATED, format!("There are no commits left to read here, as after a push or a merge. {BEFORE}"))),
+            None => Some((OUTDATED, SINCE.to_owned())),
+        }
+    }
+}
+
 impl super::State {
+    pub(crate) fn since(&self) -> Option<String> {
+        self.open.as_ref()?.since().map(|(_, why)| why)
+    }
+
     pub(crate) fn about(&self) -> Option<String> {
         self.open.as_ref().map(Open::about)
     }
@@ -683,7 +701,12 @@ fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
         .flex_shrink_0()
         .child(kit::icon("pencil").size(px(12.)).text_color(rgb(palette().accent)))
         .child(small(WRITTEN.to_owned(), palette().text).font_weight(FontWeight::SEMIBOLD));
-    let again = kit::btn("reader-told-again", "Generate again").small().on(view::Action::Reader(Action::Propose(super::Step::Open)), cx);
+    let offered = super::proposal::offered(open).is_none();
+    let again = if offered {
+        Some(kit::btn("reader-told-again", "Generate again").small().on(view::Action::Reader(Action::Propose(super::Step::Open)), cx))
+    } else {
+        open.problem.as_ref().map(|_| kit::btn("reader-told-retry", "Try again").small().on(view::Action::Reader(Action::Retry), cx))
+    };
     Some(
         div()
             .flex()
@@ -691,9 +714,10 @@ fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
             .gap(px(4.))
             .child(div().flex().flex_wrap().gap_x_3().child(label).child(small(told.covered(), palette().text_2)))
             .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)).child(small(KEPT.to_owned(), palette().text_3)))
-            .when(open.outdated(), |d| {
-                let line = div().flex().items_center().gap_2().child(small(OUTDATED.to_owned(), palette().modified).font_weight(FontWeight::SEMIBOLD)).child(small("·".to_owned(), palette().text_3)).child(again);
-                d.child(div().pt(px(6.)).flex().flex_col().gap_1().child(line).child(remark(SINCE.to_owned())))
+            .when_some(open.since(), |d, (label, why)| {
+                let dot = again.is_some().then(|| small("·".to_owned(), palette().text_3));
+                let line = div().flex().items_center().gap_2().child(small(label.to_owned(), palette().modified).font_weight(FontWeight::SEMIBOLD)).children(dot).children(again);
+                d.child(div().pt(px(6.)).flex().flex_col().gap_1().child(line).child(remark(why)))
             }),
     )
 }

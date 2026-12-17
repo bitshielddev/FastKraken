@@ -65,7 +65,7 @@ impl Open {
     }
 
     pub(super) fn outdated(&self) -> bool {
-        self.walkthrough.as_ref().is_some_and(|told| self.resolved.as_ref() != Some(&told.resolved))
+        self.walkthrough.as_ref().is_some_and(|told| self.problem.is_some() || self.resolved.as_ref() != Some(&told.resolved))
     }
 
     pub(super) fn section(&self) -> Option<usize> {
@@ -126,7 +126,7 @@ pub(super) fn turn(tab: &mut Tab, aim: Aim) {
 
 pub(super) fn arrive(tab: &mut Tab, told: Walkthrough, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
-    let watching = open.proposing().is_some();
+    let (watching, adrift) = (open.proposing().is_some(), open.adrift());
     if open.tells() {
         open.leaf_text().renew(Landing::Top);
     }
@@ -140,7 +140,8 @@ pub(super) fn arrive(tab: &mut Tab, told: Walkthrough, cx: &mut Context<Tab>) {
         show(tab);
     } else if !tab.ui.reader.open.as_ref().is_some_and(Open::tells) {
         let offer = view::Action::Reader(super::Action::Tell(true));
-        tab.ui.notices.show(Notice::new(Tone::Info, "The walkthrough is ready", "It is under Chapters, beside the original commits.").offer("Read it", offer));
+        let text = if adrift { "It is about the commits as they were when you asked for it." } else { "It is under Chapters, beside the original commits." };
+        tab.ui.notices.show(Notice::new(Tone::Info, "The walkthrough is ready", text).offer("Read it", offer));
     }
     cx.notify();
 }
@@ -168,6 +169,7 @@ pub(super) fn tell(tab: &mut Tab, on: bool, window: &mut Window, cx: &mut Contex
     if on {
         show(tab);
     } else if tab.ui.reader.open.as_ref().is_some_and(Open::tells) {
+        tab.ui.reader.contents = false;
         let aim = trail::aim(&tab.ui.reader);
         let Some(open) = tab.ui.reader.open.as_mut() else { return };
         open.put_by();
@@ -175,9 +177,9 @@ pub(super) fn tell(tab: &mut Tab, on: bool, window: &mut Window, cx: &mut Contex
         let first = || open.resolved.as_ref().and_then(|found| found.commits.first().cloned());
         let at = open.chapters.at.clone().filter(|oid| open.listed(&At::Commit(oid.clone()))).or_else(first);
         let aim = open.chapters.aim.take().filter(|_| at == open.chapters.at).unwrap_or_else(|| Landing::Top.into());
-        tab.ui.reader.contents = false;
-        if let Some(oid) = at {
-            chapters::turn(tab, oid, aim, cx);
+        match at {
+            Some(oid) => chapters::turn(tab, oid, aim, cx),
+            None => open.leaf_text().renew(Landing::Top),
         }
     }
     view::focus(&tab.ui, window);

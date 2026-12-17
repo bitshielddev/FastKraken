@@ -283,6 +283,14 @@ impl Open {
         self.proposal.as_deref().filter(|proposal| proposal.shown)
     }
 
+    pub(super) fn adrift(&self) -> bool {
+        self.problem.is_some() || self.resolved.as_ref().is_none_or(|found| found.commits.is_empty())
+    }
+
+    pub(super) fn outlives(&self) -> bool {
+        self.telling().is_some() || self.proposing().is_some_and(Proposal::locked)
+    }
+
     pub(super) fn exact(&self) -> bool {
         self.proposal.as_ref().is_some_and(|proposal| proposal.exact.is_some())
     }
@@ -471,6 +479,9 @@ pub(super) fn hide(ui: &mut Ui) {
 }
 
 pub(super) fn offered(open: &Open) -> Option<&'static str> {
+    if open.proposal.as_deref().is_some_and(Proposal::locked) {
+        return None;
+    }
     if open.problem.is_some() || open.resolved.is_none() {
         return Some("The commits are not listed yet");
     }
@@ -489,10 +500,15 @@ pub(super) fn abandoned(open: &Open, why: &str) -> Option<Notice> {
 }
 
 pub(super) fn abandon(tab: &mut Tab, why: &str) {
-    let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) else { return };
-    let shown = proposal.shown;
+    let Some(open) = tab.ui.reader.open.as_mut() else { return };
+    let adrift = open.adrift();
+    let Some(proposal) = open.proposal.as_deref_mut() else { return };
+    let shown = proposal.shown && !adrift;
     if let Some(text) = proposal.break_off(why).filter(|_| !shown) {
         tab.ui.notices.show(cancelled(text));
+    }
+    if adrift {
+        hide(&mut tab.ui);
     }
 }
 
@@ -596,8 +612,10 @@ fn standing(tab: &mut Tab, epoch: u64, held: u64) -> Option<&mut Proposal> {
 
 pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_ref().filter(|open| open.proposing().is_some()) else { return };
-    if open.problem.is_some() {
-        hide(&mut tab.ui);
+    if open.adrift() {
+        if !open.outlives() {
+            hide(&mut tab.ui);
+        }
         return;
     }
     let Some(resolved) = open.resolved.clone() else { return };
@@ -718,7 +736,7 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
         cx,
         move || {
             let answer = courier.send(&request, &flight)?;
-            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.told(&text));
+            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.told(&text).traced(&flight));
             answer.map(read).transpose()
         },
         move |tab, answer, cx| {
@@ -746,6 +764,7 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
 }
 
 fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthrough>, Told>, cx: &mut Context<Tab>) {
+    let adrift = tab.ui.reader.open.as_ref().is_some_and(Open::adrift);
     let Some(proposal) = standing(tab, epoch, held) else { return };
     let (told, error) = match answer {
         Ok(told) => (told, None),
@@ -756,7 +775,7 @@ fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthroug
     if let Some(error) = &error {
         proposal.say(error.clone());
     }
-    let shown = proposal.shown;
+    let shown = proposal.shown && !adrift;
     if let Some(gone) = &mut proposal.gone {
         (gone.error, gone.heard) = (error.clone(), shown);
     }
@@ -764,7 +783,8 @@ fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthroug
         (Some(told), _) => return telling::arrive(tab, told, cx),
         (None, Some(error)) if !shown => {
             let offer = view::Action::Reader(super::Action::Propose(Step::Open));
-            tab.ui.notices.show(Notice::new(Tone::Error, "The walkthrough was not written", error.text).sticky().offer("Back to the preview", offer));
+            let notice = Notice::new(Tone::Error, "The walkthrough was not written", error.text).sticky();
+            tab.ui.notices.show(if adrift { notice } else { notice.offer("Back to the preview", offer) });
         }
         _ => {}
     }
@@ -956,7 +976,7 @@ pub(super) fn return_to(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab
         show(tab, cx);
         view::focus(&tab.ui, window);
     }
-    away
+    away && tab.ui.reader.proposing()
 }
 
 pub(super) fn key(open: &mut Open, action: Keyed) {

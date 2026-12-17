@@ -78,6 +78,11 @@ impl Told {
         Self { text: format!("{} {more}", self.text), ..self.clone() }
     }
 
+    pub(super) fn traced(self, flight: &Flight) -> Self {
+        let trace = guard(&flight.0.trace).clone();
+        if let Some(trace) = trace { self.and(&trace) } else { self }
+    }
+
     pub(crate) fn helped(text: impl Into<String>, help: Help) -> Self {
         Self { text: text.into(), help: Some(help), answer: None }
     }
@@ -107,6 +112,7 @@ struct Air {
     stop: AtomicBool,
     hang_up: Mutex<Option<HangUp>>,
     stage: Mutex<Stage>,
+    trace: Mutex<Option<String>>,
     began: Instant,
 }
 
@@ -121,7 +127,7 @@ fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Flight {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Air { stop: AtomicBool::new(false), hang_up: Mutex::default(), stage: Mutex::default(), began: Instant::now() }))
+        Self(Arc::new(Air { stop: AtomicBool::new(false), hang_up: Mutex::default(), stage: Mutex::default(), trace: Mutex::default(), began: Instant::now() }))
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -180,6 +186,10 @@ impl Flight {
 
     pub(crate) fn stage(&self) -> Stage {
         *guard(&self.0.stage)
+    }
+
+    pub(crate) fn trace(&self, sentence: String) {
+        *guard(&self.0.trace) = Some(sentence);
     }
 
     pub(crate) fn lasted(&self) -> Duration {

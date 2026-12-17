@@ -61,10 +61,13 @@ impl Open {
     }
 
     pub(super) fn resettle(&mut self, before: &[String]) -> Option<(String, Aim)> {
-        let at = self.chapters.at.clone()?;
         let commits = &self.resolved.as_ref()?.commits;
+        let Some(at) = self.chapters.at.clone() else {
+            return if self.tells() { None } else { Some((commits.first()?.clone(), Landing::Top.into())) };
+        };
         if commits.contains(&at) {
-            return None;
+            let unread = !self.tells() && !self.reading && self.chapters.held.is_none() && self.chapters.problem.is_none();
+            return unread.then(|| (at, Landing::Top.into()));
         }
         let was = before.iter().position(|oid| *oid == at).unwrap_or(0);
         let near = commits.get(was.min(commits.len().checked_sub(1)?))?.clone();

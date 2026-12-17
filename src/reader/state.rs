@@ -1026,7 +1026,7 @@ pub(super) fn load(tab: &mut Tab, cx: &mut Context<Tab>) {
         Some(Err(error)) => {
             open.resolving = false;
             open.problem = Some(Problem::Git(error));
-            return;
+            return proposal::reread(tab, cx);
         }
     }
     open.resolving = true;

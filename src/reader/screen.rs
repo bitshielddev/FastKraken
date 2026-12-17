@@ -116,14 +116,14 @@ impl super::State {
 
     pub(crate) fn trouble(&self) -> Option<String> {
         let open = self.open.as_ref()?;
-        open.problem.as_ref().map(Problem::text).or_else(|| open.unread())
+        open.problem.as_ref().filter(|_| !open.outlives()).map(Problem::text).or_else(|| open.unread())
     }
 
     pub(crate) fn blank(&self) -> Option<String> {
         let open = self.open.as_ref()?;
         let found = open.resolved.as_ref()?;
         match found.empty() {
-            Some(Empty::Commits) => Some(Empty::Commits.text().to_owned()),
+            Some(Empty::Commits) => (!open.outlives()).then(|| Empty::Commits.text().to_owned()),
             _ if open.mode == Mode::Chapters => None,
             _ if open.leaf.is_some() && open.files().is_empty() => {
                 let empty = if open.at == At::Together { Empty::Files } else { Empty::Unchanged };
@@ -330,8 +330,15 @@ pub(super) fn sentence(text: String) -> AnyElement {
         .into_any_element()
 }
 
+fn written<T: Desk>(open: &Open, cx: &Context<T>) -> Option<Div> {
+    open.walkthrough.as_ref()?;
+    let read = kit::btn("reader-read-written", "Read the walkthrough").primary().on(view::Action::Reader(Action::Tell(true)), cx);
+    Some(div().flex().flex_col().items_center().gap_2().child(kit::muted("The walkthrough written before is still here.")).child(read))
+}
+
 fn failed<T: Desk>(open: &Open, problem: &Problem, cx: &Context<T>) -> Div {
-    let remedy = open.scope.remedy(problem);
+    let (remedy, leading) = (open.scope.remedy(problem), open.walkthrough.is_none());
+    let lead = |button: kit::Btn| if leading { button.primary() } else { button };
     let buttons = div()
         .flex()
         .flex_wrap()
@@ -339,8 +346,7 @@ fn failed<T: Desk>(open: &Open, problem: &Problem, cx: &Context<T>) -> Div {
         .gap_2()
         .when(remedy == Some(Remedy::ChooseBase), |d| {
             d.child(
-                kit::btn("reader-choose-base", "Choose what to compare with…")
-                    .primary()
+                lead(kit::btn("reader-choose-base", "Choose what to compare with…"))
                     .on(view::Action::Reader(Action::ToggleBases), cx),
             )
         })
@@ -348,11 +354,12 @@ fn failed<T: Desk>(open: &Open, problem: &Problem, cx: &Context<T>) -> Div {
             d.child(kit::btn("reader-retry", "Try again").on(view::Action::Reader(Action::Retry), cx))
         })
         .when(remedy == Some(Remedy::ChooseCommits), |d| {
-            d.child(kit::btn("reader-choose-commits", "Back to the graph").primary().on(view::Action::Reader(Action::Close), cx))
+            d.child(lead(kit::btn("reader-choose-commits", "Back to the graph")).on(view::Action::Reader(Action::Close), cx))
         });
     centred([
         kit::icon("alert").size(px(20.)).text_color(rgb(palette().modified)).into_any_element(),
         sentence(problem.text()),
+        div().children(written(open, cx)).into_any_element(),
         buttons.into_any_element(),
     ])
 }
@@ -362,6 +369,7 @@ fn nothing<T: Desk>(open: &Open, found: &Resolved, cx: &Context<T>) -> Div {
     centred([
         sentence(Empty::Commits.text().to_owned()),
         div().children(open.scope.settled_by(found).map(kit::muted)).into_any_element(),
+        div().children(written(open, cx)).into_any_element(),
         div()
             .flex()
             .gap_2()
@@ -381,14 +389,16 @@ pub(crate) fn render<T: Desk>(app: &T, window: &mut Window, cx: &mut Context<T>)
     let Some(open) = ui.reader.open.as_ref() else { return shell };
     let quiet = ui.reader.quiet;
     let shell = shell.when(!quiet && open.proposing().is_none(), |d| d.children(open.notes().into_iter().map(strip)));
-    if let Some(problem) = &open.problem {
-        return shell.child(failed(open, problem, cx));
-    }
-    let Some(found) = &open.resolved else {
-        return shell.child(loading("reader-loading", "Finding the commits…"));
-    };
-    if found.empty() == Some(Empty::Commits) {
-        return shell.child(nothing(open, found, cx));
+    if !open.outlives() {
+        if let Some(problem) = &open.problem {
+            return shell.child(failed(open, problem, cx));
+        }
+        let Some(found) = &open.resolved else {
+            return shell.child(loading("reader-loading", "Finding the commits…"));
+        };
+        if found.empty() == Some(Empty::Commits) {
+            return shell.child(nothing(open, found, cx));
+        }
     }
     if let Some(proposal) = open.proposing() {
         return shell.child(proposal_page::render(app, open, proposal, window, cx));
