@@ -44,6 +44,12 @@ fn folder_open(tab: &Tab, key: &str) -> Option<bool> {
 impl Replay<'_> {
     pub(super) async fn relaunch(&mut self) -> Result<()> {
         let old = self.tab;
+        self.launch()?;
+        old.update(self.cx, |_, window, _| window.remove_window())?;
+        Ok(())
+    }
+
+    pub(super) fn launch(&mut self) -> Result<()> {
         self.cx.update(|cx| {
             settings::flush(cx);
             settings::load(storage::override_directory(), cx);
@@ -57,7 +63,6 @@ impl Replay<'_> {
                 })
             })
         })??);
-        old.update(self.cx, |_, window, _| window.remove_window())?;
         Ok(())
     }
 

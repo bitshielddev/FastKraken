@@ -621,7 +621,8 @@ impl Replay<'_> {
         self.nothing_sent_since(mark, pages)?;
         same("The repository after reading", &kept(&atlas)?, &before)?;
 
-        self.chapters_of_every_kind(&atlas, &[&atlas.start, &merge, &quiet, &renamed, &deleted, &assets]).await?;
+        let listed = atlas.commit(91, &[&atlas.guide], &[], "Convert the heights\n- store metres\n- keep the old field:\n\nLast.")?;
+        self.chapters_of_every_kind(&atlas, &[&atlas.start, &merge, &quiet, &renamed, &deleted, &assets, &listed]).await?;
         self.nothing_sent_since(mark, pages)?;
         same("The repository after reading chapters", &kept(&atlas)?, &before)?;
 

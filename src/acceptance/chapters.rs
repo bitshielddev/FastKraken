@@ -79,7 +79,8 @@ impl Replay<'_> {
         same("The chapter open", &self.chapter()?.0, &oid.to_owned())?;
         let whole = atlas.git(&["log", "-1", "--format=%B", oid])?.trim_end().to_owned();
         same("The whole message of a chapter", &self.copied_by("the message of a chapter", "shift-cmd-c").await?, &whole)?;
-        for paragraph in whole.split("\n\n").map(|text| text.trim_start_matches('\n')).filter(|text| !text.is_empty()) {
+        let (heading, rest) = whole.split_once('\n').unwrap_or((&whole, ""));
+        for paragraph in std::iter::once(heading).chain(rest.split("\n\n")).map(|text| text.trim_start_matches('\n')).filter(|text| !text.is_empty()) {
             self.says(paragraph)?;
         }
         let listed = lines(atlas, &["show", "-m", "--first-parent", "--format=", "--name-only", oid])?;
@@ -266,6 +267,25 @@ impl Replay<'_> {
         same("The chapter after a deleted file", &self.chapter()?.0, &survey.edited)
     }
 
+    async fn numbers_beside_excerpts(&mut self) -> Result<()> {
+        let offered = |tab: &Tab| [Choice::Numbers, Choice::Wrap, Choice::Marks, Choice::Whole, Choice::Body].map(|choice| tab.ui.reader.applies(choice));
+        same("The choices that apply to a chapter", &self.tab.read_with(self.cx, |tab, _| offered(tab))?, &[true, false, false, false, false])?;
+        self.key("end")?;
+        self.landed("the excerpts of a chapter").await?;
+        let excerpt = self.unit("height 40: a hut")?;
+        let left = |replay: &mut Self| -> Result<f32> { Ok(f32::from(replay.point(excerpt, 0)?.x)) };
+        let before = left(self)?;
+        self.read_action(Read::Set(Choice::Numbers, false))?;
+        self.landed("the excerpts without numbers").await?;
+        let without = left(self)?;
+        if without > before - 10. {
+            return Err(format!("An excerpt starts at {before} with numbers and at {without} without them").into());
+        }
+        self.read_action(Read::Set(Choice::Numbers, true))?;
+        self.landed("the excerpts with numbers again").await?;
+        same("The excerpt with numbers again", &left(self)?, &before)
+    }
+
     async fn change_how_it_is_read(&mut self, survey: &Survey) -> Result<()> {
         self.key("alt-left")?;
         self.landed("the long chapter").await?;
@@ -298,6 +318,7 @@ impl Replay<'_> {
             let seen = self.tab.read_with(self.cx, |tab, _| crate::reader::in_view(&tab.ui, unit, 0))?;
             same("The paragraph still shown in another size", &seen, &true)?;
         }
+        self.numbers_beside_excerpts().await?;
         self.look_for("Leg 41").await?;
         let leg = self.unit("Leg 41 of")?;
         same("Words found in a chapter", &self.found()?, &(Some("1 of 1".to_owned()), Some(leg), true))?;
@@ -379,13 +400,82 @@ impl Replay<'_> {
     }
 
     async fn launched_again(&mut self, atlas: &Atlas) -> Result<()> {
-        self.cx.update(tabs::remember_reading)?;
-        self.relaunch().await?;
+        self.tab.update(self.cx, |_, window, _| window.remove_window())?;
+        self.launch()?;
         let (root, tip) = (atlas.root.clone(), atlas.id(BRANCH)?);
         self.until("the atlas after a relaunch", move |tab| {
             tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&super::reader::local(BRANCH)) == Some(tip.as_str())
         })
         .await
+    }
+
+    fn places_kept(&mut self) -> Result<serde_json::Value> {
+        let held = self.cx.update(|cx| settings::memory(cx).map(|memory| serde_json::to_value(&memory.reading)))?;
+        Ok(held.ok_or("Nothing is remembered")??)
+    }
+
+    fn place_kept(&mut self, path: &str) -> Result<serde_json::Value> {
+        let held = self.places_kept()?;
+        let found = held.as_array().and_then(|held| held.iter().find(|held| held["file"] == serde_json::json!(path.as_bytes())));
+        found.cloned().ok_or_else(|| format!("No place in {path} is remembered").into())
+    }
+
+    async fn places_are_kept_while_reading(&mut self, atlas: &Atlas, survey: &Survey) -> Result<()> {
+        let change = first_change(atlas, &survey.long, NORTH)?;
+        self.read_action(Read::File(NOTES.into()))?;
+        self.landed("the notes").await?;
+        self.read_action(Read::File(NORTH.into()))?;
+        self.landed("the heights before a step").await?;
+        same("The line kept for a file just opened", &self.place_kept(NORTH)?["passage"]["place"]["line"], &change.into())?;
+        self.read_action(Read::NextChange(true))?;
+        same("The line kept before a step is drawn", &self.place_kept(NORTH)?["passage"]["place"]["line"], &120.into())?;
+        self.landed("the next change to the heights").await?;
+        self.key("end")?;
+        self.landed("the end of the heights").await?;
+        let line = self.line_read()?;
+        self.cx.background_executor().timer(Duration::from_millis(1_500)).await;
+        self.landed("the end of the heights, a moment later").await?;
+        same("The line kept after scrolling", &self.place_kept(NORTH)?["passage"]["place"]["line"], &line.into())
+    }
+
+    async fn carry_on_against_each_base(&mut self, atlas: &Atlas, survey: &Survey) -> Result<()> {
+        let usual = || Read::Open(Scope::Branch { branch: BRANCH.into(), base: Base::Suggested });
+        let chosen = || Read::Base(Base::Commit(survey.base.clone()));
+        self.read_action(usual())?;
+        self.landed("the survey against its usual base").await?;
+        self.read_action(Read::File(NOTES.into()))?;
+        self.landed("the notes against the usual base").await?;
+        self.read_action(chosen())?;
+        self.landed("the survey against a chosen base").await?;
+        self.read_action(Read::File("sheets/4.txt".into()))?;
+        self.landed("a sheet").await?;
+        self.read_action(Read::File(NORTH.into()))?;
+        self.landed("the heights against a chosen base").await?;
+        self.key("alt-down")?;
+        self.key("alt-down")?;
+        self.landed("the last change against a chosen base").await?;
+        let (line, seen) = (self.line_read()?, self.place_kept(NORTH)?["seen"].clone());
+
+        self.launched_again(atlas).await?;
+        self.read_action(usual())?;
+        self.landed("the usual base after a relaunch").await?;
+        same("The file against the usual base", &self.chosen_file()?, &Some(NOTES.to_owned()))?;
+        self.read_action(chosen())?;
+        self.landed("the chosen base after a relaunch").await?;
+        same("The place against the chosen base", &(self.chosen_file()?, self.line_read()?), &(Some(NORTH.to_owned()), line))?;
+        same("The ticks against the chosen base", &self.place_kept(NORTH)?["seen"], &seen)?;
+        self.chapters("the chapters against the chosen base").await?;
+        self.read_action(Read::Base(Base::Suggested))?;
+        self.landed("the usual base once more").await?;
+        let mode = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.mode())?;
+        same("The place against the usual base", &(mode, self.chosen_file()?), &(Some(Mode::Files), Some(NOTES.to_owned())))?;
+        self.read_action(chosen())?;
+        self.landed("the chosen base once more").await?;
+        same("How the chosen base is read", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.mode())?, &Some(Mode::Chapters))?;
+        let before = self.places_kept()?;
+        self.read_action(Read::Base(Base::Commit(survey.long.clone())))?;
+        same("Whether the places kept wait for a new base to be read", &(self.places_kept()? == before), &true)?;
+        self.landed("a base not read against before").await
     }
 
     pub(super) async fn carry_on_after_a_relaunch(&mut self, atlas: &Atlas) -> Result<()> {
@@ -395,6 +485,7 @@ impl Replay<'_> {
         let look = saved(self)?;
         let ordinary = self.ordinary()?;
         self.open_survey(&survey, "the survey").await?;
+        self.places_are_kept_while_reading(atlas, &survey).await?;
         self.read_action(Read::File(NORTH.into()))?;
         self.landed("the heights").await?;
         self.key("alt-down")?;
@@ -440,6 +531,7 @@ impl Replay<'_> {
         self.files("the files after a relaunch").await?;
         same("The longer heights", &self.page_text()?, &above)?;
         same("The line read with more above it", &words(&above, self.line_read()?), &was)?;
+        self.carry_on_against_each_base(atlas, &survey).await?;
 
         self.nothing_kept_but_places(atlas)?;
         self.read_action(Read::Size(-2))?;
@@ -516,7 +608,11 @@ impl Replay<'_> {
         same("The chapter after a relaunch", &self.chapter()?, &(atlas.labels.clone(), "Chapter 2 of 3".to_owned()))?;
         same("The ordinary diff after reading the atlas", &self.ordinary()?, &ordinary)?;
         self.nothing_sent_since(mark, pages)?;
-        self.read_closed().await
+        self.read_closed().await?;
+        self.action(Action::Run("app.reader-help"))?;
+        self.scroll_the_help().await?;
+        self.key("escape")?;
+        self.until("the help closed over the graph", |tab| !tab.ui.help.open()).await
     }
 
     async fn read_the_help(&mut self) -> Result<()> {
@@ -529,8 +625,38 @@ impl Replay<'_> {
                 return Err(format!("The help about Reader leaves out {shortcut} for {}", command.id).into());
             }
         }
+        for (title, key) in [("Follow the chosen link", "enter"), ("Down a few lines", "down"), ("Next change", "alt-down"), ("Find words", "cmd-f")] {
+            let shown = commands::keys(key);
+            let there = self.tab.read_with(self.cx, |tab, _| help::reader_keys(&tab.ui).iter().any(|item| item.keys == shown && item.title.starts_with(title)))?;
+            same(&format!("Whether the help about Reader gives {shown}"), &there, &true)?;
+        }
+        let told: String = crate::reader::HELP.iter().flat_map(|(title, text)| [*title, *text]).collect();
+        if let Some(word) = ["Focus", "Aa", "Compare with…", "Contents", "Before the tip", "Source", "Return"].iter().find(|word| !told.contains(**word)) {
+            return Err(format!("The help about Reader does not explain {word}").into());
+        }
+        self.scroll_the_help().await?;
         self.key("escape")?;
         self.until("only the help closed", |tab| !tab.ui.help.open() && tab.ui.reader.open()).await
+    }
+
+    async fn scroll_the_help(&mut self) -> Result<()> {
+        use crate::help;
+        self.until("the whole help laid out", |tab| tab.ui.help.sheet() == Some(help::Sheet::Reader) && tab.ui.help.place().1 > 0.).await?;
+        let place = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| tab.ui.help.place());
+        self.key("home")?;
+        let (_, most) = place(self)?;
+        let mut at = vec![place(self)?.0];
+        for key in ["down", "space", "pagedown", "end"] {
+            self.key(key)?;
+            at.push(place(self)?.0);
+        }
+        if at[0] != 0. || !at.windows(2).all(|pair| pair[0] < pair[1]) || at[4] != most {
+            return Err(format!("The keys took the help about Reader to {at:?} of {most}").into());
+        }
+        self.key("up")?;
+        let up = place(self)?.0;
+        self.key("home")?;
+        same("The help after Up and Home", &(up < most, place(self)?.0), &(true, 0.))
     }
 
     fn nothing_kept_but_places(&mut self, atlas: &Atlas) -> Result<()> {
