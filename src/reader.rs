@@ -67,6 +67,7 @@ pub(crate) use look::{Choice, Look};
 pub(crate) use manifest::{Mistake, Origin};
 pub(crate) use material::{Key, Refused};
 pub(crate) use page::View;
+pub(crate) use places::Side;
 pub(crate) use progress::{remember, unpark, watch};
 pub(crate) use proposal::{Sending, Step};
 pub(crate) use prose::{dragged, overrun, point_of, press, rolled};

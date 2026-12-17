@@ -151,6 +151,7 @@ impl Replay<'_> {
         self.keep_the_passage(&atlas, &tip, &edited).await?;
         self.read_closed().await?;
         self.read_chapters(&atlas).await?;
+        self.read_walkthroughs(dir).await?;
         self.pass();
         Ok(())
     }

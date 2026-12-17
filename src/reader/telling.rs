@@ -211,7 +211,19 @@ pub(super) fn recolour(tab: &mut Tab) {
 }
 
 impl State {
+    pub(crate) fn walkthrough(&self) -> Option<&Walkthrough> {
+        self.open.as_ref()?.walkthrough.as_deref()
+    }
+
     pub(crate) fn telling(&self) -> bool {
         self.open.as_ref().is_some_and(Open::tells)
+    }
+
+    pub(crate) fn section(&self) -> Option<usize> {
+        self.open.as_ref()?.section()
+    }
+
+    pub(crate) fn outdated(&self) -> bool {
+        self.open.as_ref().is_some_and(Open::outdated)
     }
 }

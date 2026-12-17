@@ -399,12 +399,12 @@ impl Replay<'_> {
         self.landed("the chapters of the moved branch").await
     }
 
-    async fn launched_again(&mut self, atlas: &Atlas) -> Result<()> {
+    pub(super) async fn launched_again(&mut self, atlas: &Atlas, branch: &str) -> Result<()> {
         self.tab.update(self.cx, |_, window, _| window.remove_window())?;
         self.launch()?;
-        let (root, tip) = (atlas.root.clone(), atlas.id(BRANCH)?);
+        let (root, tip, branch) = (atlas.root.clone(), atlas.id(branch)?, super::reader::local(branch));
         self.until("the atlas after a relaunch", move |tab| {
-            tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&super::reader::local(BRANCH)) == Some(tip.as_str())
+            tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&branch) == Some(tip.as_str())
         })
         .await
     }
@@ -456,7 +456,7 @@ impl Replay<'_> {
         self.landed("the last change against a chosen base").await?;
         let (line, seen) = (self.line_read()?, self.place_kept(NORTH)?["seen"].clone());
 
-        self.launched_again(atlas).await?;
+        self.launched_again(atlas, BRANCH).await?;
         self.read_action(usual())?;
         self.landed("the usual base after a relaunch").await?;
         same("The file against the usual base", &self.chosen_file()?, &Some(NOTES.to_owned()))?;
@@ -500,7 +500,7 @@ impl Replay<'_> {
         let words = |text: &str, line: u32| text.lines().nth(line as usize - 1).map(str::to_owned);
         let was = words(&self.page_text()?, spot.0.line);
 
-        self.launched_again(atlas).await?;
+        self.launched_again(atlas, BRANCH).await?;
         same("Reader after a relaunch", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.open())?, &false)?;
         let shown = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.look())?;
         same("The choices under Aa after a relaunch", &(saved(self)?, shown), &(chosen, chosen))?;
@@ -517,7 +517,7 @@ impl Replay<'_> {
         self.tab.update(self.cx, |tab, _, _| crate::reader::reveal(&mut tab.ui, unit, 0..4))?;
         self.landed("a paragraph before a relaunch").await?;
         let before = self.held("Leg 30 of")?;
-        self.launched_again(atlas).await?;
+        self.launched_again(atlas, BRANCH).await?;
         let above = "A line above.\n".repeat(25) + &heights(&[(40, "a hut"), (120, "a cairn"), (250, "a spring")]);
         let longer = atlas.commit(82, &[&survey.many], &[Edit::write(NORTH, &above)], "Say what is above")?;
         atlas.branch(BRANCH, &longer)?;
@@ -602,7 +602,7 @@ impl Replay<'_> {
         self.key("alt-left")?;
         self.landed("the second chapter to come back to").await?;
         self.read_the_help().await?;
-        self.launched_again(atlas).await?;
+        self.launched_again(atlas, BRANCH).await?;
         self.read_action(feature())?;
         self.landed("the atlas after a relaunch").await?;
         same("The chapter after a relaunch", &self.chapter()?, &(atlas.labels.clone(), "Chapter 2 of 3".to_owned()))?;

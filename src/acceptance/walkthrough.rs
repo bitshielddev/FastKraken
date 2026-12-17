@@ -58,11 +58,11 @@ fn lacks(request: &Request, sentinels: &[&str]) -> Result<()> {
 }
 
 impl Replay<'_> {
-    fn ask(&mut self, step: Step) -> Result<()> {
+    pub(super) fn ask(&mut self, step: Step) -> Result<()> {
         self.read_action(Read::Propose(step))
     }
 
-    async fn previewed(&mut self, what: &str) -> Result<()> {
+    pub(super) async fn previewed(&mut self, what: &str) -> Result<()> {
         for _ in 0..3 {
             self.until(what, |tab| tab.ui.reader.proposing() && tab.ui.reader.settled()).await?;
         }
@@ -85,7 +85,7 @@ impl Replay<'_> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().is_some_and(|preview| preview.includes(key)))?)
     }
 
-    fn rehearse(&mut self, courier: &Arc<Rehearsal>, limits: Limits) -> Result<()> {
+    pub(super) fn rehearse(&mut self, courier: &Arc<Rehearsal>, limits: Limits) -> Result<()> {
         let courier = courier.clone();
         Ok(self.tab.update(self.cx, move |tab, _, _| tab.ui.reader.rehearse(courier, limits))?)
     }
