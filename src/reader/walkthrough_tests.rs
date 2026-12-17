@@ -646,3 +646,25 @@ fn a_message_is_cited_line_by_line_as_its_author_wrote_it() {
     assert_eq!(shown(&mut told, 0).into_iter().map(|(_, line)| line).collect::<Vec<_>>(), git);
     assert_eq!(told.tip(&To::Cite(0)), Some(format!("The message of commit {}, lines 3 to 5", crate::notice::short(&oid))));
 }
+
+#[test]
+fn a_long_excerpt_says_how_much_of_it_is_not_shown() {
+    let desk = Desk::new();
+    let rows: String = (1..=60).map(|row| format!("height {row}\n")).collect();
+    let message = format!("List the heights\n\n{}", (1..=30).map(|leg| format!("Leg {leg}")).collect::<Vec<_>>().join("\n"));
+    let oid = desk.atlas.commit(90, &[&desk.atlas.guide], &[Edit::write("survey.txt", rows)], &message).unwrap();
+    let request = desk.asked(&Scope::Commits([oid].into_iter().collect()), Format::Html);
+    let file = source(&request, "survey.txt", Side::New);
+    let said = request.manifest.sources().iter().find(|source| matches!(source.origin, Origin::Message { .. })).unwrap().id.clone();
+    let text = format!("<p>Sixty heights.<cite source=\"{file}#L1-L60\"></cite></p><p>All of it.<cite source=\"{said}\"></cite></p><pre data-source=\"{file}#L1-L60\"></pre><pre data-source=\"{file}#L1-L25\"></pre>");
+    let mut told = desk.read(&request, &text).unwrap();
+    let drawn = page(&told.prose);
+    assert!(drawn.contains("36 more lines not shown here"), "{drawn}");
+    assert!(drawn.contains("1 more line not shown here") && drawn.contains("height 24") && !drawn.contains("height 25"), "{drawn}");
+    for (occurrence, more) in [(0, "36 more lines not shown here"), (1, "8 more lines not shown here")] {
+        told.toggle(occurrence);
+        let links = told.prose.units.iter().find(|unit| unit.role == Role::Aside).unwrap().words.text.clone();
+        assert!(links.ends_with(more), "{links}");
+        told.toggle(occurrence);
+    }
+}

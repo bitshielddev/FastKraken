@@ -75,6 +75,7 @@ struct Evidence {
     both: Option<Shown>,
     side: Option<Shown>,
     message: Vec<String>,
+    unsaid: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +213,10 @@ pub(super) fn spanned(lines: &RangeInclusive<u32>) -> String {
     if lines.start() == lines.end() { format!("line {}", lines.start()) } else { format!("lines {} to {}", lines.start(), lines.end()) }
 }
 
+fn unshown(more: usize) -> String {
+    format!("{} not shown here", material::plural(more, "more line"))
+}
+
 impl Settler<'_> {
     fn doc(&mut self, change: &Change, file: &ChangedFile) -> Option<Arc<DiffDoc>> {
         let key = (change.from.clone(), change.to.clone(), file.path.clone());
@@ -241,11 +246,13 @@ impl Settler<'_> {
                 let held = self.local.message(oid).map(|message| message.raw).unwrap_or_default();
                 let held: Vec<String> = held.trim_start_matches(['\n', '\r']).lines().map(str::to_owned).collect();
                 let last = held.len() as u32;
-                let wanted = lines.clone().unwrap_or(1..=last.min(LINES as u32));
+                let wanted = lines.clone().unwrap_or(1..=last);
                 let wanted = (*wanted.start() as usize).saturating_sub(1)..(*wanted.end()).min(last) as usize;
-                let message = held.get(wanted).unwrap_or_default().iter().take(LINES).map(|line| material::safe(line)).collect();
+                let wanted = held.get(wanted).unwrap_or_default();
+                let unsaid = wanted.len().saturating_sub(LINES);
+                let message = wanted.iter().take(LINES).map(|line| material::safe(line)).collect();
                 let label = format!("The message of commit {}{told}", short(oid));
-                Evidence { origin: origin.clone(), lines, at: At::Commit(oid.clone()), label, both: None, side: None, message }
+                Evidence { origin: origin.clone(), lines, at: At::Commit(oid.clone()), label, both: None, side: None, message, unsaid }
             }
             Origin::File { change, file, side, .. } => {
                 let net = self.resolved.net.as_ref().is_some_and(|net| net.change == *change);
@@ -260,7 +267,7 @@ impl Settler<'_> {
                 let label = format!("{path}{told}, {when}");
                 let doc = self.doc(change, file);
                 let cut = |both| cut_from(doc.as_ref()?, *side, lines.as_ref(), both);
-                Evidence { origin: origin.clone(), at, label, both: cut(true), side: cut(false), message: Vec::new(), lines }
+                Evidence { origin: origin.clone(), at, label, both: cut(true), side: cut(false), message: Vec::new(), unsaid: 0, lines }
             }
         }
     }
@@ -300,6 +307,8 @@ impl Settler<'_> {
             Cite::Held(at) => (self.evidence[at].side.clone(), self.evidence[at].label.clone()),
             Cite::Lost(_) => (None, "This excerpt is not part of what was sent".to_owned()),
         };
+        let more = if let Cite::Held(at) = held { shown.as_ref().map_or(self.evidence[at].unsaid, |shown| shown.more) } else { 0 };
+        let label = if more > 0 { format!("{label}. {}", unshown(more)) } else { label };
         let text = caption.map_or_else(String::new, |caption| format!("{} ", caption.text.trim_end())) + &label;
         let at = text.len();
         let link = super::article::Link { range: at..at, to: To::Written(to.to_owned()), picture: false };
@@ -532,7 +541,7 @@ impl Walkthrough {
         let Some(Cite::Held(at)) = self.cites.get(occurrence) else { return None };
         let evidence = &self.evidence[*at];
         let mut blocks = vec![Block::new(0..1, Kind::Set(Setting::Source, Words::plain(&evidence.label)))];
-        let mut more = 0;
+        let mut more = evidence.unsaid;
         if let Some(shown) = &evidence.both {
             more = shown.more;
             blocks.push(Block::new(0..1, Kind::Excerpt(shown.passage.clone())));
@@ -548,7 +557,7 @@ impl Walkthrough {
         }
         parts.push(("Close".to_owned(), Some(To::Cite(occurrence))));
         if more > 0 {
-            parts.push((format!(" · {more} more lines"), None));
+            parts.push((format!(" · {}", unshown(more)), None));
         }
         let parts: Vec<(&str, Option<To>)> = parts.iter().map(|(label, to)| (label.as_str(), to.clone())).collect();
         blocks.push(Block::new(0..1, Kind::Aside(super::chapter::linked(&parts))));
