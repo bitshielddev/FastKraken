@@ -189,6 +189,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "readsource" => Some(Action::Reader(Read::Follow(crate::reader::To::Source(index)))),
         "readback" => Some(Action::Reader(Read::Return)),
         "readslide" => Some(Action::Reader(Read::Slide(argument != "back"))),
+        "readhelp" => Some(Action::Run("app.reader-help")),
         "readfollow" => Some(Action::Reader(Read::Follow(argument.into()))),
         "readlink" => Some(Action::Reader(Read::NextLink(argument != "back"))),
         "readsection" => Some(Action::Reader(Read::CopySection(None))),

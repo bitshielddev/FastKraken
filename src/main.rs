@@ -1694,7 +1694,7 @@ impl Tab {
                 find::dispatch(self, find::Action::Front, window, cx);
                 return;
             }
-            if self.ui.preferences.open() && !matches!(id, "app.palette" | "app.shortcuts" | "app.about" | "app.updates") {
+            if self.ui.preferences.open() && !matches!(id, "app.palette" | "app.shortcuts" | "app.reader-help" | "app.about" | "app.updates") {
                 preferences::dispatch(self, preferences::Action::Close, window, cx);
                 if id == "app.preferences" || closing {
                     return;
@@ -1704,7 +1704,7 @@ impl Tab {
                 help::dispatch(self, help::Action::Close, window, cx);
                 let same = matches!(
                     (sheet, id),
-                    (help::Sheet::About, "app.about") | (help::Sheet::Shortcuts, "app.shortcuts")
+                    (help::Sheet::About, "app.about") | (help::Sheet::Shortcuts, "app.shortcuts") | (help::Sheet::Reader, "app.reader-help")
                 );
                 if same || closing {
                     return;

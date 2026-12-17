@@ -1,4 +1,5 @@
 pub(crate) mod atlas;
+mod about;
 mod article;
 mod bases;
 mod breaks;
@@ -31,6 +32,7 @@ mod document_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use about::HELP;
 pub(crate) use article::To;
 pub(crate) use bases::field_focused;
 pub(crate) use commands::{COMMANDS, commit_button, commit_offer, picked_button, picked_offer};

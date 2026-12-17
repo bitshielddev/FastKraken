@@ -1209,7 +1209,7 @@ mod tests {
             ]
         );
         assert_eq!(ids(Bar::Branch), ["repo.new-branch", "repo.switch-branch", "branch.rename"]);
-        assert_eq!(ids(Bar::Help), ["app.palette", "app.shortcuts", "app.logs"]);
+        assert_eq!(ids(Bar::Help), ["app.palette", "app.shortcuts", "app.reader-help", "app.logs"]);
     }
 
     #[test]

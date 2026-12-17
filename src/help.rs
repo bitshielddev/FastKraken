@@ -6,7 +6,7 @@ use crate::{
     view::{self, CommitInput, Desk, Tone, Ui},
 };
 use gpui::{
-    Context, Entity, Focusable, FontWeight, UniformListScrollHandle, Window, div, prelude::*, rgb,
+    Context, Entity, Focusable, FontWeight, ScrollHandle, UniformListScrollHandle, Window, div, prelude::*, rgb,
     uniform_list,
 };
 use crate::theme::px;
@@ -38,6 +38,16 @@ pub(crate) const COMMANDS: &[commands::Command] = {
         .icon("search")
         .keys("cmd-/")
         .bar(Bar::Help),
+        Command::new(
+            "app.reader-help",
+            Group::App,
+            |_, _| "Reading changes in Reader".into(),
+            |_, target, _| always(target),
+            |_, _| Some(view::Action::Help(Action::Reader)),
+        )
+        .words(&["reader help", "chapters", "read changes locally", "how to"])
+        .icon("book")
+        .bar(Bar::Help),
     ]
 };
 
@@ -45,12 +55,14 @@ pub(crate) const COMMANDS: &[commands::Command] = {
 pub(crate) enum Sheet {
     About,
     Shortcuts,
+    Reader,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     About,
     Shortcuts,
+    Reader,
     Close,
     RevealLicence,
     RevealNotices,
@@ -61,13 +73,14 @@ pub(crate) struct State {
     pub filter: Entity<CommitInput>,
     git: Option<Result<String, String>>,
     scroll: UniformListScrollHandle,
+    page: ScrollHandle,
 }
 
 impl State {
     pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
         let filter = cx.new(|cx| CommitInput::with_placeholder(cx, "Filter shortcuts"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { sheet: None, filter, git: None, scroll: UniformListScrollHandle::new() }
+        Self { sheet: None, filter, git: None, scroll: UniformListScrollHandle::new(), page: ScrollHandle::new() }
     }
 
     pub(crate) fn open(&self) -> bool {
@@ -96,6 +109,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             tab.ui.help.sheet = Some(Sheet::Shortcuts);
             tab.ui.help.filter.update(cx, |input, cx| input.clear(cx));
             window.focus(&tab.ui.help.filter.focus_handle(cx));
+        }
+        Action::Reader => {
+            tab.ui.help.sheet = Some(Sheet::Reader);
+            view::focus(&tab.ui, window);
         }
         Action::Close => close(tab, window),
         Action::RevealLicence => reveal(tab, licence(), "Licence not found", cx),
@@ -239,6 +256,7 @@ pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoE
     let surface = match ui.help.sheet? {
         Sheet::About => about(ui, cx),
         Sheet::Shortcuts => shortcuts(ui, cx),
+        Sheet::Reader => reader(ui, cx),
     };
     Some(kit::modal(surface, Some(close), &ui.modal_focus, cx))
 }
@@ -303,6 +321,70 @@ fn about<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
 }
 
 const LIST_HEIGHT: f32 = 380.;
+const READER_HEIGHT: f32 = 460.;
+
+pub(crate) fn reader_keys(ui: &Ui) -> Vec<Listed> {
+    let listed = listing(ui).into_iter();
+    listed.filter(|item| item.section == heading(Group::Reader) || (item.title.contains("in Reader") && item.section != "Text fields")).collect()
+}
+
+fn reader<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
+    let told = crate::reader::HELP.iter().map(|(title, text)| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child(*title))
+            .child(div().text_size(px(TEXT_BASE)).text_color(rgb(palette().text_2)).child(*text))
+    });
+    let keys = reader_keys(ui).into_iter().map(|item| pair(item.keys, item.title));
+    let scroll = &ui.help.page;
+    kit::dialog("Reading changes in Reader", 540.)
+        .child(
+            div().relative().h(px(READER_HEIGHT)).child(
+                div()
+                    .id("reader-help")
+                    .size_full()
+                    .pr_3()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .children(told)
+                    .child(div().flex().flex_col().child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child("Keys")).children(keys)),
+            )
+            .child(kit::scrollbar("reader-help-scrollbar", scroll)),
+        )
+        .child(
+            div()
+                .mt_1()
+                .flex()
+                .justify_end()
+                .child(kit::btn("reader-help-close", "Close").primary().on(view::Action::Help(Action::Close), cx)),
+        )
+}
+
+fn pair(keys: String, title: String) -> gpui::Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .min_h(px(ROW))
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(div().flex_1().min_w_0().text_size(px(TEXT_BASE)).child(title))
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .rounded(px(RADIUS_CHIP))
+                .bg(rgb(palette().raised))
+                .text_size(px(TEXT_SMALL))
+                .text_color(rgb(palette().text_2))
+                .child(keys),
+        )
+}
 
 fn shortcuts<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
     let list = shortcut_list("shortcut-lines", ui, |ui| &ui.help.filter, ui.help.scroll.clone(), Some(LIST_HEIGHT), cx);
