@@ -808,9 +808,12 @@ pub fn file_label(
         .when_some(from, |d, from| d.tooltip(tip(moved_from(status, from))))
 }
 
+pub fn moved(status: &str) -> &'static str {
+    if status == "Copied" { "Copied from" } else { "Renamed from" }
+}
+
 pub fn moved_from(status: &str, from: &std::path::Path) -> String {
-    let verb = if status == "Copied" { "Copied" } else { "Renamed" };
-    format!("{verb} from {}", from.display())
+    format!("{} {}", moved(status), from.display())
 }
 
 pub struct Avatar {

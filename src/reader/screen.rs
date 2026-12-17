@@ -126,7 +126,13 @@ fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
     let look = ui.reader.look();
     let size = |by| view::Action::Reader(Action::Size(by));
     let row = |id: &'static str, label: &'static str, choice: Choice, cx: &Context<T>| {
-        kit::item(id, label).check(look.on(choice)).on(view::Action::Reader(Action::Set(choice, !look.on(choice))), cx)
+        let action = Action::Set(choice, !look.on(choice));
+        kit::item(id, label).check(look.on(choice)).enabled(ui.reader.applies(choice)).on(view::Action::Reader(action), cx)
+    };
+    let roomy = ui.reader.open.as_ref().is_some_and(|open| open.text.frame.roomy);
+    let column = match roomy {
+        true => row("reader-column", "Column of commits and files", Choice::Column, cx),
+        false => kit::item("reader-lists", "Commits and files").check(ui.reader.contents).on(view::Action::Reader(Action::ToggleContents), cx),
     };
     kit::float()
         .w(px(272.))
@@ -156,7 +162,7 @@ fn aa<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         .child(row("reader-whole", "Whole file in Diff", Choice::Whole, cx))
         .child(kit::separator())
         .child(row("reader-body", "Whole commit message", Choice::Body, cx))
-        .child(row("reader-column", "Column of commits and files", Choice::Column, cx))
+        .child(column)
 }
 
 pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
@@ -335,6 +341,7 @@ pub(crate) fn render<T: Desk>(app: &T, _: &mut Window, cx: &mut Context<T>) -> D
     }
     let docked = open.text.frame.docked;
     shell
+        .children(crate::find::bar(app, crate::find::Surface::Reader, cx))
         .child(
             div()
                 .flex_1()

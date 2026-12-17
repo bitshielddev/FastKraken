@@ -21,6 +21,7 @@ const EDGE: f32 = 24.;
 pub(crate) enum Surface {
     Diff,
     Resolver,
+    Reader,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,6 +52,7 @@ type Subject = (Option<Selection>, Option<PathBuf>);
 pub(crate) struct State {
     pub(crate) input: Entity<CommitInput>,
     surface: Option<Surface>,
+    beneath: bool,
     query: String,
     hits: Vec<Hit>,
     current: Option<usize>,
@@ -62,7 +64,7 @@ impl State {
     pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
         let input = cx.new(|cx| CommitInput::with_placeholder(cx, "Find"));
         cx.observe(&input, |tab, _, cx| typed(tab, cx)).detach();
-        Self { input, surface: None, query: String::new(), hits: Vec::new(), current: None, anchor: None, seen: None }
+        Self { input, surface: None, beneath: false, query: String::new(), hits: Vec::new(), current: None, anchor: None, seen: None }
     }
 
     pub(crate) fn hits(&self) -> &[Hit] {
@@ -86,6 +88,7 @@ impl State {
 
     fn close(&mut self) {
         self.surface = None;
+        self.beneath = false;
         self.hits.clear();
         self.current = None;
         self.anchor = None;
@@ -194,6 +197,7 @@ pub(crate) fn here(ui: &Ui) -> Option<Surface> {
             Some(Surface::Diff)
         }
         Centre::Resolver => Some(Surface::Resolver),
+        Centre::Reader => Some(Surface::Reader),
         _ => None,
     }
 }
@@ -217,19 +221,31 @@ fn visual(ui: &Ui, hit: &Hit) -> Option<usize> {
     Some(first + view::diff_part_at(ui, hit.row, hit.range.start))
 }
 
+fn key(ui: &Ui) -> Option<u64> {
+    match ui.find.surface {
+        Some(Surface::Reader) => crate::reader::text_key(ui),
+        _ => ui.merge.find_key(),
+    }
+}
+
 fn compute(ui: &mut Ui) {
     let query = ui.find.query.clone();
     ui.find.hits = match ui.find.surface {
         Some(Surface::Diff) if !query.is_empty() => diff_hits(&ui.diff, &query),
         Some(Surface::Resolver) if !query.is_empty() => resolver_hits(&ui.merge, &query),
+        Some(Surface::Reader) if !query.is_empty() => crate::reader::lines(ui).map_or_else(Vec::new, |doc| diff_hits(doc, &query)),
         _ => Vec::new(),
     };
-    ui.find.seen = ui.merge.find_key();
+    ui.find.seen = key(ui);
 }
 
 fn first_in_view(ui: &Ui) -> Option<usize> {
     if ui.find.hits.is_empty() {
         return None;
+    }
+    if ui.find.surface == Some(Surface::Reader) {
+        let after = ui.find.hits.iter().position(|hit| crate::reader::from_view(ui, hit.row, hit.range.start));
+        return Some(after.unwrap_or(0));
     }
     if ui.find.surface != Some(Surface::Diff) {
         return Some(0);
@@ -270,11 +286,22 @@ pub(crate) fn reloaded(ui: &mut Ui) {
 }
 
 pub(crate) fn settle(ui: &mut Ui) {
-    if crate::reader::showing(ui) {
+    let Some(surface) = ui.find.surface else { return };
+    let here = here(ui);
+    if here == Some(Surface::Reader) {
+        if surface == Surface::Reader && key(ui) != ui.find.seen {
+            compute(ui);
+            set_current(ui, None);
+        }
         return;
     }
-    let Some(surface) = ui.find.surface else { return };
-    if here(ui) != Some(surface) {
+    if surface == Surface::Reader && std::mem::take(&mut ui.find.beneath) && here == Some(Surface::Diff) {
+        ui.find.surface = here;
+        compute(ui);
+        set_current(ui, None);
+        return;
+    }
+    if here != Some(surface) {
         ui.find.close();
         return;
     }
@@ -299,7 +326,7 @@ fn typed(tab: &mut Tab, cx: &mut Context<Tab>) {
     compute(&mut tab.ui);
     let current = first_in_view(&tab.ui);
     set_current(&mut tab.ui, current);
-    reveal(&tab.ui, Some(cx));
+    reveal(&mut tab.ui, Some(cx));
     cx.notify();
 }
 
@@ -310,7 +337,7 @@ fn cell(ui: &Ui, cx: &App) -> Option<Pixels> {
     text.ch_advance(font, face.text()).ok()
 }
 
-fn across(scroll: f32, width: f32, start: f32, end: f32) -> Option<f32> {
+pub(crate) fn across(scroll: f32, width: f32, start: f32, end: f32) -> Option<f32> {
     if start >= scroll && end + EDGE <= scroll + width {
         return None;
     }
@@ -343,8 +370,13 @@ fn reveal_across(ui: &Ui, hit: &Hit, cx: &App) {
     }
 }
 
-fn reveal(ui: &Ui, cx: Option<&App>) {
+fn reveal(ui: &mut Ui, cx: Option<&App>) {
     let Some(hit) = ui.find.current() else { return };
+    if ui.find.surface == Some(Surface::Reader) {
+        let (row, range) = (hit.row, hit.range.clone());
+        crate::reader::reveal(ui, row, range);
+        return;
+    }
     match hit.pane {
         Pane::Diff => {
             let Some(at) = visual(ui, hit) else { return };
@@ -360,16 +392,18 @@ fn reveal(ui: &Ui, cx: Option<&App>) {
 fn open(tab: &mut Tab, surface: Surface, window: &mut Window, cx: &mut Context<Tab>) {
     let ui = &mut tab.ui;
     let fresh = ui.find.surface != Some(surface);
+    let beneath = surface == Surface::Reader && ui.find.surface == Some(Surface::Diff);
     ui.find.query = ui.find.input.read(cx).text().to_owned();
     if fresh {
         ui.find.surface = Some(surface);
+        ui.find.beneath = beneath;
         ui.find.anchor = None;
         compute(ui);
         let current = first_in_view(ui);
         set_current(ui, current);
     }
     ui.text.unfocus();
-    reveal(&tab.ui, Some(cx));
+    reveal(&mut tab.ui, Some(cx));
     let input = tab.ui.find.input.clone();
     window.focus(&input.focus_handle(cx));
     input.update(cx, |input, cx| input.choose(FieldCommand::SelectAll, window, cx));
@@ -387,8 +421,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 field(&filter, window, cx);
             }
         }
-        Action::Front if crate::reader::showing(&tab.ui) => {
-            tab.ui.notices.show(crate::notice::Notice::new(view::Tone::Info, "Close Reader to find commits", ""));
+        Action::Front if crate::reader::showing(&tab.ui) && !crate::reader::text_shown(&tab.ui) => {
+            tab.ui.notices.show(crate::notice::Notice::new(view::Tone::Info, "There is no text to find words in here", ""));
             cx.notify();
         }
         Action::Front => match here(&tab.ui) {
@@ -403,7 +437,12 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         },
         Action::Close if tab.ui.find.surface.is_some() => {
+            let beneath = tab.ui.find.beneath;
             tab.ui.find.close();
+            if beneath {
+                tab.ui.find.surface = Some(Surface::Diff);
+                compute(&mut tab.ui);
+            }
             view::focus(&tab.ui, window);
         }
         Action::Step(delta) if shown(&tab.ui).is_some() => {
@@ -417,7 +456,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 None => first_in_view(&tab.ui).unwrap_or(0),
             };
             set_current(&mut tab.ui, Some(next));
-            reveal(&tab.ui, Some(cx));
+            reveal(&mut tab.ui, Some(cx));
         }
         _ => return,
     }
@@ -435,8 +474,11 @@ pub(crate) fn styles() -> (HighlightStyle, HighlightStyle) {
 }
 
 pub(crate) fn marks(ui: &Ui, pane: Pane, row: usize) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    marks_on(ui, if pane == Pane::Diff { Surface::Diff } else { Surface::Resolver }, pane, row)
+}
+
+pub(crate) fn marks_on(ui: &Ui, surface: Surface, pane: Pane, row: usize) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let state = &ui.find;
-    let surface = if pane == Pane::Diff { Surface::Diff } else { Surface::Resolver };
     if state.hits.is_empty() || shown(ui) != Some(surface) {
         return Default::default();
     }
@@ -509,6 +551,8 @@ pub(crate) fn title(ui: &Ui) -> &'static str {
         Some(Surface::Diff) if ui.diff.file.is_some() => "Find in file…",
         Some(Surface::Diff) => "Find in diff…",
         Some(Surface::Resolver) => "Find in conflict…",
+        Some(Surface::Reader) if ui.reader.view() == Some(crate::reader::View::Diff) => "Find in diff…",
+        Some(Surface::Reader) => "Find in file…",
         None if crate::file_list::here(ui).is_some() || view::centre(ui) == Centre::Browse => "Filter files…",
         None => "Find commits…",
     }

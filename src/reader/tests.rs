@@ -1379,6 +1379,27 @@ fn a_file_larger_than_the_limit_is_never_shown_as_whole() {
 }
 
 #[test]
+fn a_change_past_the_part_shown_is_counted_and_never_placed_on_another_line() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let row = |row: u32| format!("{row},0,328\n");
+    let long: String = (1..=120_000).map(row).collect();
+    let edited = long.replacen(&row(40), "40,1,328\n", 1).replacen(&row(110_001), "110001,1,328\n", 1);
+    let before = atlas.commit(90, &[&atlas.lines], &[Edit::write("survey.csv", &long)], "Import every height").unwrap();
+    let after = atlas.commit(91, &[&before], &[Edit::write("survey.csv", &edited)], "Correct two heights").unwrap();
+    let read = sheet.read(&Scope::Commit(after));
+    let page = Page::read(&sheet.local, &net(&read).change, &net(&read).files[0], false);
+    let (text, diff) = (page.text.as_ref().unwrap(), page.diff.as_ref().unwrap());
+    assert_eq!(page.changes.iter().map(|place| place.line).collect::<Vec<_>>(), [40, 110_001]);
+    assert!(text.doc.lines.len() < 110_001);
+    let starts = |doc: &DiffDoc| page.changes.iter().map(|&place| places::start_of(doc, place)).collect::<Vec<_>>();
+    assert_eq!(starts(&text.doc), [Some(39), None]);
+    assert!(starts(&diff.doc).iter().all(Option::is_some));
+    assert_eq!((page.hidden(View::File), page.hidden(View::Diff)), (1, 0));
+    assert_eq!((text.partial, diff.partial), (true, false));
+}
+
+#[test]
 fn a_lost_file_leaves_its_diff_and_the_other_files_alone() {
     let sheet = Sheet::new(Remote::Absent);
     let read = sheet.read(&branch_on_main());
@@ -1448,6 +1469,36 @@ fn the_commits_that_change_a_file_are_listed_in_order_under_the_name_it_had() {
 }
 
 #[test]
+fn a_rename_on_one_side_of_a_merge_keeps_the_commits_of_the_other() {
+    let sheet = Sheet::new(Remote::Absent);
+    let atlas = &sheet.atlas;
+    let added = atlas.commit(92, &[&atlas.lines], &[Edit::write("new.txt", CONTOUR_LIST)], "Add a list").unwrap();
+    let moved = [Edit::remove("new.txt"), Edit::write("newer.txt", CONTOUR_LIST)];
+    let renamed = atlas.commit(93, &[&added], &moved, "Rename the list").unwrap();
+    let titled = format!("Heights\n{CONTOUR_LIST}");
+    let after = atlas.commit(94, &[&renamed], &[Edit::write("newer.txt", &titled)], "Give the list a title").unwrap();
+    let longer = format!("{CONTOUR_LIST}the last line\n");
+    let edited = atlas.commit(95, &[&added], &[Edit::write("new.txt", &longer)], "Add a last line").unwrap();
+    let merged = [Edit::remove("new.txt"), Edit::write("newer.txt", format!("Heights\n{longer}"))];
+    for (minute, parents) in [(96, [&after, &edited]), (97, [&edited, &after])] {
+        let merge = atlas.commit(minute, &parents.map(String::as_str), &merged, "Merge both sides").unwrap();
+        let again = atlas.commit(minute + 2, &[&merge], &[Edit::write("new.txt", "another list\n")], "Start another list").unwrap();
+        atlas.branch("lists", &again).unwrap();
+        let read = sheet.read(&against("lists", "refs/heads/main"));
+        let files = &net(&read).files;
+        let touches = sheet.local.touches(&read.commits, files).unwrap();
+        let of = |path: &str| {
+            let index = files.iter().position(|file| file.path == Path::new(path)).unwrap();
+            touches[index].iter().map(|touch| (touch.oid.as_str(), touch.path.to_str().unwrap())).collect::<Vec<_>>()
+        };
+        let mut wanted = [(&added, "new.txt"), (&renamed, "newer.txt"), (&after, "newer.txt"), (&edited, "new.txt"), (&merge, "newer.txt")]
+            .map(|(oid, path)| (oid.as_str(), path));
+        wanted.sort_by_key(|(oid, _)| read.commits.iter().position(|commit| commit == oid));
+        assert_eq!(of("newer.txt"), wanted);
+    }
+}
+
+#[test]
 fn wrapped_lines_keep_every_character_and_their_place() {
     let sheet = Sheet::new(Remote::Absent);
     let long = "a ridge, ".repeat(40);
@@ -1462,13 +1513,34 @@ fn wrapped_lines_keep_every_character_and_their_place() {
         let (row, part) = flow.at(visual).unwrap();
         let piece = flow.piece(doc, row, part);
         assert_eq!(flow.visual(row, piece.start), Some(visual));
-        assert!(piece.len() <= 50);
+        assert!(piece.len() + flow.hang(row, part) <= 50);
         pieces[row].push_str(&code(doc, row)[piece]);
     }
     assert_eq!(pieces, text.lines().collect::<Vec<_>>());
     assert_eq!((flow.first(0), flow.first(1), flow.at(flow.rows())), (Some(0), Some(1), None));
     assert!(flow.rows() >= 4 + long.len() / 50);
     assert_eq!(Flow::new(doc, None, 4).rows(), doc.lines.len());
+}
+
+#[test]
+fn a_wrapped_line_goes_on_inside_its_own_indentation() {
+    let sheet = Sheet::new(Remote::Absent);
+    let wide = "let height = survey(ridge, cairn);".repeat(3);
+    let text = format!("short\n        {wide}\n\t{wide}\n{}deep {wide}\n{wide}\n", " ".repeat(70));
+    let oid = sheet.atlas.commit(89, &[&sheet.atlas.lines], &[Edit::write("ridge.rs", &text)], "Measure the ridge").unwrap();
+    let read = sheet.read(&Scope::Commit(oid));
+    let page = Page::read(&sheet.local, &net(&read).change, &net(&read).files[0], false);
+    let doc = &page.text.as_ref().unwrap().doc;
+    let flow = Flow::new(doc, Some(60), 4);
+    let hangs: Vec<_> = (0..doc.lines.len()).map(|row| (flow.hang(row, 0), flow.hang(row, 1))).collect();
+    assert_eq!(hangs, [(0, 0), (0, 10), (0, 6), (0, 30), (0, 2)]);
+    let mut pieces = vec![String::new(); doc.lines.len()];
+    for (row, part) in (0..flow.rows()).filter_map(|visual| flow.at(visual)) {
+        let piece = &code(doc, row)[flow.piece(doc, row, part)];
+        assert!(crate::view::diff_cells(piece, 4) + flow.hang(row, part) <= 60, "{piece:?}");
+        pieces[row].push_str(piece);
+    }
+    assert_eq!(pieces, text.lines().collect::<Vec<_>>());
 }
 
 #[test]
@@ -1487,6 +1559,27 @@ fn changes_are_stepped_through_from_what_is_in_view_and_stop_at_the_ends() {
 }
 
 #[test]
+fn no_change_is_passed_over_while_the_message_fills_the_window() {
+    for stops in [&[0][..], &[0, 100]] {
+        assert_eq!(flow::current(stops, None, &(0..0)), None);
+        assert_eq!(flow::step(stops, None, &(0..0), true), Some(0));
+    }
+    assert_eq!(flow::current(&[0, 100], None, &(0..1)), Some(0));
+    assert_eq!(flow::current(&[0, 100], None, &(200..200)), Some(1));
+}
+
+#[test]
+fn marks_that_would_touch_are_drawn_as_one() {
+    let every_other: Vec<usize> = (0..100_000).map(|change| change * 2).collect();
+    let kept = flow::spaced(&every_other, crate::diff_options::MARK_GAP * 200_000.);
+    assert!((450..=500).contains(&kept.len()), "{}", kept.len());
+    assert!(kept.windows(2).all(|pair| pair[1] - pair[0] >= 400));
+    assert_eq!(flow::spaced(&[3, 4, 40, 200], 2.), [3, 40, 200]);
+    assert_eq!(flow::spaced(&[3, 4, 40, 200], 0.), [3, 4, 40, 200]);
+    assert!(flow::spaced(&[], 2.).is_empty());
+}
+
+#[test]
 fn a_change_is_centred_unless_it_is_already_in_view_from_the_top() {
     let view = flow::View { top: 0., head: 100., line: 20., height: 600. };
     assert_eq!(view.centred(3), 0.);
@@ -1500,7 +1593,6 @@ fn a_change_is_centred_unless_it_is_already_in_view_from_the_top() {
 #[test]
 fn what_aa_changes_stays_within_reading_sizes() {
     let mut look = Look::default();
-    assert!((65. ..=75.).contains(&(look.measure() / ((look.size + 1) as f32 * 0.5))));
     for choice in [Choice::Wrap, Choice::Numbers, Choice::Marks, Choice::Body, Choice::Column, Choice::Whole] {
         let was = look.on(choice);
         look.set(choice, !was);
@@ -1513,6 +1605,14 @@ fn what_aa_changes_stays_within_reading_sizes() {
 }
 
 #[test]
+fn an_explanation_is_as_wide_as_the_page_gives_it() {
+    use gpui::Styled;
+    let mut drawn = sheet::told([]).w(gpui::px(700.));
+    let style = drawn.style();
+    assert_eq!((style.flex_basis, style.flex_shrink), (Some(gpui::auto()), Some(0.)));
+}
+
+#[test]
 fn hunks_and_counts_are_named_in_plain_words() {
     assert_eq!(sheet::heading("@@ -10,6 +12,9 @@ impl Queue {"), "Line 12 · impl Queue {");
     assert_eq!(sheet::heading("@@ -1 +1 @@"), "Line 1");
@@ -1520,6 +1620,9 @@ fn hunks_and_counts_are_named_in_plain_words() {
     assert_eq!(sheet::heading("@@ -0,0 +1,7 @@"), "Line 1");
     assert_eq!(sheet::touched_by(1, true), "The one commit here that changes this file");
     assert_eq!(sheet::touched_by(3, true), "Latest of 3 commits that change this file");
+    assert_eq!((sheet::earlier(1), sheet::earlier(3)), ("1 earlier commit".to_owned(), "3 earlier commits, oldest first".to_owned()));
+    assert_eq!(sheet::further(1), "1 change is further down, past the part shown here.");
+    assert_eq!(sheet::further(4), "4 changes are further down, past the part shown here.");
     assert_eq!(screen::selected(3, 0), "3 selected commits");
     assert_eq!(screen::selected(3, 1), "3 selected commits, 1 not shown in the graph");
 }

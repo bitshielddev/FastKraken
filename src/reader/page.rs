@@ -32,6 +32,7 @@ pub(crate) struct Sheet {
     pub(crate) doc: DiffDoc,
     pub(crate) said: Option<String>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) partial: bool,
     pub(crate) image: Option<image_diff::Request>,
 }
 
@@ -54,6 +55,7 @@ pub(crate) struct Page {
     pub(crate) diff: Result<Sheet, Problem>,
     pub(crate) picture: Option<image_diff::Request>,
     pub(crate) changes: Vec<Place>,
+    pub(crate) beyond: usize,
     pub(crate) latest: Option<(String, Message)>,
 }
 
@@ -74,7 +76,9 @@ impl Page {
             picture = drawn;
             compared(doc, file, image, kind)
         });
-        Self { change: change.clone(), file: file.clone(), whole, kind, text, diff, picture, changes, latest: None }
+        let past = |text: &Sheet| changes.iter().filter(|change| places::beyond(&text.doc, **change)).count();
+        let beyond = text.as_ref().map_or(0, past);
+        Self { change: change.clone(), file: file.clone(), whole, kind, text, diff, picture, changes, beyond, latest: None }
     }
 
     pub(crate) fn sheet(&self, view: View) -> Result<&Sheet, &Problem> {
@@ -82,6 +86,10 @@ impl Page {
             View::Diff => self.diff.as_ref(),
             View::File | View::Picture => self.text.as_ref(),
         }
+    }
+
+    pub(crate) fn hidden(&self, view: View) -> usize {
+        if view == View::File { self.beyond } else { 0 }
     }
 
     pub(crate) fn shown(&self, wanted: View) -> View {
@@ -140,7 +148,8 @@ fn document(local: &Local, change: &Change, file: &ChangedFile, whole: bool) -> 
 
 fn compared(doc: DiffDoc, file: &ChangedFile, image: Option<image_diff::Request>, kind: Option<&str>) -> Sheet {
     let mut warnings = Vec::new();
-    if doc.state == PatchState::Truncated {
+    let partial = doc.state == PatchState::Truncated;
+    if partial {
         warnings.push(diff_doc::truncated_text(false).to_owned());
     }
     if doc.shortened {
@@ -156,7 +165,7 @@ fn compared(doc: DiffDoc, file: &ChangedFile, image: Option<image_diff::Request>
             None => "No text changes to show.".to_owned(),
         });
     }
-    Sheet { doc, said, warnings, image }
+    Sheet { doc, said, warnings, partial, image }
 }
 
 fn mode_note(diff: &DiffDoc) -> Option<String> {
@@ -241,7 +250,8 @@ fn result(
         warnings.push("This file is deleted. Here it is as it was before.".to_owned());
     }
     warnings.extend(diff.and_then(mode_note));
-    if doc.file.as_ref().is_some_and(|shown| shown.cut) {
+    let partial = !matches!(doc.state, PatchState::Binary { .. }) && doc.file.as_ref().is_some_and(|shown| shown.cut);
+    if partial {
         warnings.push(file_view::CUT.to_owned());
     }
     if doc.shortened {
@@ -258,5 +268,5 @@ fn result(
         PatchState::Empty(_) => Some(if before { diff_doc::EMPTY_DELETED } else { diff_doc::EMPTY_FILE }.to_owned()),
         _ => None,
     };
-    Ok(Sheet { doc, said, warnings, image })
+    Ok(Sheet { doc, said, warnings, partial, image })
 }

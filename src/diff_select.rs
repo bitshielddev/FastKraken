@@ -679,6 +679,10 @@ fn piece(ui: &Ui, column: Column, row: usize, part: usize) -> Range<usize> {
     }
 }
 
+fn hang(ui: &Ui, column: Column, row: usize, part: usize) -> Pixels {
+    if column == Column::Reader { crate::reader::hang(ui, row, part) } else { Pixels::ZERO }
+}
+
 pub(crate) fn origin(ui: &Ui, column: Column) -> Pixels {
     ui.text.origins.get()[column.index()]
 }
@@ -690,7 +694,7 @@ pub(crate) fn hit(ui: &Ui, window: &Window, row: usize, part: usize, column: Col
     if shown.is_empty() {
         return boundary(code, piece.start);
     }
-    let x = x - origin(ui, column);
+    let x = x - origin(ui, column) - hang(ui, column, row, part);
     let face = if column == Column::Reader { crate::reader::face(ui) } else { ui.diff_text.face.clone() };
     let drawn = crate::diff_text::expanded(shown, face.tab);
     let shaped = view::diff_shaped(window, &face, &drawn);
@@ -703,12 +707,12 @@ pub(crate) fn hit(ui: &Ui, window: &Window, row: usize, part: usize, column: Col
 }
 
 pub(crate) fn cell<T: Desk>(ui: &Ui, row: usize, part: usize, column: Column, code: Div, cx: &Context<T>) -> Div {
-    let origins = ui.text.origins.clone();
+    let (origins, hang) = (ui.text.origins.clone(), hang(ui, column, row, part));
     code.cursor(CursorStyle::IBeam)
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(text) = bounds.first() {
                 let mut all = origins.get();
-                all[column.index()] = text.left();
+                all[column.index()] = text.left() - hang;
                 origins.set(all);
             }
         })

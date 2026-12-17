@@ -340,6 +340,10 @@ impl Atlas {
         run(self.command()?.args(args), &[])
     }
 
+    pub(crate) fn import(&self, stream: &[u8]) -> Result<()> {
+        run(self.command()?.args(["fast-import", "--quiet"]), stream).map(drop)
+    }
+
     pub(crate) fn branch(&self, name: &str, oid: &str) -> Result<()> {
         self.git(&["update-ref", &format!("refs/heads/{name}"), oid]).map(drop)
     }

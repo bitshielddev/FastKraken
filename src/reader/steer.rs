@@ -14,17 +14,26 @@ use crate::{
     view::{self, Ui},
 };
 use gpui::{Pixels, ScrollHandle, Window, point};
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::Cell,
+    ops::Range,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub(super) const COLUMN: f32 = 280.;
 pub(super) const SIDE: f32 = 28.;
 pub(super) const BAR: f32 = 44.;
+pub(super) const ABOUT: f32 = 24.;
+pub(super) const END: f32 = 96.;
+pub(super) const REST: f32 = 84.;
 const ROOM: f32 = 960.;
 const CELLS: f32 = 100.;
 const WIDEST: f32 = 160.;
 const MARGIN: f32 = 16.;
 const NUMBER: f32 = 14.;
 const STEP: f32 = 3.;
+static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Landing {
@@ -32,8 +41,11 @@ pub(super) enum Landing {
     First,
     Change(usize),
     Place { place: Place, y: f32 },
-    At(f32),
+    Row { row: usize, at: usize },
+    Back { top: f32, spot: Option<Spot> },
 }
+
+pub(super) type Spot = (Place, f32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Frame {
@@ -64,6 +76,7 @@ impl Frame {
 struct Laid {
     serial: u64,
     view: View,
+    written: bool,
     cells: Option<usize>,
     tab: usize,
     line: f32,
@@ -97,14 +110,14 @@ pub(super) struct Reading {
 
 impl Reading {
     pub(super) fn renew(&mut self, landing: Landing) {
-        self.serial += 1;
+        self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.jumped = None;
         self.crossed = None;
         self.pan = ScrollHandle::new();
         self.aim(landing);
     }
 
-    fn aim(&mut self, landing: Landing) {
+    pub(super) fn aim(&mut self, landing: Landing) {
         self.steered.set(false);
         self.drawn = false;
         self.landing = Some(landing);
@@ -135,7 +148,11 @@ impl Reading {
         let placed = |visual: Option<usize>, y: f32| visual.map_or(0., |visual| sight.placed(visual, y));
         match landing {
             Landing::Top => 0.,
-            Landing::At(top) => top,
+            Landing::Back { top, .. } => top,
+            Landing::Row { row, at } => {
+                self.jumped = None;
+                self.flow.visual(row, at).map_or(0., |visual| sight.centred(visual))
+            }
             Landing::First => {
                 self.jumped = (!self.stops.is_empty()).then_some(0);
                 self.stops.first().map_or(0., |&stop| sight.centred(stop))
@@ -160,6 +177,21 @@ fn doc(page: &Page, view: View) -> Option<&DiffDoc> {
 impl Open {
     pub(super) fn lines(&self) -> Option<&DiffDoc> {
         doc(self.page.as_ref()?, self.shown())
+    }
+
+    pub(super) fn partial(&self) -> bool {
+        self.lines().is_some() && self.page.as_ref().and_then(|page| page.sheet(self.shown()).ok()).is_some_and(|sheet| sheet.partial)
+    }
+
+    pub(super) fn marked(&self, look: &Look) -> Vec<f32> {
+        if !look.marks && self.shown() == View::File {
+            return Vec::new();
+        }
+        let sight = self.text.sight;
+        let rest = if self.partial() { REST } else { 0. };
+        let whole = (sight.head + self.text.flow.rows() as f32 * sight.line + f32::from(px(END + rest))).max(1.);
+        let gap = crate::diff_options::MARK_GAP * whole / sight.line.max(1.);
+        flow::spaced(&self.text.stops, gap).into_iter().map(|stop| (sight.head + stop as f32 * sight.line) / whole).collect()
     }
 }
 
@@ -192,7 +224,7 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     let height = if drawn > 0. { drawn } else { f32::from(size.height - px(crate::theme::TOOLBAR * 2.)) };
     let head = text.head.get();
     let mut top = text.top();
-    let laid = Laid { serial: text.serial, view: shown, cells: text.frame.cells, tab: face.tab, line };
+    let laid = Laid { serial: text.serial, view: shown, written: doc.is_some(), cells: text.frame.cells, tab: face.tab, line };
     let reading = top > before.head && before.line > 0.;
     let stuck = before.line > 0. && top > before.head - f32::from(px(BAR));
     let mut anchor = None;
@@ -229,7 +261,10 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
         let landed = top;
         top = text.land(doc, landing);
         text.set_top(top);
-        if text.drawn && head == before.head && height == before.height && page.is_some() {
+        if page.is_none() {
+            text.landing = None;
+            text.jumped = None;
+        } else if text.drawn && head == before.head && height == before.height {
             text.landing = None;
             if let Some(crossed) = text.crossed.as_mut().filter(|crossed| crossed.landed.is_nan()) {
                 crossed.landed = landed;
@@ -240,10 +275,18 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     text.sight.top = top;
 }
 
-pub(super) fn spot(reader: &State) -> Option<(Place, f32)> {
+pub(super) fn spot(reader: &State) -> Option<Spot> {
     let open = reader.open.as_ref()?;
     let (text, doc) = (&open.text, open.lines()?);
-    if text.top() <= 0. && text.jumped.is_none() {
+    match text.landing {
+        Some(Landing::Place { place, y }) => return Some((place, y)),
+        Some(Landing::Back { spot, .. }) => return spot,
+        Some(Landing::Row { row, .. }) => return Some((places::place_of(doc, row)?, text.sight.height / 2.)),
+        Some(Landing::Top) => return None,
+        Some(Landing::First | Landing::Change(_)) | None => {}
+    }
+    let current = text.laid.is_some_and(|laid| laid.serial == text.serial && laid.view == open.shown());
+    if !current || (text.top() <= 0. && text.jumped.is_none()) {
         return None;
     }
     let sight = flow::View { top: text.top(), ..text.sight };
@@ -256,9 +299,11 @@ pub(super) fn spot(reader: &State) -> Option<(Place, f32)> {
 }
 
 pub(super) fn kept(reader: &State) -> Landing {
-    match spot(reader) {
-        Some((place, y)) => Landing::Place { place, y },
-        None => Landing::Top,
+    let Some(text) = reader.open.as_ref().map(|open| &open.text) else { return Landing::Top };
+    match (text.landing, spot(reader)) {
+        (Some(landing), _) => landing,
+        (None, Some((place, y))) => Landing::Place { place, y },
+        (None, None) => Landing::Back { top: text.top(), spot: None },
     }
 }
 
@@ -273,13 +318,21 @@ pub(super) fn cross(ui: &mut Ui, view: View) {
     let text = &mut open.text;
     let top = text.top();
     text.pan = ScrollHandle::new();
-    let back = text.crossed.filter(|crossed| crossed.from == view && (crossed.landed - top).abs() < 1.);
-    text.aim(match (back, spot) {
-        (Some(crossed), _) => Landing::At(crossed.top),
-        (None, Some((place, y))) => Landing::Place { place, y },
-        (None, None) => Landing::Top,
+    let leaving = match text.landing {
+        None => Some(top),
+        Some(Landing::Back { top, .. }) => Some(top),
+        Some(_) => None,
+    };
+    let back = text.crossed.filter(|crossed| {
+        crossed.from == view && if text.landing.is_some() { crossed.landed.is_nan() } else { (crossed.landed - top).abs() < 1. }
     });
-    text.crossed = Some(Crossing { from, top, landed: f32::NAN });
+    text.aim(match (text.landing, back, spot) {
+        (Some(landing @ (Landing::First | Landing::Change(_))), ..) => landing,
+        (_, Some(crossed), _) => Landing::Back { top: crossed.top, spot },
+        (_, _, Some((place, y))) => Landing::Place { place, y },
+        (_, _, None) => Landing::Top,
+    });
+    text.crossed = leaving.map(|top| Crossing { from, top, landed: f32::NAN });
 }
 
 pub(crate) fn change_offered(ui: &Ui, forward: bool) -> Availability {
@@ -296,6 +349,9 @@ pub(crate) fn change_offered(ui: &Ui, forward: bool) -> Availability {
 pub(crate) fn step_change(ui: &mut Ui, forward: bool) {
     let Some(open) = ui.reader.open.as_mut() else { return };
     if let Some(index) = open.text.step(forward) {
+        if open.text.landing.is_some() {
+            open.text.crossed = None;
+        }
         open.text.aim(Landing::Change(index));
     }
 }
@@ -307,7 +363,7 @@ pub(super) fn scroll(open: &mut Open, action: Key) {
     let most = f32::from(text.scroll.max_offset().height);
     let wanted = match action {
         Key::Step(by) => top + by as f32 * STEP * sight.line,
-        Key::Page(by) => top + by as f32 * (sight.height - sight.line * 3.).max(sight.line),
+        Key::Page(by) => top + by as f32 * (sight.height - f32::from(px(BAR + ABOUT)) - sight.line).max(sight.line),
         Key::Home | Key::First => 0.,
         _ => most,
     };
@@ -341,6 +397,42 @@ pub(crate) fn piece(ui: &Ui, row: usize, part: usize) -> Range<usize> {
     match ui.reader.open.as_ref().and_then(|open| Some((open, open.lines()?))) {
         Some((open, doc)) => open.text.flow.piece(doc, row, part),
         None => 0..0,
+    }
+}
+
+pub(crate) fn hang(ui: &Ui, row: usize, part: usize) -> Pixels {
+    ui.reader.open.as_ref().map_or(Pixels::ZERO, |open| px(open.text.flow.hang(row, part) as f32 * open.text.frame.cell))
+}
+
+pub(crate) fn in_view(ui: &Ui, row: usize, at: usize) -> bool {
+    let Some(text) = ui.reader.open.as_ref().map(|open| &open.text) else { return false };
+    let sight = flow::View { top: text.top(), ..text.sight };
+    let y = text.flow.visual(row, at).map(|visual| sight.y(visual));
+    y.is_some_and(|y| y >= f32::from(px(BAR + ABOUT)) && y + sight.line <= sight.height)
+}
+
+pub(crate) fn from_view(ui: &Ui, row: usize, at: usize) -> bool {
+    let Some(text) = ui.reader.open.as_ref().map(|open| &open.text) else { return false };
+    text.flow.visual(row, at).is_some_and(|visual| visual >= text.seen().start)
+}
+
+pub(crate) fn reveal(ui: &mut Ui, row: usize, range: Range<usize>) {
+    let within = in_view(ui, row, range.start);
+    let tab = face(ui).tab.max(1);
+    let Some(open) = ui.reader.open.as_mut() else { return };
+    if !within || open.text.landing.is_some() {
+        open.text.aim(Landing::Row { row, at: range.start });
+    }
+    if open.text.frame.cells.is_some() {
+        return;
+    }
+    let Some(code) = open.lines().and_then(|doc| Some(doc.code(doc.lines.get(row)?))) else { return };
+    let across = |offset: usize| open.text.frame.cell * view::diff_cells(code.get(..offset).unwrap_or(code), tab) as f32;
+    let (pan, offset) = (&open.text.pan, open.text.pan.offset());
+    let width = unzoomed(pan.bounds().size.width);
+    let wanted = crate::find::across(-unzoomed(offset.x), width, across(range.start), across(range.end));
+    if let Some(wanted) = wanted.filter(|_| width > 0.) {
+        pan.set_offset(point(px(-wanted), offset.y));
     }
 }
 

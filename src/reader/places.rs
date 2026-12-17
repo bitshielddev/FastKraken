@@ -69,7 +69,15 @@ pub(crate) fn changes(doc: &DiffDoc) -> Vec<Place> {
     found
 }
 
+pub(crate) fn beyond(doc: &DiffDoc, place: Place) -> bool {
+    let line = if place.side == Side::Old && version(doc) != Some(Version::Before) { place.beside } else { place.line };
+    doc.file.as_ref().is_some_and(|shown| shown.cut) && line as usize > doc.lines.len()
+}
+
 pub(crate) fn start_of(doc: &DiffDoc, change: Place) -> Option<usize> {
+    if beyond(doc, change) {
+        return None;
+    }
     let row = row_of(doc, change)?;
     if doc.file.is_some() {
         return Some(row);

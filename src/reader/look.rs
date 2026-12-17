@@ -73,7 +73,7 @@ impl Look {
         crate::view::commit_input::Look { size, line: (size * 1.6).round(), weight: gpui::FontWeight::NORMAL, secondary: false }
     }
 
-    pub(super) fn measure(&self) -> f32 {
-        ((self.size as f32 + 1.) * 36.).round()
+    pub(crate) fn measure(&self) -> f32 {
+        ((self.size as f32 + 1.) * 33.).round()
     }
 }

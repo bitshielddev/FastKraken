@@ -10,7 +10,7 @@ use crate::{
 use gpui::{Context, Pixels, ScrollStrategy, Window};
 
 const RUN_LEAD: usize = 3;
-const MARK_GAP: f32 = 0.002;
+pub(crate) const MARK_GAP: f32 = 0.002;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {

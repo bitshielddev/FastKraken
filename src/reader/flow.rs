@@ -2,27 +2,44 @@ use crate::{diff_doc::DiffDoc, view};
 use std::ops::Range;
 
 const MARGIN_ROWS: usize = 4;
+const HANG: usize = 2;
 
 #[derive(Debug, Default)]
 pub(super) struct Flow {
     breaks: Vec<Vec<usize>>,
+    hangs: Vec<usize>,
     first: Vec<usize>,
     rows: usize,
 }
 
+fn hung(code: &str, cells: usize, tab: usize) -> (Vec<usize>, usize) {
+    let cuts = view::diff_breaks(code, cells, tab);
+    let Some(&first) = cuts.first() else { return (cuts, 0) };
+    let indent = code.len() - code.trim_start().len();
+    let hang = (view::diff_cells(&code[..indent], tab) + HANG).min(cells / 2);
+    let rest = view::diff_breaks(&code[first..], cells - hang, tab);
+    (std::iter::once(first).chain(rest.into_iter().map(|cut| first + cut)).collect(), hang)
+}
+
 impl Flow {
     pub(super) fn new(doc: &DiffDoc, cells: Option<usize>, tab: usize) -> Self {
-        let mut flow = Self { breaks: Vec::with_capacity(doc.lines.len()), first: Vec::with_capacity(doc.lines.len()), rows: 0 };
+        let count = doc.lines.len();
+        let mut flow = Self { breaks: Vec::with_capacity(count), hangs: Vec::with_capacity(count), first: Vec::with_capacity(count), rows: 0 };
         for line in &doc.lines {
-            let cuts = match cells {
-                Some(cells) if line.kind.is_code() => view::diff_breaks(doc.code(line), cells, tab),
-                _ => Vec::new(),
+            let (cuts, hang) = match cells {
+                Some(cells) if line.kind.is_code() => hung(doc.code(line), cells, tab),
+                _ => (Vec::new(), 0),
             };
             flow.first.push(flow.rows);
             flow.rows += cuts.len() + 1;
             flow.breaks.push(cuts);
+            flow.hangs.push(hang);
         }
         flow
+    }
+
+    pub(super) fn hang(&self, row: usize, part: usize) -> usize {
+        if part == 0 { 0 } else { self.hangs.get(row).copied().unwrap_or(0) }
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -88,7 +105,20 @@ impl View {
     }
 }
 
+pub(super) fn spaced(stops: &[usize], gap: f32) -> Vec<usize> {
+    let mut kept = Vec::new();
+    let mut next = 0;
+    while let Some(&stop) = stops.get(next) {
+        kept.push(stop);
+        next += stops[next..].partition_point(|&later| ((later - stop) as f32) < gap).max(1);
+    }
+    kept
+}
+
 pub(super) fn current(stops: &[usize], jumped: Option<usize>, seen: &Range<usize>) -> Option<usize> {
+    if seen.end == 0 {
+        return None;
+    }
     if let Some(jumped) = jumped.filter(|&jumped| stops.get(jumped).is_some_and(|stop| seen.contains(stop))) {
         return Some(jumped);
     }

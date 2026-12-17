@@ -1,16 +1,19 @@
 use super::{
     Action, Choice, Empty,
     flow::Flow,
+    look::Look,
     page::{Page, View},
     screen::{ALL, centred, sentence},
     state::{At, Open, subject},
-    steer::{BAR, SIDE},
+    steer::{ABOUT, BAR, END, REST, SIDE},
 };
 use crate::{
     diff_doc::{DiffDoc, Kind, Line},
     diff_select::{self, Column},
     diff_text::Face,
-    file_view, kit,
+    file_view,
+    find::{self, Pane, Surface},
+    kit,
     notice::{commits, short},
     scrollbar::Mark,
     theme::*,
@@ -23,7 +26,6 @@ use std::{ops::Range, time::Duration};
 const SPARE: usize = 12;
 const LISTED: usize = 8;
 const WAIT: Duration = Duration::from_millis(600);
-const END: f32 = 96.;
 const PICTURE: f32 = 420.;
 
 fn remark(text: String) -> Div {
@@ -63,6 +65,66 @@ pub(super) fn touched_by(count: usize, latest: bool) -> String {
         (1, _) => "The one commit here that changes this file".to_owned(),
         (count, true) => format!("Latest of {count} commits that change this file"),
         (count, false) => format!("{count} commits here change this file, oldest first"),
+    }
+}
+
+pub(super) fn earlier(count: usize) -> String {
+    if count == 1 { "1 earlier commit".to_owned() } else { format!("{count} earlier commits, oldest first") }
+}
+
+pub(super) fn further(count: usize) -> String {
+    match count {
+        1 => "1 change is further down, past the part shown here.".to_owned(),
+        _ => format!("{count} changes are further down, past the part shown here."),
+    }
+}
+
+impl Open {
+    pub(super) fn about(&self) -> String {
+        let said = |oid: &str, words: &str| [short(oid), subject(words)].join(" ");
+        match &self.at {
+            At::Together => match self.page.as_ref().and_then(|page| page.latest.as_ref()) {
+                Some((oid, message)) => format!("{ALL} · latest {}", said(oid, &message.subject)),
+                None => ALL.to_owned(),
+            },
+            At::Commit(oid) => {
+                let listed = self.resolved.as_ref().map_or(&[][..], |found| found.commits.as_slice());
+                let at = listed.iter().position(|commit| commit == oid).filter(|_| listed.len() > 1);
+                let row = self.commit.as_ref().or_else(|| self.rows.iter().find(|row| row.oid == *oid));
+                let parts = [
+                    Some(format!("Commit {}", short(oid))),
+                    at.map(|at| format!("{} of {}", at + 1, listed.len())),
+                    row.map(|row| subject(&row.subject).to_owned()),
+                ];
+                parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            }
+        }
+    }
+
+    pub(super) fn hidden(&self) -> usize {
+        self.page.as_ref().map_or(0, |page| page.hidden(self.shown()))
+    }
+
+    pub(super) fn counted(&self) -> String {
+        let (count, hidden) = (self.text.stops.len(), self.hidden());
+        let here = match (count, self.text.change()) {
+            (0, _) if hidden > 0 => "No changes in this part".to_owned(),
+            (0, _) => "No changes marked".to_owned(),
+            (count, Some(at)) => format!("Change {} of {count}", at + 1),
+            (1, None) => "1 change".to_owned(),
+            (count, None) => format!("{count} changes"),
+        };
+        if hidden > 0 && count > 0 { format!("{here}, {hidden} further down") } else { here }
+    }
+}
+
+impl super::State {
+    pub(crate) fn about(&self) -> Option<String> {
+        self.open.as_ref().map(Open::about)
+    }
+
+    pub(crate) fn counted(&self) -> Option<String> {
+        self.open.as_ref().map(Open::counted)
     }
 }
 
@@ -135,8 +197,11 @@ fn revisions<T: Desk>(open: &Open, cx: &mut Context<T>) -> Option<Div> {
     if touches.len() < 2 {
         return None;
     }
-    let more = touches.len().saturating_sub(LISTED);
-    let rows = touches.iter().enumerate().skip(more).map(|(index, touch)| {
+    let introduced = open.at == At::Together && open.page.as_ref().is_some_and(|page| page.latest.is_some());
+    let listed = touches.len() - usize::from(introduced);
+    let more = listed.saturating_sub(LISTED);
+    let heading = if introduced { earlier(listed) } else { touched_by(listed, false) };
+    let rows = touches[..listed].iter().enumerate().skip(more).map(|(index, touch)| {
         let named = open.rows.iter().find(|row| row.oid == touch.oid).map_or("Not listed yet", |row| subject(&row.subject)).to_owned();
         let here = open.at == At::Commit(touch.oid.clone());
         let clipped = kit::Clipped::default();
@@ -161,7 +226,7 @@ fn revisions<T: Desk>(open: &Open, cx: &mut Context<T>) -> Option<Div> {
             .flex_col()
             .max_w(px(620.))
             .ml(px(-8.))
-            .child(div().px(px(8.)).pb(px(4.)).child(kit::label(touched_by(touches.len(), false))))
+            .child(div().px(px(8.)).pb(px(4.)).child(kit::label(heading)))
             .when(more > 0, |d| d.child(div().px(px(8.)).child(kit::muted(format!("{} before these, in the list of commits", commits(more))))))
             .children(rows),
     )
@@ -181,44 +246,87 @@ fn switch<T: Desk>(open: &Open, page: &Page, stuck: bool, cx: &mut Context<T>) -
         .child(segment("reader-diff", "Diff", View::Diff, "Only what changed, old beside new (V)", cx))
 }
 
-fn bar<T: Desk>(open: &Open, stuck: bool, cx: &mut Context<T>) -> Option<Stateful<Div>> {
+fn about<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> Div {
+    let id = |name: &'static str| (name, usize::from(stuck));
+    let (words, clipped) = (open.about(), kit::Clipped::default());
+    let tip = if quiet { "Leave Focus and go to the message" } else { "Go to the message" };
+    let tip = move |whole: String| format!("{whole}\n{tip}");
+    div()
+        .h(px(ABOUT))
+        .flex_shrink_0()
+        .flex()
+        .items_start()
+        .gap_3()
+        .pl(px(open.text.frame.gutter))
+        .child(
+            kit::pressable(
+                div()
+                    .id(id("reader-about"))
+                    .min_w_0()
+                    .flex()
+                    .cursor_pointer()
+                    .rounded(px(RADIUS_CHIP))
+                    .focusable()
+                    .focus(kit::ring_clear)
+                    .child(kit::fit(words.clone()).size(TEXT_SMALL).color(palette().text_2).clipped(&clipped))
+                    .tooltip(kit::tip(tip(words))),
+                view::Action::Reader(Action::Message),
+                cx,
+            ),
+        )
+        .when(open.at != At::Together && open.together(), |d| {
+            let all = view::Action::Reader(Action::Together);
+            d.child(kit::link(id("reader-about-all"), format!("Back to {}", ALL.to_lowercase()), all, cx).min_h_0())
+        })
+}
+
+fn bar<T: Desk>(open: &Open, stuck: bool, quiet: bool, cx: &mut Context<T>) -> Option<Stateful<Div>> {
     let index = open.file_index()?;
     let file = open.files().get(index)?;
     let path = file.path.to_string_lossy().into_owned();
     let clipped = kit::Clipped::default();
+    let told = (stuck || quiet).then(|| about(open, stuck, quiet, cx));
+    let named = div()
+        .h(px(BAR))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().w(px(open.text.frame.gutter - 8.)).flex().flex_shrink_0().justify_end().pr(px(2.)).child(kit::badge(file.status)))
+        .child(
+            div()
+                .id(("reader-path", usize::from(stuck)))
+                .min_w_0()
+                .flex()
+                .child(kit::fit(path.clone()).size(13.5).weight(FontWeight::SEMIBOLD).cut(kit::Cut::Start).clipped(&clipped))
+                .tooltip(kit::tip_when_clipped(path, &clipped)),
+        )
+        .when_some(file.from.as_ref(), |d, from| {
+            d.child(kit::muted(kit::moved(file.status)).flex_shrink_0().whitespace_nowrap())
+                .child(kit::fit(from.to_string_lossy().into_owned()).size(TEXT_SMALL).color(palette().text_3).cut(kit::Cut::Start))
+        })
+        .when(file.from.is_none() && matches!(file.status, "Added" | "Deleted" | "Type changed"), |d| {
+            d.child(kit::muted(match file.status {
+                "Added" => "New file",
+                "Deleted" => "Deleted",
+                _ => "Changed kind",
+            }))
+        })
+        .children(open.page.as_ref().and_then(|page| page.kind).map(|kind| kit::chip(kit::Chip::Plain, kind)))
+        .when(open.partial(), |d| d.child(kit::chip(kit::Chip::Plain, "First 1 MiB only")))
+        .child(kit::grow())
+        .children(open.page.as_ref().map(|page| switch(open, page, stuck, cx)));
     Some(
         div()
             .id(("reader-bar", usize::from(stuck)))
-            .h(px(BAR))
             .flex_shrink_0()
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
             .bg(rgb(palette().canvas))
             .border_b_1()
             .border_color(rgb(palette().line))
-            .child(div().w(px(open.text.frame.gutter - 8.)).flex().flex_shrink_0().justify_end().pr(px(2.)).child(kit::badge(file.status)))
-            .child(
-                div()
-                    .id(("reader-path", usize::from(stuck)))
-                    .min_w_0()
-                    .flex()
-                    .child(kit::fit(path.clone()).size(13.5).weight(FontWeight::SEMIBOLD).cut(kit::Cut::Start).clipped(&clipped))
-                    .tooltip(kit::tip_when_clipped(path, &clipped)),
-            )
-            .when_some(file.from.as_ref(), |d, from| {
-                d.child(kit::fit(kit::moved_from(file.status, from)).size(TEXT_SMALL).color(palette().text_3).cut(kit::Cut::Start))
-            })
-            .when(file.from.is_none() && matches!(file.status, "Added" | "Deleted" | "Type changed"), |d| {
-                d.child(kit::muted(match file.status {
-                    "Added" => "New file",
-                    "Deleted" => "Deleted",
-                    _ => "Changed kind",
-                }))
-            })
-            .children(open.page.as_ref().and_then(|page| page.kind).map(|kind| kit::chip(kit::Chip::Plain, kind)))
-            .child(kit::grow())
-            .children(open.page.as_ref().map(|page| switch(open, page, stuck, cx))),
+            .child(named)
+            .children(told),
     )
 }
 
@@ -228,6 +336,7 @@ pub(super) struct Drawn<'a> {
     pub(super) flow: &'a Flow,
     pub(super) marks: bool,
     pub(super) number: f32,
+    pub(super) cell: f32,
 }
 
 fn ground(drawn: &Drawn, line: &Line) -> Option<u32> {
@@ -283,10 +392,12 @@ fn written<T: Desk>(ui: &Ui, drawn: &Drawn, row: usize, part: usize, cx: &Contex
         Kind::Context | Kind::Added | Kind::Deleted => {
             let chosen: Vec<Range<usize>> = diff_select::span(ui, row, Column::Reader).into_iter().collect();
             let changed = if line.kind == Kind::Added { palette().added_hi } else { palette().deleted_hi };
-            let marks = view::DiffMarks { chosen: &chosen, found: &[], focus: &[], words: &line.words, changed, syntax: &line.syntax };
+            let (found, focus) = find::marks_on(ui, Surface::Reader, Pane::Diff, row);
+            let marks = view::DiffMarks { chosen: &chosen, found: &found, focus: &focus, words: &line.words, changed, syntax: &line.syntax };
             let piece = drawn.flow.piece(doc, row, part);
             let text = doc.code(line).get(piece.clone()).unwrap_or_default();
-            let code = view::diff_drawn(face, text, view::diff_clipped(marks.runs(), &piece));
+            let hang = drawn.flow.hang(row, part) as f32 * drawn.cell;
+            let code = view::diff_drawn(face, text, view::diff_clipped(marks.runs(), &piece)).when(hang > 0., |d| d.pl(px(hang)));
             shell.child(diff_select::cell(ui, row, part, Column::Reader, code, cx))
         }
     })
@@ -294,7 +405,7 @@ fn written<T: Desk>(ui: &Ui, drawn: &Drawn, row: usize, part: usize, cx: &Contex
 
 fn code<T: Desk>(ui: &Ui, open: &Open, doc: &DiffDoc, cx: &mut Context<T>) -> Div {
     let text = &open.text;
-    let drawn = Drawn { face: super::face(ui), doc, flow: &text.flow, marks: ui.reader.look.marks, number: text.frame.number };
+    let drawn = Drawn { face: super::face(ui), doc, flow: &text.flow, marks: ui.reader.look.marks, number: text.frame.number, cell: text.frame.cell };
     let line = whole_px(drawn.face.line());
     let rows = text.flow.rows();
     let seen = text.seen();
@@ -328,8 +439,28 @@ fn code<T: Desk>(ui: &Ui, open: &Open, doc: &DiffDoc, cx: &mut Context<T>) -> Di
     )
 }
 
-fn told(children: impl IntoIterator<Item = AnyElement>) -> Div {
-    centred(children).min_h(px(260.)).flex_none()
+pub(super) fn told(children: impl IntoIterator<Item = AnyElement>) -> Div {
+    centred(children).min_h(px(260.)).flex_none().flex_basis(gpui::auto())
+}
+
+fn past<T: Desk>(count: usize, id: &'static str, cx: &Context<T>) -> Div {
+    let diff = kit::link(id, "Show the diff", view::Action::Reader(Action::Show(View::Diff)), cx);
+    div().pl(px(20.)).flex().items_center().gap_2().child(kit::muted(further(count))).child(diff)
+}
+
+fn rest<T: Desk>(open: &Open, cx: &Context<T>) -> Div {
+    let hidden = open.hidden();
+    let name = if open.shown() == View::Diff { "diff" } else { "file" };
+    div()
+        .h(px(REST))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .pl(px(open.text.frame.gutter))
+        .pt(px(14.))
+        .flex()
+        .flex_col()
+        .child(remark(format!("The {name} goes on from here. Only its first 1 MiB is shown.")))
+        .when(hidden > 0, |d| d.child(past(hidden, "reader-rest-diff", cx)))
 }
 
 fn waiting() -> AnyElement {
@@ -395,7 +526,8 @@ fn body<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
         return told([waiting()]);
     };
     if let Some(doc) = open.lines() {
-        return code(ui, open, doc, cx);
+        let text = code(ui, open, doc, cx);
+        return div().flex().flex_col().child(text.flex_shrink_0()).when(open.partial(), |d| d.child(rest(open, cx)));
     }
     let held = ui.images.reader.as_ref().filter(|held| page.image(open.shown()) == Some(&held.request));
     if page.image(open.shown()).is_some() {
@@ -405,11 +537,8 @@ fn body<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Div {
     told([sentence(said.unwrap_or_default())])
 }
 
-fn marks(open: &Open) -> Vec<Mark> {
-    let text = &open.text;
-    let whole = text.sight.head + text.flow.rows() as f32 * text.sight.line + f32::from(px(END));
-    let at = |stop: &usize| (text.sight.head + *stop as f32 * text.sight.line) / whole.max(1.);
-    text.stops.iter().map(|stop| Mark { at: at(stop), color: palette().modified }).collect()
+fn marks(open: &Open, look: &Look) -> Vec<Mark> {
+    open.marked(look).into_iter().map(|at| Mark { at, color: palette().modified }).collect()
 }
 
 pub(super) fn render<T: Desk>(app: &T, open: &Open, cx: &mut Context<T>) -> Div {
@@ -431,13 +560,15 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, cx: &mut Context<T>) -> Div 
         .children(back.map(|back| lane(open, aside(back))))
         .children(introduction.map(|message| lane(open, aside(message.pb(px(18.))))))
         .children(revisions.map(|revisions| lane(open, aside(revisions.pb(px(18.))))))
-        .children(bar(open, false, cx).map(|bar| lane(open, div().child(bar))))
+        .children(bar(open, false, quiet, cx).map(|bar| lane(open, div().child(bar))))
         .children((!warnings.is_empty()).then(|| {
-            lane(open, aside(div().py(px(8.)).flex().flex_col().gap_1().children(warnings.into_iter().map(remark))))
+            let past = (open.hidden() > 0).then(|| past(open.hidden(), "reader-further-diff", cx));
+            let told = div().py(px(8.)).flex().flex_col().gap_1().children(warnings.into_iter().map(remark)).children(past);
+            lane(open, aside(told))
         }))
         .child(div().h(px(8.)));
-    let stuck = (text.sight.head > 0. && top > text.sight.head - f32::from(px(BAR)) && open.page.is_some())
-        .then(|| bar(open, true, cx))
+    let stuck = (text.sight.head > 0. && top > text.sight.head - f32::from(px(if quiet { BAR + ABOUT } else { BAR })) && open.page.is_some())
+        .then(|| bar(open, true, quiet, cx))
         .flatten();
     let (measured, pending, desk) = (text.head.clone(), text.landing.is_some(), cx.entity().downgrade());
     let (wheel, press) = (text.steered.clone(), text.steered.clone());
@@ -477,19 +608,14 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, cx: &mut Context<T>) -> Div 
                 ),
         )
         .children(stuck.map(|bar| div().absolute().top_0().left_0().right_0().block_mouse_except_scroll().px(px(SIDE)).bg(rgb(palette().canvas)).child(lane(open, div().child(bar)))))
-        .child(kit::scrollbar("reader-scrollbar", &text.scroll).marks(if ui.reader.look.marks { marks(open) } else { Vec::new() }))
+        .child(kit::scrollbar("reader-scrollbar", &text.scroll).marks(marks(open, &ui.reader.look)))
         .children(pan)
 }
 
 pub(super) fn foot<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
     let text = &open.text;
     let offer = |forward| text.step(forward).is_some();
-    let place = match (text.stops.len(), text.change()) {
-        (0, _) => "No changes marked".to_owned(),
-        (count, Some(at)) => format!("Change {} of {count}", at + 1),
-        (1, None) => "1 change".to_owned(),
-        (count, None) => format!("{count} changes"),
-    };
+    let place = open.counted();
     let (count, at) = (open.files().len(), open.file_index());
     let files = at.map_or_else(|| "No files".to_owned(), |at| format!("File {} of {count}", at + 1));
     let (forward, beyond) = (offer(true), open.beside(true).is_some());

@@ -1,5 +1,5 @@
 use super::{Local, Problem};
-use crate::repository::{ChangedFile, parse_changed_files, run_with_input, validate_oid};
+use crate::repository::{ChangedFile, RENAMED, parse_changed_files, run_with_input, validate_oid};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -12,6 +12,12 @@ const BATCH: usize = 200;
 pub(crate) struct Touch {
     pub(crate) oid: String,
     pub(crate) path: PathBuf,
+}
+
+struct Moved {
+    file: usize,
+    from: PathBuf,
+    at: usize,
 }
 
 struct Names(HashMap<PathBuf, Vec<usize>>);
@@ -36,20 +42,26 @@ impl Names {
         found
     }
 
-    fn moved(&mut self, from: &Path, to: &Path) {
-        for file in self.0.remove(from).unwrap_or_default() {
+    fn moved(&mut self, from: &Path, to: &Path, both: bool) -> Vec<usize> {
+        let files = if both { self.0.get(from).cloned() } else { self.0.remove(from) }.unwrap_or_default();
+        for &file in &files {
             self.add(to, file);
         }
+        files
     }
 }
 
+type Listed = (String, Vec<ChangedFile>);
+
 fn follow<'a>(
-    commits: impl Iterator<Item = &'a (String, Vec<ChangedFile>)>,
+    commits: impl Iterator<Item = (usize, &'a Listed)>,
     mut names: Names,
+    merged: impl Fn(usize) -> bool,
     until: Option<&HashSet<&Path>>,
     found: &mut [Vec<Touch>],
-) {
-    for (oid, changes) in commits {
+) -> Vec<Moved> {
+    let mut renamed = Vec::new();
+    for (at, (oid, changes)) in commits {
         for change in changes {
             for file in names.held(change) {
                 if found[file].last().is_none_or(|last| last.oid != *oid) {
@@ -58,17 +70,62 @@ fn follow<'a>(
             }
         }
         for change in changes {
-            let Some(from) = change.from.as_deref().filter(|_| change.status == crate::repository::RENAMED) else { continue };
+            let Some(from) = change.from.as_deref().filter(|_| change.status == RENAMED) else { continue };
             match until {
-                None => names.moved(&change.path, from),
+                None => {
+                    let files = names.moved(&change.path, from, merged(at));
+                    renamed.extend(files.into_iter().map(|file| Moved { file, from: from.to_path_buf(), at }));
+                }
                 Some(listed) if listed.contains(change.path.as_path()) => drop(names.0.remove(from)),
-                Some(_) => names.moved(from, &change.path),
+                Some(_) => drop(names.moved(from, &change.path, false)),
             }
+        }
+    }
+    renamed
+}
+
+fn since<'a>(commits: &'a [Listed], parents: &[Vec<String>], at: usize) -> HashSet<&'a str> {
+    let mut after = HashSet::from([commits[at].0.as_str()]);
+    for ((oid, _), parents) in commits.iter().zip(parents).skip(at + 1) {
+        if parents.iter().any(|parent| after.contains(parent.as_str())) {
+            after.insert(oid);
+        }
+    }
+    after
+}
+
+fn beside(commits: &[Listed], parents: &[Vec<String>], renamed: &[Moved], found: &mut [Vec<Touch>]) {
+    if renamed.is_empty() {
+        return;
+    }
+    let mut named: HashMap<&Path, Vec<(usize, &ChangedFile)>> = HashMap::new();
+    for (at, (_, changes)) in commits.iter().enumerate() {
+        for change in changes {
+            for path in std::iter::once(&change.path).chain(&change.from) {
+                named.entry(path).or_default().push((at, change));
+            }
+        }
+    }
+    let order: HashMap<&str, usize> = commits.iter().enumerate().map(|(at, (oid, _))| (oid.as_str(), at)).collect();
+    let mut descended: HashMap<usize, HashSet<&str>> = HashMap::new();
+    for moved in renamed {
+        let touches = &mut found[moved.file];
+        let mut grown = false;
+        for &(at, change) in named.get(moved.from.as_path()).into_iter().flatten().filter(|(at, _)| *at > moved.at) {
+            let oid = &commits[at].0;
+            let after = descended.entry(moved.at).or_insert_with(|| since(commits, parents, moved.at));
+            if !after.contains(oid.as_str()) && touches.iter().all(|touch| touch.oid != *oid) {
+                touches.push(Touch { oid: oid.clone(), path: change.path.clone() });
+                grown = true;
+            }
+        }
+        if grown {
+            touches.sort_by_key(|touch| order.get(touch.oid.as_str()).copied());
         }
     }
 }
 
-fn touching(commits: &[(String, Vec<ChangedFile>)], files: &[ChangedFile]) -> Vec<Vec<Touch>> {
+fn touching(commits: &[Listed], parents: &[Vec<String>], files: &[ChangedFile]) -> Vec<Vec<Touch>> {
     let mut found = vec![Vec::new(); files.len()];
     let (mut kept, mut gone) = (Names(HashMap::new()), Names(HashMap::new()));
     for (index, file) in files.iter().enumerate() {
@@ -81,14 +138,16 @@ fn touching(commits: &[(String, Vec<ChangedFile>)], files: &[ChangedFile]) -> Ve
             kept.add(from, index);
         }
     }
-    follow(commits.iter().rev(), kept, None, &mut found);
+    let merged = |at: usize| parents.get(at).is_some_and(|parents| parents.len() > 1);
+    let renamed = follow(commits.iter().enumerate().rev(), kept, merged, None, &mut found);
     for (touches, file) in found.iter_mut().zip(files) {
         if file.status != "Deleted" {
             touches.reverse();
         }
     }
     let listed = files.iter().filter(|file| file.status != "Deleted").map(|file| file.path.as_path()).collect();
-    follow(commits.iter(), gone, Some(&listed), &mut found);
+    follow(commits.iter().enumerate(), gone, merged, Some(&listed), &mut found);
+    beside(commits, parents, &renamed, &mut found);
     found
 }
 
@@ -130,7 +189,9 @@ impl Local {
             };
             records(&output, &mut listed).map_err(Problem::Git)?;
         }
-        Ok(touching(&listed, files))
+        let moves = listed.iter().flat_map(|(_, changes)| changes).any(|change| change.status == RENAMED);
+        let parents = if moves { self.commits(commits)?.into_iter().map(|commit| commit.parents).collect() } else { Vec::new() };
+        Ok(touching(&listed, &parents, files))
     }
 
     fn listing(&self, commits: &[String], renames: &str) -> Result<Vec<u8>, Problem> {

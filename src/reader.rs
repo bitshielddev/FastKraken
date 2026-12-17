@@ -19,13 +19,15 @@ mod tests;
 pub(crate) use bases::field_focused;
 pub(crate) use commands::{COMMANDS, commit_button, commit_offer, picked_button, picked_offer};
 pub(crate) use local::{Change, Group, Local, Message};
-pub(crate) use look::Choice;
+pub(crate) use look::{Choice, Look};
 pub(crate) use page::View;
 pub(crate) use push::{offer, told};
 pub(crate) use scope::{Base, Empty, Note, Problem, Remedy, Resolved, Scope};
 pub(crate) use screen::{render, toolbar};
 pub(crate) use state::{
-    Action, At, State, absorb, beneath, choosing, dismiss, dispatch, hides, key, leave, looking, recolour, refs_failed, refs_loaded, refusal,
+    Action, At, Laid, State, absorb, beneath, choosing, dismiss, dispatch, hides, key, leave, looking, recolour, refs_failed, refs_loaded, refusal,
     settle, showing,
 };
-pub(crate) use steer::{arrange, change_offered, face, image, line_at, lines, piece, step_change, text_key, text_shown, track};
+pub(crate) use steer::{
+    arrange, change_offered, face, from_view, hang, image, in_view, line_at, lines, piece, reveal, step_change, text_key, text_shown, track,
+};
