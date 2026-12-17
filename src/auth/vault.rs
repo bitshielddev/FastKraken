@@ -224,8 +224,12 @@ pub(crate) mod secret {
     }
 
     pub(crate) fn get(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        get_named(SUBJECT, service, account)
+    }
+
+    pub(crate) fn get_named(subject: &str, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         match store()? {
-            Store::Keychain => super::platform::read(service, account, SUBJECT),
+            Store::Keychain => super::platform::read(service, account, subject),
             Store::File(file) => {
                 let dir = file.parent().ok_or("The test keychain has no folder.")?;
                 let name = file.file_name().and_then(|name| name.to_str()).ok_or("The test keychain has no name.")?;
@@ -237,8 +241,12 @@ pub(crate) mod secret {
     }
 
     pub(crate) fn put(service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+        put_named(SUBJECT, service, account, secret)
+    }
+
+    pub(crate) fn put_named(subject: &str, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
         match store()? {
-            Store::Keychain => super::platform::write(service, account, secret, SUBJECT),
+            Store::Keychain => super::platform::write(service, account, secret, subject),
             Store::File(file) => change(&file, |map| {
                 map.insert(key(service, account), secret.to_owned());
             }),
@@ -250,8 +258,12 @@ pub(crate) mod secret {
     }
 
     pub(crate) fn remove(service: &str, account: &str) -> Result<(), String> {
+        remove_named(SUBJECT, service, account)
+    }
+
+    pub(crate) fn remove_named(subject: &str, service: &str, account: &str) -> Result<(), String> {
         match store()? {
-            Store::Keychain => super::platform::delete(service, account, SUBJECT),
+            Store::Keychain => super::platform::delete(service, account, subject),
             Store::File(file) => change(&file, |map| {
                 map.remove(&key(service, account));
             }),
