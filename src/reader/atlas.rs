@@ -197,7 +197,7 @@ impl Edit {
         Self { path: path.as_ref().to_vec(), to: Entry::File(contents.as_ref().to_vec()) }
     }
 
-    fn program(path: &str, contents: &str) -> Self {
+    pub(crate) fn program(path: &str, contents: &str) -> Self {
         Self { path: path.into(), to: Entry::Program(contents.into()) }
     }
 

@@ -850,6 +850,7 @@ fn configured_programs_hooks_and_edited_attributes_play_no_part() {
         ("gpg.program", program),
         ("log.showSignature", "true"),
         ("diff.submodule", "log"),
+        ("diff.suppressBlankEmpty", "true"),
     ] {
         sheet.git(&["config", "--local", key, value]);
     }
