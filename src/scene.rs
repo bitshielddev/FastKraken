@@ -227,7 +227,11 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             let request = words.next().and_then(|most| most.parse().ok()).unwrap_or(LIMITS.request);
             let courier = Rehearsal::new(account);
             let how = words.next().unwrap_or_default();
-            courier.answer(if how == "other" { crate::reader::other_article } else { crate::reader::atlas_article });
+            match how {
+                "other" => courier.answer(crate::reader::other_article),
+                "prose" => courier.answer(|_| "I could not find any changes in what you sent. Could you paste the diff again?".to_owned()),
+                _ => courier.answer(crate::reader::atlas_article),
+            }
             courier.hold(matches!(how, "held" | "writing"));
             courier.write(if how == "writing" { 640 } else { 0 });
             courier.refuse(crate::openai::posed_refusal(how));

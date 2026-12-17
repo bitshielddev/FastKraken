@@ -353,6 +353,9 @@ pub(crate) fn denied(means: Means, said: &Said) -> Trouble {
         (Means::Plan, _) if said.coded(&["chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"]) => {
             (Kind::Registration, "OpenAI does not accept the way FastKraken is registered for using a ChatGPT plan.", "The fault is not in your account. Remove this connection and add it again to register anew, or use an OpenAI API key.")
         }
+        (Means::Plan, _) if said.coded(&["subscription_sharing_route_not_supported"]) => {
+            (Kind::Refused, "OpenAI does not take this kind of request with a ChatGPT plan.", "The fault is in FastKraken, not in your account. A newer version may put it right. Until then, use an OpenAI API key.")
+        }
         (Means::Plan, 401) => (Kind::Doubted, "OpenAI did not accept this ChatGPT sign-in.", "Disconnect it and sign in again. If it keeps happening, this version of FastKraken may no longer match OpenAI's service."),
         (Means::Plan, 403) => (Kind::Refused, "OpenAI does not let this ChatGPT account in here. It may be a rule of the workspace or the country you are in.", "Use another account, or an OpenAI API key."),
         (Means::Key, 401) if said.coded(&["invalid_api_key"]) => {

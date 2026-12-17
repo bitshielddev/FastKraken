@@ -165,7 +165,12 @@ pub(super) fn standing(proposal: &Proposal, limits: &Limits) -> String {
         (_, Some(refusal), _) => refusal.text(limits),
         (_, None, Some(account)) => {
             let model = account.model.as_ref().map(|model| format!(", for {}", model.name)).unwrap_or_default();
-            format!("Sends {} to {}{model}.", size(proposal.tally.bytes as u64), account.shown())
+            let sized = size(proposal.tally.bytes as u64);
+            if proposal.sending == Sending::Failed {
+                format!("No walkthrough was written. The reason is at the top of this page. Trying again sends {sized} to {}{model}.", account.shown())
+            } else {
+                format!("Sends {sized} to {}{model}.", account.shown())
+            }
         }
         _ => String::new(),
     }
@@ -175,10 +180,11 @@ fn going(proposal: &Proposal, account: &Account) -> String {
     let service = &account.service;
     let writer = account.model.as_ref().map_or(service, |model| &model.name);
     match proposal.flight().map(|flight| flight.stage()).unwrap_or_default() {
-        Stage::Preparing => format!("Sending the changes to {service}…"),
-        Stage::Waiting => format!("Sent. Waiting for {writer} to begin…"),
+        Stage::Preparing | Stage::Sending => format!("Sending the changes to {service}…"),
+        Stage::Waiting => format!("Sent. Waiting for {service} to answer…"),
+        Stage::Thinking => format!("{service} accepted the request. {writer} is thinking…"),
         Stage::Writing(words) => format!("{writer} is writing, {} so far…", plural(words, "word")),
-        Stage::Landed => "Checking the article and its sources…".to_owned(),
+        Stage::Checking | Stage::Landed => "Checking the article and its sources…".to_owned(),
     }
 }
 
@@ -224,7 +230,9 @@ fn aid<T: Desk>(help: Help, cx: &Context<T>) -> Stateful<Div> {
 
 fn said<T: Desk>(told: &Told, cx: &Context<T>) -> Div {
     let aid = told.help.map(|help| aid(help, cx));
-    div().flex().flex_col().gap_2().child(alert(told.text.clone())).children(aid.map(|aid| div().flex().child(aid)))
+    let copy = told.answer.as_ref().map(|_| kit::btn("reader-copy-answer", "Copy the answer").small().icon("copy").on(act(Step::CopyAnswer), cx));
+    let buttons = (aid.is_some() || copy.is_some()).then(|| div().flex().gap_2().children(aid).children(copy));
+    div().flex().flex_col().gap_2().child(alert(told.text.clone())).children(buttons)
 }
 
 fn models<T: Desk>(proposal: &Proposal, cx: &Context<T>) -> Div {

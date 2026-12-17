@@ -3,6 +3,7 @@ use super::{
     article::{Article, Block, Item, Kind, Passage, Row, Setting, To, Words},
     brief::Format,
     citing::{self, Reference},
+    courier::{Help, Told},
     html,
     manifest::{Manifest, Mistake, Origin, Source},
     markdown, material,
@@ -29,6 +30,8 @@ use std::{
 pub(super) const LINES: usize = 24;
 const UNDIVIDED: usize = 400;
 const REMARK: usize = 400;
+const QUOTED: usize = 200;
+const SPENT: &str = "It counts toward your usage all the same. Nothing was asked again by itself. Generate walkthrough asks for a new one. The other format below, or another model, may do better.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -37,7 +40,7 @@ pub(crate) enum Fault {
     Cut,
     Large,
     Shapeless,
-    Ungrounded,
+    Ungrounded(usize),
 }
 
 impl Fault {
@@ -48,9 +51,18 @@ impl Fault {
             Self::Cut => "The answer stops before its end.".to_owned(),
             Self::Large => "The answer is longer than FastKraken shows.".to_owned(),
             Self::Shapeless => "The answer has no sections to read it by.".to_owned(),
-            Self::Ungrounded => "Nothing in the answer points to what was sent, so it could not be checked.".to_owned(),
+            Self::Ungrounded(0) => "Nothing in the answer points to what was sent, so it could not be checked.".to_owned(),
+            Self::Ungrounded(1) => "The answer has 1 reference, and it does not match anything that was sent, so it could not be checked.".to_owned(),
+            Self::Ungrounded(count) => format!("The answer has {count} references, and none of them matches anything that was sent, so it could not be checked."),
         };
-        format!("No article can be shown. {why} Nothing was asked again.")
+        format!("No article can be shown. {why}")
+    }
+
+    pub(super) fn told(self, answer: &str) -> Told {
+        let begins = crate::openai::excerpt(answer, QUOTED);
+        let held = (!begins.is_empty()).then(|| answer.into());
+        let begins = if held.is_some() { format!(" It begins: “{begins}”") } else { String::new() };
+        Told { answer: held, ..Told::helped(format!("{}{begins} {SPENT}", self.text()), Help::Model) }
     }
 }
 
@@ -507,7 +519,7 @@ impl Walkthrough {
             return Err(Fault::Empty);
         }
         if !cites.iter().any(|cite| matches!(cite, Cite::Held(_))) {
-            return Err(Fault::Ungrounded);
+            return Err(Fault::Ungrounded(cites.len()));
         }
         blocks.shrink_to_fit();
         let coverage = Coverage::of(&request.manifest, request.omitted);

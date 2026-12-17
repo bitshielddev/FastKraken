@@ -3,8 +3,10 @@ use std::cmp::Reverse;
 
 const DOCUMENTED: [(&str, &str); 4] = [("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6.3-astra", "GPT-6.3 Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-luna", "GPT-6 Luna")];
 const TIERS: [&str; 3] = ["sol", "terra", ""];
-const APART: [&str; 14] =
-    ["audio", "chat", "codex", "embedding", "image", "instruct", "live", "moderation", "oss", "realtime", "search", "transcribe", "translate", "tts"];
+const APART: [&str; 21] = [
+    "audio", "babbage", "chat", "codex", "dall", "davinci", "embedding", "image", "instruct", "live", "moderation", "oss", "pro", "realtime", "research", "search", "sora", "transcribe", "translate",
+    "tts", "whisper",
+];
 const OLDEST: u32 = 5;
 
 struct Version<'a> {
@@ -23,9 +25,12 @@ fn dated(slug: &str) -> bool {
     slug.split('-').any(|part| part.len() == 4 && part.starts_with("20") && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+fn apart(slug: &str) -> bool {
+    slug.split('-').any(|part| APART.contains(&part))
+}
+
 fn writes(slug: &str) -> bool {
-    let apart = slug.split('-').any(|part| APART.contains(&part));
-    !apart && !dated(slug) && version(slug).is_some_and(|version| version.number.0 >= OLDEST)
+    !apart(slug) && !dated(slug) && version(slug).is_some_and(|version| version.number.0 >= OLDEST)
 }
 
 pub(super) fn documented() -> Vec<Model> {
@@ -38,7 +43,7 @@ pub(super) fn offered(means: Means, listed: &[Model]) -> Vec<Model> {
     }
     let mut fit: Vec<Model> = listed.iter().filter(|model| writes(&model.slug)).cloned().collect();
     if fit.is_empty() {
-        return listed.to_vec();
+        return listed.iter().filter(|model| !apart(&model.slug)).cloned().collect();
     }
     let place = |tier: &str| TIERS.iter().position(|known| *known == tier).unwrap_or(TIERS.len());
     fit.sort_by_key(|model| version(&model.slug).map(|version| (Reverse(version.number), place(version.tier), version.tier.to_owned())));
@@ -76,6 +81,8 @@ mod tests {
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-sol-codex",
+            "gpt-5.5-pro",
+            "gpt-5-pro",
             "gpt-realtime-2",
             "gpt-6-image",
             "gpt-5.4-mini",
@@ -85,8 +92,9 @@ mod tests {
             "gpt-oss-120b",
         ]);
         assert_eq!(slugs(&offered(Means::Key, &listed)), ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5", "gpt-5.4-mini"]);
-        let odd = named(&["house-model", "gpt-4o"]);
-        assert_eq!(offered(Means::Key, &odd), odd, "a list without a known model is shown as it is");
+        let odd = named(&["text-embedding-3-large", "house-model", "whisper-1", "gpt-4o", "o3-pro", "gpt-4o-mini", "dall-e-3"]);
+        assert_eq!(slugs(&offered(Means::Key, &odd)), ["house-model", "gpt-4o", "gpt-4o-mini"], "a list without a known model keeps whatever may write");
+        assert_eq!(offered(Means::Key, &named(&["text-embedding-3-large", "gpt-realtime-2"])), []);
         assert_eq!(offered(Means::Plan, &listed), listed, "the list of a plan is already the one to show");
     }
 

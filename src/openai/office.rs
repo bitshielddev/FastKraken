@@ -30,6 +30,7 @@ const LONGEST: usize = 512;
 const NAME: usize = 60;
 const TAIL: usize = 4;
 const FRESH: Duration = Duration::from_secs(60 * 60);
+const WORDLESS: &str = "Its list holds none that can write a walkthrough.";
 const UNLISTED: &str = "This key may not list its models, so these are the ones OpenAI documents. It may not be allowed to use all of them.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,7 +355,8 @@ impl Office {
     pub(super) fn find_models(&self, id: &str) -> Result<(), Trouble> {
         let key = self.find(id).is_some_and(|connection| connection.means == Means::Key);
         match self.models(id) {
-            Ok(_) => Ok(()),
+            Ok(_) if guard(&self.offers).contains_key(id) => Ok(()),
+            Ok(_) => Err(Trouble::new(Kind::Other, WORDLESS, "Check at platform.openai.com which models the key's project may use, then ask again, or change the connection.")),
             Err(trouble) if key && trouble.kind == Kind::Refused => {
                 self.learn(id, documented(), Some(UNLISTED));
                 Ok(())
@@ -607,7 +609,12 @@ impl Office {
             found = self.service.models(renewed.means, renewed.bearer());
         }
         if let Ok(models) = &found {
-            self.learn(id, offered(loan.means, models), None);
+            let models = offered(loan.means, models);
+            if models.is_empty() {
+                guard(&self.offers).remove(id);
+            } else {
+                self.learn(id, models, None);
+            }
         }
         let health = match &found {
             Ok(_) => Health::Ready,
@@ -655,6 +662,10 @@ impl Office {
         self.drop_secret(&connection)?;
         self.alter(id, |connection| connection.health = Health::SignedOut)?;
         Ok(revoked.err().map(unconfirmed))
+    }
+
+    pub(super) fn begin_leaving(&self, id: &str) {
+        let _ = self.alter(id, |connection| connection.health = Health::Leaving);
     }
 
     pub(super) fn finish_leaving(&self, id: &str) -> Result<Option<Trouble>, Trouble> {

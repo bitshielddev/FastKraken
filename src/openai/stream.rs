@@ -89,6 +89,7 @@ pub(super) struct Writing<'a> {
     longest: usize,
     words: usize,
     apart: bool,
+    begun: bool,
     secrets: &'a [&'a str],
 }
 
@@ -104,11 +105,15 @@ fn spoken(output: &Value, kind: &str, field: &str) -> Vec<String> {
 
 impl<'a> Writing<'a> {
     pub(super) fn new(longest: usize, secrets: &'a [&'a str]) -> Self {
-        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, secrets }
+        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, begun: false, secrets }
     }
 
     pub(super) fn words(&self) -> usize {
         self.words
+    }
+
+    pub(super) fn begun(&self) -> bool {
+        self.begun
     }
 
     fn long(&self) -> bool {
@@ -129,7 +134,9 @@ impl<'a> Writing<'a> {
         }
         let Ok(event) = serde_json::from_str::<Value>(data) else { return Some(End::Garbled) };
         let place = (event["output_index"].as_u64().unwrap_or(0), event["content_index"].as_u64().unwrap_or(0));
-        match event["type"].as_str().unwrap_or(name) {
+        let kind = event["type"].as_str().unwrap_or(name);
+        self.begun |= kind.starts_with("response.");
+        match kind {
             "response.output_item.added" | "response.output_item.done" if event["item"]["phase"] == "commentary" => {
                 self.aside.insert(place.0);
                 self.parts.retain(|at, _| at.0 != place.0);

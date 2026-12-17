@@ -21,7 +21,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Links, and the way back",
-        "Links to files and headings open inside Reader. Click one, or press N until it is outlined and then Return. Back, or Esc, returns you to the paragraph you left. With nothing to go back to, Esc closes Reader, and ⌘W closes it at any time.",
+        "Links to files and headings open inside Reader. Click one, or press N until it is outlined and then Return. Back, or Esc, returns you to the paragraph you left. With nothing to go back to, Esc closes Reader, and ⌘W closes it at any time. While a walkthrough is being written, Esc leads back to it instead.",
     ),
     (
         "Where you were",
@@ -29,7 +29,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Have the changes explained",
-        "Choose Create walkthrough… in Reader to have an OpenAI model write an article about the changes, with numbered references that open what each claim rests on. A preview shows every message and file that would be sent. Untick what should stay here, and read the exact text before you decide. Nothing from your repository is sent until you choose Generate walkthrough.",
+        "Choose Create walkthrough… in Reader to have an OpenAI model write an article about the changes, with numbered references that open what each claim rests on. A preview shows every message and file that would be sent. Untick what should stay here, and read the exact text before you decide. Choose HTML for an article laid out with steps, comparisons and excerpts, or Markdown for a plain one. Nothing from your repository is sent until you choose Generate walkthrough.",
     ),
     (
         "Two ways to connect",
@@ -45,7 +45,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "While it is written",
-        "Writing can take a few minutes. Read on, or work in another tab. The article opens once it is whole and its references have been checked. Cancel stops it at once, and so does closing Reader or opening other changes in it. What OpenAI had already written may still count toward your usage. The article is kept until you close Reader, and is not saved.",
+        "Writing can take a few minutes. Read on, or work in another tab. The article opens once it is whole and its references have been checked. It stays under Chapters, where you switch between Original commits and AI walkthrough. Cancel stops it at once, and so does closing Reader or opening other changes in it. What OpenAI had already written may still count toward your usage. The article is kept until you close Reader, and is not saved.",
     ),
     (
         "Disconnect",

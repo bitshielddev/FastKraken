@@ -170,14 +170,23 @@ impl Replay<'_> {
             (with(json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "In the words of OpenAI"}}})), "In the words of OpenAI", None),
             (with(json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}})), "the longest one allowed", None),
             (Script::streamed(vec![Act::Say(b"data: {\"type\":\n\n".to_vec())]), "not in the form FastKraken expects", None),
-            (Script::article("Sorry, I cannot tell."), "No article can be shown.", None),
+            (Script::article("Sorry, I cannot tell."), "It begins: “Sorry, I cannot tell.” It counts toward your usage", Some(Help::Model)),
             (Script::article(&long), "the longest FastKraken shows", None),
             (limited, "Wait 7 seconds", None),
             (refused(429, "subscription_sharing_usage_limit_exceeded"), "usage limit was reached", Some(Help::Usage)),
             (refused(400, "context_length_exceeded"), "read fewer commits", Some(Help::Model)),
         ];
+        self.scrolled_to_the_end("the preview before a refusal").await?;
+        self.refused_by_openai(fake, refused(429, "slow_down"), "Wait a while", None).await?;
+        self.reason_in_sight("a refusal")?;
         for (script, words, help) in cases {
             self.refused_by_openai(fake, script, words, help).await?;
+            let answer = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().and_then(|preview| preview.answer().map(str::to_owned)))?;
+            if words.starts_with("It begins") {
+                same("What can be copied", &self.answer_copied()?.as_deref(), &Some("Sorry, I cannot tell."))?;
+            } else {
+                same("The answer kept", &answer, &None)?;
+            }
             let drawn = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| preview.ready()))?;
             same("Whether it can be asked again by hand", &drawn, &Some(true))?;
         }
@@ -190,6 +199,36 @@ impl Replay<'_> {
             Some(text) => Err(format!("Half an article is shown: {text:?}").into()),
             None => Ok(()),
         }
+    }
+
+    fn answer_copied(&mut self) -> Result<Option<String>> {
+        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        self.ask(Step::CopyAnswer)?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        Ok(copied)
+    }
+
+    async fn scrolled_to_the_end(&mut self, what: &str) -> Result<()> {
+        self.ask(Step::Open)?;
+        self.previewed(what).await?;
+        self.key("end")?;
+        self.previewed(what).await?;
+        let (top, most) = self.scrolled()?;
+        if most <= 0. || top < most - 1. {
+            return Err(format!("The preview was not scrolled to its end: {top} of {most}").into());
+        }
+        Ok(())
+    }
+
+    fn scrolled(&mut self) -> Result<(f32, f32)> {
+        self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| preview.scrolled()))?.ok_or_else(|| "There is no preview".into())
+    }
+
+    fn reason_in_sight(&mut self, what: &str) -> Result<()> {
+        let standing = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| preview.standing(&LIMITS)))?.unwrap_or_default();
+        let seen = (self.scrolled()?.0, standing.starts_with("No walkthrough was written. The reason is at the top"));
+        same(&format!("Where the preview stands after {what}"), &seen, &(0., true))
     }
 
     async fn another_model(&mut self, fake: &Fake) -> Result<()> {
@@ -226,6 +265,7 @@ impl Replay<'_> {
         self.ask(Step::Leave)?;
         self.landed("the article before a change of mind").await?;
         let before = self.article_there()?;
+        self.scrolled_to_the_end("the preview before cancelling").await?;
         let count = self.on_air(fake, "a walkthrough to cancel").await?;
         self.ask(Step::Cancel)?;
         let (told, help) = self.failed_with()?;
@@ -233,6 +273,7 @@ impl Replay<'_> {
         same("What cancelling says at once", &said, &(true, true, None))?;
         self.hung_up(fake, "cancelling").await?;
         self.previewed("the preview after cancelling").await?;
+        self.reason_in_sight("cancelling")?;
         self.ask(Step::Leave)?;
         self.landed("the article after cancelling").await?;
         same("What cancelling leaves", &(self.article_there()? == before, fake.generations().len()), &(true, count))?;
@@ -247,6 +288,16 @@ impl Replay<'_> {
             (tab.ui.reader.writing(), entry, cancel)
         })?;
         same("What is offered while it is written", &writing, &(true, Some("See the walkthrough being written".to_owned()), true))?;
+        for _ in 0..6 {
+            if self.tab.read_with(self.cx, |tab, _| tab.ui.reader.proposing())? {
+                break;
+            }
+            self.key("escape")?;
+        }
+        let there = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| (tab.ui.reader.proposing(), tab.ui.reader.writing()));
+        same("Where the last Escape leads while it is written", &there(self)?, &(true, true))?;
+        self.key("escape")?;
+        same("Where Escape leads from there", &there(self)?, &(false, true))?;
         self.ask(Step::Cancel)?;
         self.notice_says("You cancelled the walkthrough.")?;
         self.hung_up(fake, "cancelling from the page").await?;
@@ -270,8 +321,15 @@ impl Replay<'_> {
         self.seen("the branch from another base").await?;
 
         self.on_air(fake, "a walkthrough whose account goes").await?;
-        self.agreed(openai::Action::Disconnect(plan.to_owned()), "the account disconnected").await?;
+        fake.set(|stage| stage.lingering = true);
+        self.action(Action::OpenAi(openai::Action::Disconnect(plan.to_owned())))?;
+        self.until("the question before disconnecting", |tab| tab.ui.prompt.open()).await?;
+        self.action(Action::Prompt(crate::prompt::Action::Confirm))?;
         self.hung_up(fake, "disconnecting").await?;
+        let state = self.tab.read_with(self.cx, |tab, _| (tab.ui.openai.busy(), tab.ui.reader.writing(), tab.ui.reader.walkthrough().is_some()))?;
+        same("What a sign-out that takes its time leaves", &state, &(true, false, false))?;
+        fake.set(|stage| stage.lingering = false);
+        self.until("the account disconnected", |tab| !tab.ui.openai.busy()).await?;
         self.previewed("the preview without its account").await?;
         let told = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().and_then(|preview| preview.told().map(str::to_owned)))?.unwrap_or_default();
         let ready = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().is_some_and(|preview| preview.ready()))?;

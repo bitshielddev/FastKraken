@@ -189,9 +189,11 @@ fn every_way_a_stream_can_break_is_told_after_one_request() {
         (failed("rate_limit_exceeded"), Kind::Busy, "limiting requests"),
         (failed("subscription_sharing_usage_limit_exceeded"), Kind::Limit, "usage limit was reached"),
         (failed("bio_policy"), Kind::Content, "safety check"),
+        (failed("chatpass_v2_scope_not_authorized"), Kind::Registration, "the way FastKraken is registered"),
     ];
     for (count, (script, kind, words)) in cases.into_iter().enumerate() {
         let trouble = line.write(script, &quick()).expect_err(words);
+        assert!(trouble.text().contains("req_written"), "{}", trouble.text());
         assert!(trouble.kind == kind && trouble.text().contains(words), "{words}: {:?} {}", trouble.kind, trouble.text());
         let streamed = trouble.kind == Kind::Cut || trouble.answer.as_deref().is_some_and(|answer| answer.contains("stopped"));
         assert_eq!(trouble.text().contains("may count toward your usage"), streamed || words == "content filter", "{}", trouble.text());
@@ -215,10 +217,55 @@ fn a_request_that_never_arrived_says_so_and_one_that_may_have_says_that() {
     let base = format!("http://{}/", silent.local_addr().unwrap());
     let trouble = Service::for_test(&base).generate(&asked, &quick(), &Flight::new()).unwrap_err();
     assert!(trouble.kind == Kind::Cut && trouble.text().contains("cannot tell whether OpenAI had begun"), "{}", trouble.text());
-    drop(silent);
+    let line = std::net::TcpStream::connect(silent.local_addr().unwrap()).unwrap();
+    let base = format!("http://{}/", line.local_addr().unwrap());
     let trouble = Service::for_test(&base).generate(&asked, &quick(), &Flight::new()).unwrap_err();
     assert!(trouble.kind == Kind::Unreachable && trouble.text().contains("could not send the request"), "{}", trouble.text());
     assert!(!trouble.text().contains("usage"), "{}", trouble.text());
+}
+
+fn read_head(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() > 0 {
+        head.push(byte[0]);
+    }
+}
+
+#[test]
+fn a_request_that_is_not_taken_whole_says_so() {
+    let model = model("gpt-api");
+    let input = "a line of source\n".repeat(1_000_000);
+    let asked = Asked { means: Means::Key, bearer: KEY, model: &model, instruction: "Write", input: &input, longest: 2_000 };
+    let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}/", server.local_addr().unwrap());
+    let door = thread::spawn(move || {
+        let (mut early, _) = server.accept().unwrap();
+        read_head(&mut early);
+        std::io::Write::write_all(&mut early, b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(early);
+        let (mut slow, _) = server.accept().unwrap();
+        read_head(&mut slow);
+        slow
+    });
+    let trouble = Service::for_test(&base).generate(&asked, &quick(), &Flight::new()).unwrap_err();
+    assert!(trouble.kind == Kind::Cut && trouble.text().contains("closed the connection before the whole request had arrived"), "{}", trouble.text());
+    assert!(!trouble.text().contains("usage") && !trouble.text().contains("internet"), "{}", trouble.text());
+    let flight = Flight::new();
+    let leash = flight.held();
+    thread::scope(|scope| {
+        let made = scope.spawn(|| Service::for_test(&base).generate(&asked, &PATIENCE, &flight));
+        let slow = door.join().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while flight.stage() == crate::reader::Stage::Preparing && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(flight.stage(), crate::reader::Stage::Sending, "some of it has left, and not all");
+        drop(leash);
+        assert_eq!(made.join().unwrap().unwrap_err().kind, Kind::Cancelled);
+        drop(slow);
+    });
 }
 
 #[test]
@@ -230,7 +277,8 @@ fn each_refusal_says_what_happened_and_what_helps() {
         (503, "subscription_sharing_user_unavailable", Kind::Busy, "Try again"),
         (403, "subscription_sharing_user_not_eligible", Kind::NotEligible, "cannot use its plan in other apps"),
         (403, "chatpass_v2_scope_not_authorized", Kind::Registration, "not in your account"),
-        (403, "subscription_sharing_route_not_supported", Kind::Refused, "Use another account"),
+        (403, "subscription_sharing_route_not_supported", Kind::Refused, "The fault is in FastKraken"),
+        (404, "subscription_sharing_route_not_supported", Kind::Refused, "The fault is in FastKraken"),
         (400, "subscription_sharing_unsupported_capability", Kind::Model, "Choose another model"),
         (401, "subscription_sharing_invalid_user", Kind::Doubted, "sign in again"),
     ];
@@ -269,6 +317,31 @@ fn each_refusal_says_what_happened_and_what_helps() {
     assert!(minute.kind == Kind::Large && minute.text().contains("in one minute") && minute.text().contains("Limit 30000"), "{}", minute.text());
     let soon = refused(&asked, &said(429, "rate_limit_exceeded", Value::Null, "Slow"), Some(12));
     assert!(soon.next.contains("Wait 12 seconds"), "{}", soon.next);
+    let soon = refused(&asked, &said(503, "server_is_overloaded", Value::Null, "Busy"), Some(30));
+    assert!(soon.kind == Kind::Busy && soon.next.contains("Wait 30 seconds"), "{}", soon.next);
+    let verify = "Your organization must be verified to stream this model. Please go to: https://platform.openai.com/settings/organization/general and click on Verify Organization.";
+    let unverified = refused(&asked, &said(400, "unsupported_value", json!("stream"), verify), None);
+    assert!(unverified.text().contains(verify) && unverified.next.starts_with("Verify the organization at platform.openai.com, in Settings under General."), "{}", unverified.text());
+    assert!(!unverified.what.contains("one setting"), "{}", unverified.what);
+}
+
+#[test]
+fn a_request_openai_took_is_told_apart_from_one_nobody_answered() {
+    let line = Line::new(Means::Plan);
+    line.desk.fake.set(|stage| stage.paused = true);
+    let created = event(&json!({"type": "response.created", "response": {"status": "in_progress"}}));
+    line.desk.fake.answer(Script::streamed([vec![Act::Say(created), Act::Hold], started(ARTICLE), vec![Act::Say(finished())]].concat()));
+    let (flight, request, courier) = (Flight::new(), line.request(), line.courier());
+    let sent = flight.clone();
+    let worker = thread::spawn(move || courier.send(&request, &sent));
+    let until = Instant::now() + Duration::from_secs(5);
+    while flight.stage() != crate::reader::Stage::Thinking && Instant::now() < until {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(flight.stage(), crate::reader::Stage::Thinking);
+    line.desk.fake.set(|stage| stage.paused = false);
+    assert_eq!(worker.join().unwrap(), Ok(Some(ARTICLE.to_owned())));
+    assert_eq!(flight.stage(), crate::reader::Stage::Checking, "the article is whole, and its sources are still to be checked");
 }
 
 #[test]
@@ -318,9 +391,26 @@ fn a_sign_in_refused_before_writing_is_renewed_once_and_nothing_is_written_twice
     assert_eq!(made(&line)[before..], [(Bearer::Unknown, 401), (Bearer::Plan, 200)]);
     assert_eq!(line.desk.fake.asked("/token"), renewals + 1);
 
-    line.desk.fake.set(|stage| stage.end_sessions());
+    let upset = |told: &Told| told.text.contains("had been sent to OpenAI by then") && told.text.contains("wrote nothing") && !told.text.contains("Nothing was sent");
+    let before = line.generated();
+    line.desk.fake.set(|stage| {
+        stage.end_access();
+        stage.renewal = Some((503, Value::Null));
+    });
     let told = line.send().unwrap_err();
-    assert!(told.text.contains("Sign in again") && told.text.contains("Nothing was sent.") && told.help == Some(Help::Connection), "{}", told.text);
+    assert!(upset(&told) && told.text.contains("could not be renewed"), "{}", told.text);
+    assert_eq!(made(&line)[before..], [(Bearer::Unknown, 401)]);
+    line.desk.fake.set(|stage| {
+        stage.renewal = None;
+        stage.end_sessions();
+    });
+    let request = line.request();
+    let told = line.send().unwrap_err();
+    assert!(told.text.contains("Sign in again") && upset(&told) && told.help == Some(Help::Connection), "{}", told.text);
+    assert_eq!(made(&line)[before..], [(Bearer::Unknown, 401); 2]);
+    let told = line.courier().send(&request, &Flight::new()).unwrap_err();
+    assert!(told.text.contains("Nothing was sent."), "{}", told.text);
+    assert_eq!(line.generated(), before + 2, "a connection that has ended sends nothing");
     assert_eq!(line.desk.office.find(&line.connection.id).unwrap().health, Health::Over);
     assert_eq!(line.desk.office.find(&key.id).unwrap().health, Health::Ready);
     assert!(made(&line).iter().all(|(bearer, _)| *bearer != Bearer::Key), "the key beside it is never used");
@@ -390,6 +480,22 @@ fn a_key_that_may_not_list_models_is_still_offered_some() {
     line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
     let told = line.courier().find_models().unwrap_err();
     assert!(told.help == Some(Help::Again) && told.text.contains("which models"), "{}", told.text);
+}
+
+#[test]
+fn a_list_without_a_model_that_writes_is_a_failure_to_ask_about_again() {
+    let line = Line::new(Means::Key);
+    for data in [json!([]), json!([{"id": "text-embedding-3-large"}, {"id": "gpt-5.5-pro"}])] {
+        line.desk.fake.set(|stage| stage.models = Some((200, json!({"data": data}))));
+        let told = line.courier().find_models().unwrap_err();
+        assert!(told.help == Some(Help::Again) && told.text.contains("none that can write"), "{}", told.text);
+        let offer = line.courier().offer();
+        assert!(offer.models.is_empty() && offer.stale, "it is asked for again the next time");
+        assert_eq!(line.account().model, None);
+    }
+    line.desk.fake.set(|stage| stage.models = None);
+    line.courier().find_models().unwrap();
+    assert_eq!(line.account().model.unwrap().slug, "gpt-api");
 }
 
 #[test]

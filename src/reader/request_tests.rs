@@ -1,12 +1,12 @@
 use super::{
     atlas::{self, Atlas, Edit, Remote},
     brief::{self, Format},
-    courier::{Account, Courier, Flight, Means, Rehearsal},
+    courier::{Account, Courier, Flight, Means, Rehearsal, Stage},
     limits::{LIMITS, Limits},
     manifest::{Mistake, Origin},
     material::{Finding, Key, Material, Part, Refused, Spot, Why},
     places::Side,
-    proposal::Proposal,
+    proposal::{Proposal, broken_off},
     request::{Changed, Outgoing, Refusal, Request, Tally, refused},
     *,
 };
@@ -48,6 +48,16 @@ impl Desk {
 pub(crate) fn request_for(account: &Account) -> Request {
     let (resolved, material) = Desk::new().read(&feature());
     Outgoing::new(&material, &all(&material), Format::Html, &LIMITS).addressed(&feature(), &resolved, account, &material, &LIMITS)
+}
+
+#[test]
+fn stopping_a_request_says_how_far_it_had_come() {
+    let told = |stage| broken_off("You stopped it.", stage, "OpenAI");
+    assert_eq!(told(Stage::Preparing), "You stopped it. Nothing was sent.");
+    assert_eq!(told(Stage::Sending), "You stopped it. Part of the changes may already have reached OpenAI.");
+    for stage in [Stage::Waiting, Stage::Thinking, Stage::Writing(3), Stage::Checking] {
+        assert_eq!(told(stage), "You stopped it. OpenAI may still count what it had written toward your usage.");
+    }
 }
 
 fn branch(name: &str, base: &str) -> Scope {

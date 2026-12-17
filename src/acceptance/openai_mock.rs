@@ -178,6 +178,7 @@ pub(crate) struct Stage {
     pub(crate) discovery: Option<String>,
     pub(crate) keys: BTreeSet<String>,
     pub(crate) held: bool,
+    pub(crate) lingering: bool,
     pub(crate) paused: bool,
     pub(crate) scripts: VecDeque<Script>,
     pub(crate) article: String,
@@ -280,6 +281,7 @@ impl Stage {
             discovery: None,
             keys: BTreeSet::new(),
             held: false,
+            lingering: false,
             paused: false,
             scripts: VecDeque::new(),
             article: String::new(),
@@ -568,6 +570,9 @@ fn handle(mut stream: TcpStream, stage: &Mutex<Stage>, stop: &AtomicBool) -> io:
     let mut fields: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
     fields.extend(url::form_urlencoded::parse(asked.body.as_bytes()).into_owned());
     while url.path().ends_with("/token") && lock(stage).held && !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    while url.path().ends_with("/revoke") && lock(stage).lingering && !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(5));
     }
     let mut stage = lock(stage);

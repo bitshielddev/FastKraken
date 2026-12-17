@@ -846,6 +846,7 @@ fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
         trail::back(tab, window, cx);
     } else if tab.ui.reader.quiet {
         tab.ui.reader.quiet = false;
+    } else if proposal::return_to(tab, window, cx) {
     } else {
         close(tab, window, cx);
     }

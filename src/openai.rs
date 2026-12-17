@@ -19,7 +19,7 @@ pub(crate) use generate::{Patience, hurry_replay};
 pub(crate) use office::{Choice, Connection, Health, Office};
 pub(crate) use pose::{pose, posed_refusal};
 pub(crate) use signin::{Attempt, Who};
-pub(crate) use trouble::{Kind, Trouble};
+pub(crate) use trouble::{Kind, Trouble, excerpt};
 pub(crate) use wire::serve_replay_from;
 
 use crate::{
@@ -548,6 +548,10 @@ pub(crate) fn confirm(tab: &mut Tab, ask: Ask, _: Answer, cx: &mut Context<Tab>)
         return;
     }
     let remove = ask.remove;
+    if ask.means == Means::Plan {
+        office.begin_leaving(&ask.id);
+        altered(cx);
+    }
     Tab::work(
         cx,
         move || (if remove { office.remove(&ask.id) } else { office.disconnect(&ask.id) }, ask),

@@ -70,17 +70,22 @@ pub(crate) enum Help {
 pub(crate) struct Told {
     pub(crate) text: String,
     pub(crate) help: Option<Help>,
+    pub(crate) answer: Option<Arc<str>>,
 }
 
 impl Told {
+    pub(crate) fn and(&self, more: &str) -> Self {
+        Self { text: format!("{} {more}", self.text), ..self.clone() }
+    }
+
     pub(crate) fn helped(text: impl Into<String>, help: Help) -> Self {
-        Self { text: text.into(), help: Some(help) }
+        Self { text: text.into(), help: Some(help), answer: None }
     }
 }
 
 impl From<String> for Told {
     fn from(text: String) -> Self {
-        Self { text, help: None }
+        Self { text, help: None, answer: None }
     }
 }
 
@@ -88,8 +93,11 @@ impl From<String> for Told {
 pub(crate) enum Stage {
     #[default]
     Preparing,
+    Sending,
     Waiting,
+    Thinking,
     Writing(usize),
+    Checking,
     Landed,
 }
 
@@ -139,12 +147,31 @@ impl Flight {
         }
     }
 
+    fn begin(&self, stage: Stage, after: &[Stage]) {
+        let mut now = guard(&self.0.stage);
+        if after.contains(&now) {
+            *now = stage;
+        }
+    }
+
+    pub(crate) fn sending(&self) {
+        self.begin(Stage::Sending, &[Stage::Preparing]);
+    }
+
     pub(crate) fn sent(&self) {
         *guard(&self.0.stage) = Stage::Waiting;
     }
 
+    pub(crate) fn accepted(&self) {
+        self.begin(Stage::Thinking, &[Stage::Preparing, Stage::Sending, Stage::Waiting]);
+    }
+
     pub(crate) fn wrote(&self, words: usize) {
         *guard(&self.0.stage) = Stage::Writing(words);
+    }
+
+    pub(crate) fn whole(&self) {
+        *guard(&self.0.stage) = Stage::Checking;
     }
 
     pub(crate) fn landed(&self) {
@@ -299,10 +326,11 @@ impl Courier for Rehearsal {
             held = self.freed.wait_timeout(held, TURN).unwrap_or_else(|held| held.into_inner()).0;
         }
         drop(held);
-        flight.landed();
         if let Some(failure) = guard(&self.failure).clone() {
+            flight.landed();
             return Err(failure);
         }
+        flight.whole();
         Ok(guard(&self.answer).as_ref().map(|answer| answer(request)))
     }
 }

@@ -80,12 +80,54 @@ pub(super) fn plain(text: &str) -> String {
     text.chars().filter(|c| !crate::reader::unseen(*c)).map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect()
 }
 
+fn address(text: &str) -> Option<(usize, String)> {
+    let end = text.find(|c: char| c.is_whitespace() || "\"'`,;()[]{}<>“”‘’".contains(c)).unwrap_or(text.len());
+    let run = text[..end].trim_end_matches(['.', ':', '!', '?']);
+    let shown = &run[..run.find(['?', '#']).unwrap_or(run.len())];
+    let rest = shown.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let known = ["openai.com", "chatgpt.com"].iter().any(|home| host.strip_suffix(home).is_some_and(|under| under.is_empty() || under.ends_with('.')));
+    let simple = |part: &str| part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)) && !opaque(part);
+    let safe = path.split('/').all(simple);
+    (known && simple(host)).then(|| (run.len(), if safe { shown.to_owned() } else { format!("https://{host}/[hidden]") }))
+}
+
 pub(super) fn clean(text: &str, secrets: &[&str]) -> String {
+    cleaned(text, secrets, LONGEST)
+}
+
+pub(crate) fn excerpt(text: &str, most: usize) -> String {
+    let near: String = text.chars().take(most * 10).collect();
+    cleaned(&near, &[], most)
+}
+
+fn cleaned(text: &str, secrets: &[&str], most: usize) -> String {
     let mut text = plain(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         text = text.replace(secret, "[hidden]");
     }
-    let apart = |c: char| c.is_whitespace() || "\"'`,;:()[]{}<>&=?".contains(c);
+    let mut said = String::new();
+    let mut left = text.as_str();
+    while let Some(at) = left.find("https://") {
+        let (before, rest) = left.split_at(at);
+        said.push_str(&masked(before));
+        let (end, shown) = address(rest).unwrap_or_else(|| {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (end, masked(&rest[..end]))
+        });
+        said.push_str(&shown);
+        left = &rest[end..];
+    }
+    said.push_str(&masked(left));
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    match said.char_indices().nth(most) {
+        Some((at, _)) => format!("{}…", &said[..at]),
+        None => said,
+    }
+}
+
+fn masked(text: &str) -> String {
+    let apart = |c: char| c.is_whitespace() || "\"'`,;:()[]{}<>&=?@".contains(c);
     let mut said = String::new();
     for piece in text.split_inclusive(apart) {
         let word = piece.trim_end_matches(apart);
@@ -96,11 +138,7 @@ pub(super) fn clean(text: &str, secrets: &[&str]) -> String {
             said.push_str(piece);
         }
     }
-    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-    match said.char_indices().nth(LONGEST) {
-        Some((at, _)) => format!("{}…", &said[..at]),
-        None => said,
-    }
+    said
 }
 
 pub(super) fn code(text: &str) -> Option<String> {

@@ -33,6 +33,7 @@ const PICTURE: f32 = 420.;
 const TINT: u8 = 0x2e;
 const WRITTEN: &str = "AI walkthrough";
 const PROOF: &str = "A numbered reference opens what a claim rests on. It shows where to look and does not prove the claim.";
+const KEPT: &str = "The article is not saved. It is gone once Reader closes.";
 const OUTDATED: &str = "Changes updated";
 const SINCE: &str = "The commits changed after this was written, so it may no longer describe them, and its sources cannot be opened from here.";
 const EARLIER: &str = "The file as this commit left it. Later commits here may change it again.";
@@ -689,7 +690,7 @@ fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
             .flex_col()
             .gap(px(4.))
             .child(div().flex().flex_wrap().gap_x_3().child(label).child(small(told.covered(), palette().text_2)))
-            .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)))
+            .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)).child(small(KEPT.to_owned(), palette().text_3)))
             .when(open.outdated(), |d| {
                 let line = div().flex().items_center().gap_2().child(small(OUTDATED.to_owned(), palette().modified).font_weight(FontWeight::SEMIBOLD)).child(small("·".to_owned(), palette().text_3)).child(again);
                 d.child(div().pt(px(6.)).flex().flex_col().gap_1().child(line).child(remark(SINCE.to_owned())))

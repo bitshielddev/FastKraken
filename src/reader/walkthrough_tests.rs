@@ -7,6 +7,7 @@ use super::{
     courier::{Means, Rehearsal},
     galley::{Galley, Scale, Setter},
     html,
+    courier::Help,
     limits::LIMITS,
     manifest::Origin,
     material::Material,
@@ -294,20 +295,27 @@ fn an_answer_that_cannot_be_shown_is_refused_with_its_reason() {
         (&html, format!("<p>{}{cite}</p>", "x".repeat(LIMITS.article)), Fault::Large),
         (&html, format!("<p>A claim.{cite}</p>{}", "<p>a".repeat(10_500)), Fault::Large),
         (&html, format!("<p>{long}{cite}</p>"), Fault::Shapeless),
-        (&html, "<h1>A title</h1><p>A claim.</p>".to_owned(), Fault::Ungrounded),
-        (&html, "<h1>A title</h1><p>A claim.<cite source=\"a1b2c#L1\"></cite></p>".to_owned(), Fault::Ungrounded),
+        (&html, "<h1>A title</h1><p>A claim.</p>".to_owned(), Fault::Ungrounded(0)),
+        (&html, "<h1>A title</h1><p>A claim.<cite source=\"a1b2c#L1\"></cite></p>".to_owned(), Fault::Ungrounded(1)),
         (&markdown, String::new(), Fault::Empty),
         (&markdown, format!("<article><p>A claim.{cite}</p></article>"), Fault::Wrong(Format::Markdown)),
         (&markdown, format!("<!DOCTYPE html><p>A claim.{cite}</p>"), Fault::Wrong(Format::Markdown)),
         (&markdown, format!("[A claim](source:{id}#L12)\n\n```rust\nlet a = 1;"), Fault::Cut),
-        (&markdown, "# A title\n\nA claim.".to_owned(), Fault::Ungrounded),
-        (&markdown, format!("# A title\n\n`[A claim](source:{id}#L12)`"), Fault::Ungrounded),
+        (&markdown, "# A title\n\nA claim.".to_owned(), Fault::Ungrounded(0)),
+        (&markdown, format!("# A title\n\n`[A claim](source:{id}#L12)`"), Fault::Ungrounded(0)),
     ];
     for (request, text, fault) in cases {
         let told = desk.read(request, &text);
         assert_eq!(told.err(), Some(fault), "{}", text.chars().take(80).collect::<String>());
-        assert!(fault.text().starts_with("No article can be shown. ") && fault.text().ends_with("Nothing was asked again."));
+        let told = fault.told(&text);
+        assert!(told.text.starts_with("No article can be shown. ") && told.text.contains("toward your usage") && told.text.contains("another model"), "{}", told.text);
+        assert_eq!((told.help, told.answer.as_deref()), (Some(Help::Model), Some(&*text).filter(|text| text.contains(|c: char| c.is_ascii()) && !text.trim_matches([' ', '\n', '\u{feff}']).is_empty())));
     }
+    let key = format!("sk-proj-{}", "a1".repeat(30));
+    let told = Fault::Wrong(Format::Html).told(&format!("I cannot see\n any changes. {key} {}", "word ".repeat(100)));
+    assert!(told.text.contains("It begins: “I cannot see any changes. [hidden] word"), "{}", told.text);
+    assert!(told.text.chars().count() < 600 && told.text.contains("…”"), "{}", told.text);
+    assert!(Fault::Ungrounded(3).text().contains("3 references, and none of them matches"));
 }
 
 #[test]

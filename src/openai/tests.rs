@@ -349,6 +349,17 @@ fn what_openai_says_is_shown_without_secrets() {
     assert_eq!(told, "Bad token [hidden] for [hidden]: try again now");
     assert!(!clean("state=QWERTYUIOPASDFGHJKLZXCVBNMqwertyuiopasdfghjklzxcvbnm", &[]).contains("QWERTY"));
     assert!(clean(&"word ".repeat(200), &[]).chars().count() <= 301);
+    let verify = "Your organization must be verified to stream this model. Please go to: https://platform.openai.com/settings/organization/general and click on Verify Organization.";
+    assert_eq!(clean(verify, &[]), verify);
+    let quota = "You exceeded your current quota. Read the docs: https://platform.openai.com/docs/guides/error-codes/api-errors";
+    assert_eq!(clean(&format!("{quota}?token={secret}#here."), &[]), format!("{quota}."));
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRS";
+    assert_eq!(clean(&format!("See https://chatgpt.com/invite/{long} now"), &[]), "See https://chatgpt.com/[hidden] now");
+    assert_eq!(clean("Open https://platform.openai.com/sk-proj-abcdefghij.", &[]), "Open https://platform.openai.com/[hidden].");
+    for elsewhere in ["https://platform.openai.com.example.net/", "https://notopenai.com/", "https://lena@openai.com/"] {
+        assert!(!clean(&format!("{elsewhere}{long}"), &[]).contains(long), "{elsewhere}");
+    }
+    assert_eq!(clean(&format!("https://openai.com/a {secret}"), &[secret]), "https://openai.com/a [hidden]");
     let shapes = [
         (json!({"error": {"code": "model_gone", "message": "No such model", "param": "model"}}), "OpenAI answered 400, model_gone: “No such model” (request req_7)."),
         (json!({"error": "invalid_grant", "error_description": "Used before"}), "OpenAI answered 400, invalid_grant: “Used before” (request req_7)."),

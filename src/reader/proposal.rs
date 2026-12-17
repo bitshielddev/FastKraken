@@ -62,6 +62,7 @@ pub(crate) enum Step {
     Models(bool),
     Model(Model),
     FindModels,
+    CopyAnswer,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,12 +115,13 @@ pub(super) struct Proposal {
 }
 
 fn since(error: Option<&Told>) -> Told {
-    error.map_or_else(|| AFTER.to_owned().into(), |error| Told { text: format!("{} {AFTER}", error.text), help: error.help })
+    error.map_or_else(|| AFTER.to_owned().into(), |error| error.and(AFTER))
 }
 
-fn broken_off(why: &str, stage: Stage, service: &str) -> String {
+pub(super) fn broken_off(why: &str, stage: Stage, service: &str) -> String {
     match stage {
         Stage::Preparing => format!("{why} Nothing was sent."),
+        Stage::Sending => format!("{why} Part of the changes may already have reached {service}."),
         _ => format!("{why} {service} may still count what it had written toward your usage."),
     }
 }
@@ -175,6 +177,11 @@ impl Proposal {
         self.refusal = refused(material, &self.included, &self.tally, self.account.as_ref(), limits);
     }
 
+    fn say(&mut self, told: impl Into<Told>) {
+        self.told = Some(told.into());
+        self.scroll.set_offset(point(Pixels::ZERO, Pixels::ZERO));
+    }
+
     fn charge(&mut self, payer: Payer) {
         (self.account, self.lacking) = match payer {
             Ok(account) => (Some(account), String::new()),
@@ -200,7 +207,7 @@ impl Proposal {
         if let Some(gone) = &mut self.gone {
             (gone.error, gone.heard) = (Some(text.clone().into()), true);
         }
-        self.told = Some(text.clone().into());
+        self.say(text.clone());
         Some(text)
     }
 
@@ -373,6 +380,18 @@ impl Preview<'_> {
 
     pub(crate) fn help(&self) -> Option<Help> {
         self.0.told.as_ref()?.help
+    }
+
+    pub(crate) fn answer(&self) -> Option<&str> {
+        self.0.told.as_ref()?.answer.as_deref()
+    }
+
+    pub(crate) fn scrolled(&self) -> (f32, f32) {
+        (-f32::from(self.0.scroll.offset().y), f32::from(self.0.scroll.max_offset().height))
+    }
+
+    pub(crate) fn standing(&self, limits: &Limits) -> String {
+        proposal_page::standing(self.0, limits)
     }
 
     pub(crate) fn stage(&self) -> Option<Stage> {
@@ -589,7 +608,7 @@ pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
             let told = since(proposal.gone.as_ref().and_then(|gone| gone.error.as_ref()));
             gather(tab, resolved, cx);
             if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) {
-                proposal.told = Some(told);
+                proposal.say(told);
             }
         }
         Sending::Waiting | Sending::Checking => moved(tab, resolved, cx),
@@ -603,7 +622,7 @@ fn moved(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
 
 fn tell(tab: &mut Tab, changed: Changed) {
     if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) {
-        proposal.told = Some(format!("{}. {AGAIN}", changed.text()).into());
+        proposal.say(format!("{}. {AGAIN}", changed.text()));
     }
 }
 
@@ -639,7 +658,7 @@ fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
                 }
                 Err(problem) => {
                     if let Some(proposal) = standing(tab, epoch, held) {
-                        proposal.told = Some(format!("{} {AGAIN}", problem.text()).into());
+                        proposal.say(format!("{} {AGAIN}", problem.text()));
                     }
                     rest(tab);
                     state::load(tab, cx);
@@ -699,7 +718,7 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
         cx,
         move || {
             let answer = courier.send(&request, &flight)?;
-            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.text().into());
+            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.told(&text));
             answer.map(read).transpose()
         },
         move |tab, answer, cx| {
@@ -734,7 +753,9 @@ fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthroug
     };
     proposal.leash = None;
     proposal.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
-    proposal.told = error.clone();
+    if let Some(error) = &error {
+        proposal.say(error.clone());
+    }
     let shown = proposal.shown;
     if let Some(gone) = &mut proposal.gone {
         (gone.error, gone.heard) = (error.clone(), shown);
@@ -803,7 +824,7 @@ fn pick(tab: &mut Tab, model: &Model, cx: &mut Context<Tab>) {
             (proposal.offer, proposal.picking) = (offer, false);
             proposal.reconsider(scope, &limits);
         }
-        Err(why) => proposal.told = Some(why.into()),
+        Err(why) => proposal.say(why),
     }
     crate::openai::altered(cx);
 }
@@ -893,6 +914,12 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
                 tab.ui.notices.show(Notice::copied("the request"));
             }
         }
+        Step::CopyAnswer => {
+            if let Some(answer) = proposal.told.as_ref().and_then(|told| told.answer.as_ref()) {
+                view::copy(answer.to_string(), cx);
+                tab.ui.notices.show(Notice::copied("the answer"));
+            }
+        }
         Step::Again => {
             let resolved = proposal.resolved.clone();
             gather(tab, resolved, cx);
@@ -920,6 +947,16 @@ pub(super) fn back(tab: &mut Tab, window: &mut Window) -> bool {
     }
     view::focus(&tab.ui, window);
     true
+}
+
+pub(super) fn return_to(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) -> bool {
+    let away = |open: &Open| open.proposal.as_deref().is_some_and(|proposal| proposal.locked() && !proposal.shown);
+    let away = tab.ui.reader.open.as_ref().is_some_and(away);
+    if away {
+        show(tab, cx);
+        view::focus(&tab.ui, window);
+    }
+    away
 }
 
 pub(super) fn key(open: &mut Open, action: Keyed) {
