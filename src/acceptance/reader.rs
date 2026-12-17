@@ -89,7 +89,8 @@ impl Replay<'_> {
         self.read_merges_moves_and_missing_objects(dir).await?;
         self.read_with_the_keyboard(dir).await?;
         self.read_while_the_branch_moves(dir).await?;
-        self.read_documents(dir).await
+        self.read_documents(dir).await?;
+        self.ask_for_a_walkthrough(dir).await
     }
 
     pub(super) async fn atlas(&mut self, dir: &Path, name: &str, remote: Remote) -> Result<Atlas> {
@@ -98,7 +99,7 @@ impl Replay<'_> {
         Ok(atlas)
     }
 
-    fn sheet(dir: &Path, name: &str, remote: Remote) -> Result<Atlas> {
+    pub(super) fn sheet(dir: &Path, name: &str, remote: Remote) -> Result<Atlas> {
         let folder = dir.join(name);
         fs::create_dir(&folder)?;
         Ok(Atlas::build(&fs::canonicalize(folder)?, remote, bundled_command)?)
