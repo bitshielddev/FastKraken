@@ -843,7 +843,7 @@ mod tests {
                 noted: 1_795_000_160,
             }],
             activity: Vec::new(),
-            reading: Vec::new(),
+            reading: vec![place_read("/tmp/Cedar", 1_795_000_170)],
         };
         crate::collections::make(&mut memory.collections, 7, "Cedar platform", Some(Path::new("/tmp/cedar")), &[PathBuf::from("/tmp/cedar/api")]).unwrap();
         memory.add_recent(Path::new("/tmp/Oak"), 1_795_000_000);
@@ -858,6 +858,15 @@ mod tests {
         memory.change_repo(Path::new("/tmp/Elm/.git"), |view| view.merge = Some(crate::merge::Mode::Squash));
         memory.change_repo(Path::new("/tmp/Ash/.git"), |view| view.push_after = Some(false));
         memory
+    }
+
+    fn place_read(worktree: &str, noted: i64) -> crate::reader::progress::Progress {
+        let place = serde_json::json!({"side": "New", "line": 40, "beside": 40});
+        serde_json::from_value(serde_json::json!({
+            "worktree": worktree.as_bytes(), "scope": 7, "noted": noted, "mode": "Chapters", "file": b"src/tiles.rs".to_vec(),
+            "passage": {"place": place, "y": 120.5, "mark": vec![9; 27]}, "chapter": "0123456789abcdef", "seen": [4, 5],
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -1148,6 +1157,40 @@ mod tests {
         assert_eq!(memory.repositories[2].merge, None);
         assert_eq!(memory.repositories[3].merge, Some(crate::merge::Mode::NoFastForward));
         assert_eq!(memory.repositories[0].merge, None);
+    }
+
+    #[test]
+    fn reader_choices_and_places_load_from_older_and_damaged_files() {
+        let folder = Folder::new();
+        fs::write(folder.0.join(SETTINGS), r#"{"diff_mode": "split", "wrap_lines": true}"#).unwrap();
+        fs::write(folder.0.join(MEMORY), r#"{"tabs": []}"#).unwrap();
+        let (settings, memory, notice) = read(&folder.0);
+        assert_eq!((settings.reader, memory.reading.len(), notice), (crate::reader::Look::default(), 0, None));
+
+        fs::write(folder.0.join(SETTINGS), r#"{"diff_mode": "split", "reader": "large"}"#).unwrap();
+        let held = serde_json::to_value(place_read("/r/Cedar", 5)).unwrap();
+        fs::write(folder.0.join(MEMORY), serde_json::json!({"reading": [held, 7, {"worktree": "nope"}, {}], "last_version": "0.16.0"}).to_string()).unwrap();
+        let (settings, memory, notice) = read(&folder.0);
+        assert_eq!((settings.diff_mode, settings.reader, notice), (DiffMode::Split, crate::reader::Look::default(), None));
+        assert_eq!((memory.reading, memory.last_version.as_deref()), (vec![place_read("/r/Cedar", 5)], Some("0.16.0")));
+
+        fs::write(folder.0.join(SETTINGS), r#"{"reader": {"size": 400, "wrap": false}}"#).unwrap();
+        fs::write(folder.0.join(MEMORY), r#"{"reading": {"one": 1}}"#).unwrap();
+        let (settings, memory, notice) = read(&folder.0);
+        let largest = crate::reader::Look { size: 22, wrap: false, ..crate::reader::Look::default() };
+        assert_eq!((settings.reader, memory.reading.len(), notice), (largest, 0, None));
+    }
+
+    #[test]
+    fn places_read_in_two_instances_are_both_kept() {
+        let folder = Folder::new();
+        let base = (Settings::default(), Memory::default());
+        for (worktree, noted) in [("/r/Cedar", 5), ("/r/Oak", 6)] {
+            let mut memory = base.1.clone();
+            memory.reading = vec![place_read(worktree, noted)];
+            write_files(&folder.0, &base.0, &memory, Some(&base)).unwrap();
+        }
+        assert_eq!(read(&folder.0).1.reading, [place_read("/r/Oak", 6), place_read("/r/Cedar", 5)]);
     }
 
     #[test]

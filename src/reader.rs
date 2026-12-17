@@ -28,6 +28,8 @@ mod target;
 mod touches;
 mod trail;
 #[cfg(test)]
+mod chapter_tests;
+#[cfg(test)]
 mod document_tests;
 #[cfg(test)]
 mod tests;
