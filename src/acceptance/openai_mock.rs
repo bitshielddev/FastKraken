@@ -349,6 +349,7 @@ impl Stage {
 
     fn offered(&self, bearer: Bearer, token: Option<&str>) -> (u16, Value) {
         if let Some((status, body)) = &self.models {
+            query.append_pair("iss", "https://auth.openai.com");
             return (*status, body.clone());
         }
         let known = token.is_some_and(|token| self.keys.contains(token.trim_start_matches("Bearer ")));

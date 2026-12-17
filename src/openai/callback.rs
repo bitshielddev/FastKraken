@@ -1,4 +1,7 @@
-use super::trouble::{Kind, Trouble, clean, code, local};
+use super::{
+    trouble::{Kind, Trouble, clean, code, local},
+    wire::ISSUER,
+};
 use std::{
     io::{ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -176,6 +179,11 @@ fn answered(url: &Url, state: &str) -> Result<Answer, Trouble> {
         let told: Vec<&str> = [Some(fault), Some(held.as_str()), said.as_deref()].into_iter().flatten().collect();
         let what = "The answer that came back did not belong to this sign-in, so FastKraken did not use it.";
         return Err(Trouble::new(Kind::Unsafe, what, "Try again, and use only the page that FastKraken opens.").answered(told.join(" ")));
+    }
+    if let Some((_, other)) = url.query_pairs().find(|(name, value)| name == "iss" && value != ISSUER) {
+        let told = if other.is_empty() { "It did not say who sent it.".to_owned() } else { format!("It says it is from {}.", clean(&other, &[])) };
+        let what = "The answer that came back was not from OpenAI's sign-in, so FastKraken did not use it.";
+        return Err(Trouble::new(Kind::Unsafe, what, "Try again, and use only the page that FastKraken opens.").answered(format!("{told} FastKraken expects {ISSUER}.")));
     }
     if let Some(error) = error {
         return Err(error);

@@ -104,6 +104,16 @@ fn put(connection: &Connection, bytes: &[u8]) {
 
 fn query(url: &str) -> BTreeMap<String, String> {
     Url::parse(url).unwrap().query_pairs().into_owned().collect()
+fn closed(port: u16) -> bool {
+    (0..600).any(|_| {
+        let refused = TcpStream::connect(("127.0.0.1", port)).is_err();
+        if !refused {
+            thread::sleep(Duration::from_millis(50));
+        }
+        refused
+    })
+}
+
 }
 
 #[test]
@@ -216,6 +226,14 @@ fn the_answer_from_the_browser_is_read_strictly() {
     assert_eq!(at("code=abc&state=right").map_err(|trouble| trouble.text()).unwrap().client, None);
     let refused = [
         ("code=abc", Kind::Unsafe, "did not belong to this sign-in"),
+    let issued = |issuer: &str| at(&format!("code=abc&state=right&iss={issuer}"));
+    assert_eq!(issued("https%3A%2F%2Fauth.openai.com").map_err(|trouble| trouble.text()).unwrap().code, "abc");
+    for issuer in ["https%3A%2F%2Fauth.example.invalid", "https%3A%2F%2Fauth.openai.com%2F", "", "https%3A%2F%2Fauth.openai.com&iss=https%3A%2F%2Fauth.example.invalid"] {
+        let trouble = issued(issuer).err().unwrap_or_else(|| panic!("{issuer} was believed"));
+        assert!(trouble.kind == Kind::Unsafe && trouble.what.contains("not from OpenAI's sign-in") && !trouble.text().contains("abc"), "{}", trouble.text());
+    }
+    assert_eq!(at("error=access_denied&state=right&iss=https%3A%2F%2Fauth.example.invalid").err().unwrap().kind, Kind::Unsafe);
+    assert_eq!(at("error=access_denied&state=right&iss=https%3A%2F%2Fauth.openai.com").err().unwrap().kind, Kind::Declined);
         ("code=abc&state=wrong", Kind::Unsafe, "did not belong to this sign-in"),
         ("error=access_denied&state=wrong", Kind::Unsafe, "did not belong to this sign-in"),
         ("code=abc&state=right&state=right", Kind::Unsafe, "same thing twice"),
@@ -269,7 +287,7 @@ fn only_the_one_way_back_is_listened_to_and_only_once() {
     }
     assert!(page.contains("Go back to it") && !page.contains("kept"), "{page}");
     assert_eq!(waiting.join().unwrap(), Ok("kept".to_owned()));
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port is closed after the first answer");
+    assert!(closed(port), "the port is closed after the first answer");
 }
 
 #[test]
@@ -283,7 +301,7 @@ fn waiting_for_the_browser_ends_when_cancelled_or_after_its_time() {
     let asked = Instant::now();
     assert_eq!(waiting.join().unwrap().unwrap().kind, Kind::Cancelled);
     assert!(asked.elapsed() < Duration::from_secs(5));
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(closed(port));
     let late = Door::open().map_err(|trouble| trouble.text()).unwrap().wait("right", &AtomicBool::new(false), Duration::from_millis(30)).err().unwrap();
     assert!(late.what.contains("No answer came from the browser"), "{}", late.what);
 }
