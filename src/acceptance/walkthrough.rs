@@ -131,6 +131,7 @@ impl Replay<'_> {
         self.nothing_sent_since(mark, pages)?;
         same("The repository after asking for walkthroughs", &kept(&atlas)?, &before)?;
         self.the_branch_moves(&atlas, &courier).await?;
+        self.a_request_on_its_way(&atlas, &courier).await?;
         self.a_secret_waits(&atlas, &courier).await?;
         self.a_long_list(&atlas, &courier).await?;
         self.the_other_tab(&second, &courier).await?;
@@ -150,6 +151,7 @@ impl Replay<'_> {
             (tab.ui.reader.proposing() || tab.ui.reader.walkthroughs(), entry, rows, listed.map(|item| item.title).collect::<Vec<_>>())
         })?;
         same("What is offered while walkthroughs are off", &(proposing, entry, rows), &(false, None, Vec::new()))?;
+        same("The button while walkthroughs are off", &self.offered_in_the_toolbar()?, &None)?;
         let words = crate::reader::HELP.iter().flat_map(|(title, text)| [(*title).to_owned(), (*text).to_owned()]).chain(keys);
         match words.into_iter().find(|text| text.to_lowercase().contains("walkthrough") || text.contains("OpenAI")) {
             Some(text) => Err(format!("The help says {text:?} while walkthroughs are off").into()),
@@ -157,11 +159,17 @@ impl Replay<'_> {
         }
     }
 
+    fn offered_in_the_toolbar(&mut self) -> Result<Option<std::result::Result<(), &'static str>>> {
+        Ok(self.tab.read_with(self.cx, |tab, _| crate::reader::walkthrough_offer(&tab.ui))?)
+    }
+
     async fn look_without_sending(&mut self, atlas: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {
         self.rehearse(courier, LIMITS)?;
         let file = self.chosen_file()?;
+        same("The button once walkthroughs are on", &self.offered_in_the_toolbar()?, &Some(Ok(())))?;
         self.ask(Step::Open)?;
         self.previewed("the preview without an account").await?;
+        same("The button during the preview", &self.offered_in_the_toolbar()?, &None)?;
         let refusal = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview()?.refusal().cloned())?;
         same("What stops it without an account", &(refusal, self.preview_ready()?), &(Some(Refusal::Account), false))?;
         self.ask(Step::Generate)?;
@@ -395,6 +403,76 @@ impl Replay<'_> {
         self.read_closed().await
     }
 
+    async fn on_its_way(&mut self, courier: &Rehearsal, what: &str) -> Result<()> {
+        courier.hold(true);
+        self.ask(Step::Generate)?;
+        self.until(what, |tab| tab.ui.reader.sending() == Some(Sending::Going)).await
+    }
+
+    async fn arrived(&mut self, courier: &Rehearsal, what: &str) -> Result<()> {
+        courier.hold(false);
+        self.until(what, |tab| tab.ui.reader.sending().is_some_and(|sending| sending != Sending::Going)).await
+    }
+
+    async fn a_request_on_its_way(&mut self, atlas: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {
+        self.choose(&local(FEATURE), "branch.read")?;
+        self.seen("the branch before a slow request").await?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview before a slow request").await?;
+        let before = courier.sent().len();
+        self.ask(Step::Exact(true))?;
+        self.previewed("the exact text of a slow request").await?;
+        let shown = self.exact_text()?;
+        self.on_its_way(courier, "a request on its way").await?;
+        let contours = Key::File { at: None, path: "src/contours.rs".into() };
+        self.ask(Step::Include(contours.clone(), false))?;
+        self.ask(Step::IncludeAll(false))?;
+        self.ask(Step::Write(Format::Html))?;
+        self.arrived(courier, "the slow request sent").await?;
+        self.previewed("the preview after a slow request").await?;
+        let format = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().map(|preview| (preview.format(), preview.sending())))?;
+        same("The choices after a slow request", &(self.includes(&contours)?, format), &(true, Some((Format::Markdown, Sending::Sent))))?;
+        self.ask(Step::Exact(true))?;
+        self.previewed("the exact text of what was sent").await?;
+        let sent = courier.sent().pop().map(|request| format!("{}\n{}", request.instruction, request.input));
+        same("The exact text after a slow request", &(self.exact_text()?, courier.sent().len()), &(shown.clone(), before + 1))?;
+        same("The slow request", &sent, &shown)?;
+
+        self.ask(Step::Leave)?;
+        self.seen("the page after a slow request").await?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview of what was sent").await?;
+        let repeated = "This was already sent to Rehearsal, with the API key ending 4c7e. Generate walkthrough sends it again.";
+        same("What is said of the same request", &(self.preview_said()?.as_deref(), self.preview_ready()?), &(Some(repeated), true))?;
+        self.ask(Step::Include(contours.clone(), false))?;
+        same("What is said of another request", &self.preview_said()?, &None)?;
+        self.ask(Step::Include(contours, true))?;
+        same("What is said of the first one again", &self.preview_said()?.as_deref(), &Some(repeated))?;
+
+        for error in [None, Some("The line is down.")] {
+            courier.fail(error);
+            self.on_its_way(courier, "a request left behind").await?;
+            self.ask(Step::Leave)?;
+            self.seen("the page while a request is on its way").await?;
+            self.arrived(courier, "the end of a request left behind").await?;
+            self.ask(Step::Open)?;
+            self.previewed("the preview after a request left behind").await?;
+            same("What became of a request left behind", &(self.preview_said()?.as_deref(), self.preview_ready()?), &(Some(error.unwrap_or(repeated)), true))?;
+        }
+        let sent = courier.sent().len();
+        self.on_its_way(courier, "a request before the branch moves").await?;
+        let reef = atlas.commit(85, &[&atlas.id(FEATURE)?], &[Edit::write("src/reef.rs", "pub struct Reef;\n")], "Start the reefs")?;
+        atlas.branch(FEATURE, &reef)?;
+        self.tip_listed(FEATURE, &reef).await?;
+        self.arrived(courier, "a failure after the branch moved").await?;
+        self.previewed("the preview after a failure and a move").await?;
+        let told = self.preview_said()?.unwrap_or_default();
+        let said = (told.starts_with("The line is down. "), told.contains("after the request was sent"), told.contains("Nothing was sent"), courier.sent().len());
+        same("What is said of a request that left and failed", &said, &(true, true, false, sent + 1))?;
+        courier.fail(None);
+        self.read_closed().await
+    }
+
     async fn a_secret_waits(&mut self, atlas: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {
         let key = ["gh", "p_0123456789abcdefABCDEF0123456789abcd"].concat();
         let store = atlas.commit(82, &[&atlas.guide], &[Edit::write("src/store.rs", format!("const KEY: &str = \"{key}\";\n")), Edit::write("src/shelf.rs", "pub struct Shelf;\n")], "Store the sheets")?;
@@ -425,8 +503,28 @@ impl Replay<'_> {
         let rows = LIMITS.files + 3;
         let (top, count) = self.tab.read_with(self.cx, |tab, _| sight(tab))?.ok_or("No rows are listed")?;
         same("The rows listed at the top", &(top.start, count), &(0, rows))?;
+        let mut reached = None;
+        for _ in 0..160 {
+            self.key("tab")?;
+            self.until("the next control", |tab| tab.ui.reader.proposing()).await?;
+            let focused = self.tab.update(self.cx, |tab, window, _| tab.ui.reader.preview()?.focused(window))?;
+            if let Some((row, false)) = focused {
+                return Err(format!("Tab reached row {row}, which is out of sight").into());
+            }
+            reached = focused.map(|(row, _)| row).or(reached);
+            if reached == Some(45) {
+                break;
+            }
+        }
+        same("The row Tab reached", &reached, &Some(45))?;
         self.key("end")?;
         self.previewed("the end of many files").await?;
+        self.key("escape")?;
+        self.until("the page after Escape from a row", |tab| tab.ui.reader.open() && !tab.ui.reader.proposing()).await?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview of many files again").await?;
+        self.key("end")?;
+        self.previewed("the end of many files again").await?;
         let (end, _) = self.tab.read_with(self.cx, |tab, _| sight(tab))?.ok_or("No rows are listed")?;
         same("The rows listed at the end", &(end.end, end.start > 200), &(rows, true))?;
         let request = self.sent_once_more(courier, "the request for many files").await?;
