@@ -593,6 +593,8 @@ fn a_second_workspace_of_the_same_person_is_a_connection_of_its_own() {
     let paid = |directory: &Path| Connected { office: desk.office.clone(), directory: directory.to_owned() }.account().unwrap();
     assert_eq!((paid(&atlas).name, paid(&orchard).name), (personal.name.clone(), work.name.clone()));
 
+    assert_eq!((desk.office.twin(&work), desk.office.twin(&personal)), (Some(personal.clone()), Some(work.clone())));
+
     let (again, _) = desk.sign_in(Who::Saved { id: work.id.clone(), consent: false }).ended.map_err(|trouble| trouble.text()).unwrap();
     assert_eq!(again, work);
     assert_eq!((desk.office.lend(&personal.id).map_err(|trouble| trouble.text()).unwrap().bearer(), desk.office.connections().len()), (lent.as_str(), 2));

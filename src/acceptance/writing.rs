@@ -137,6 +137,7 @@ impl Replay<'_> {
         self.left_for_something_else(&atlas, fake, &plan).await?;
         self.behind_another_tab(dir, fake).await?;
         self.commits_arrive_meanwhile(&atlas, fake).await?;
+        self.removed_while_it_writes(fake, &plan).await?;
         let keys = fake.generations().iter().filter(|made| made.bearer == Bearer::Key).map(|made| made.body["max_output_tokens"].is_null()).collect::<Vec<_>>();
         same("The requests paid by key without a limit", &keys.contains(&true), &false)?;
         self.pass();
@@ -399,6 +400,47 @@ impl Replay<'_> {
         same("What a fresh preview holds", &(request.input.contains("src/coast.rs"), held >= Some(commits)), &(true, true))?;
         self.cx.background_executor().timer(Duration::from_millis(50)).await;
         same("The requests after a new commit", &fake.generations().len(), &count)?;
+        self.read_closed().await
+    }
+    async fn removed_while_it_writes(&mut self, fake: &Fake, plan: &str) -> Result<()> {
+        let listed = |replay: &mut Self| replay.cx.update(|cx| openai::office(cx).connections().into_iter().filter(|held| held.means == Means::Plan).map(|held| (held.id.clone(), held.title())).collect::<Vec<_>>());
+        let payer = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| Some(tab.ui.reader.preview()?.account()?.name.clone()));
+        self.choose(&local(FEATURE), "branch.read")?;
+        self.seen("the branch before an account is removed").await?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview before an account is removed").await?;
+        let (first, before) = (payer(self)?.ok_or("Nobody pays")?, listed(self)?);
+        let live = fake.set(|stage| stage.live());
+        self.action(Action::OpenAi(openai::Action::Connect))?;
+        self.signing_in(openai::Who::New { client: None }, "the same account signed in twice").await?;
+        self.notice_says(&format!("{first} was already in the list"))?;
+        let second = format!("{first} (2)");
+        let both = listed(self)?;
+        let added = both.iter().find(|(id, _)| before.iter().all(|(held, _)| held != id)).cloned().ok_or("The second sign-in is not listed")?;
+        same("The second sign-in", &(both.len(), &added.1, payer(self)?, fake.set(|stage| stage.live())), &(before.len() + 1, &second, Some(second.clone()), live + 1))?;
+
+        let count = self.on_air(fake, "a walkthrough whose account is removed").await?;
+        fake.set(|stage| stage.lingering = true);
+        self.action(Action::OpenAi(openai::Action::Remove(added.0.clone())))?;
+        self.until("the question before removing", |tab| tab.ui.prompt.open()).await?;
+        self.action(Action::Prompt(crate::prompt::Action::Confirm))?;
+        self.hung_up(fake, "removing the account").await?;
+        let state = self.tab.read_with(self.cx, |tab, _| (tab.ui.openai.busy(), tab.ui.reader.writing(), tab.ui.reader.walkthrough().is_some()))?;
+        same("What a removal that takes its time leaves", &state, &(true, false, false))?;
+        fake.set(|stage| stage.lingering = false);
+        self.until("the account removed", |tab| !tab.ui.openai.busy()).await?;
+        self.previewed("the preview without the removed account").await?;
+        let left = (listed(self)?, payer(self)?, fake.set(|stage| stage.live()), self.article_there()?, fake.generations().len());
+        same("What removing leaves", &left, &(before.clone(), None, live, None, count))?;
+        self.ask(Step::Generate)?;
+        self.previewed("nothing without the removed account").await?;
+        same("The requests without the removed account", &fake.generations().len(), &count)?;
+
+        self.action(Action::OpenAi(openai::Action::Connect))?;
+        self.action(Action::OpenAi(openai::Action::Choose(Some(plan.to_owned()))))?;
+        self.previewed("the preview for the account that stayed").await?;
+        same("Who pays once the other is chosen", &payer(self)?, &Some(first))?;
+        self.written(fake, "a walkthrough by the account that stayed").await?;
         self.read_closed().await
     }
 }

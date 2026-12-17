@@ -372,6 +372,7 @@ fn finished(tab: &mut Tab, outcome: Outcome, new: bool, cx: &mut Context<Tab>) {
             Err(trouble) => tab.ui.openai.turn(Page::Failed(trouble, outcome.again), cx),
             Ok(elsewhere) => {
                 tab.ui.openai.added = None;
+                let twin = office.twin(&connection).filter(|_| new);
                 if let Some(trouble) = told {
                     tab.ui.openai.turn(Page::Unchecked(trouble, connection.title()), cx);
                 } else if elsewhere.is_some() {
@@ -379,10 +380,15 @@ fn finished(tab: &mut Tab, outcome: Outcome, new: bool, cx: &mut Context<Tab>) {
                     tab.ui.openai.told = elsewhere;
                 } else if office.welcomed() {
                     tab.ui.openai.turn(Page::Closed, cx);
-                    tab.ui.notices.show(joined(&connection, None));
+                    if twin.is_none() {
+                        tab.ui.notices.show(joined(&connection, None));
+                    }
                 } else {
                     let _ = office.welcome();
                     tab.ui.openai.turn(Page::Welcome, cx);
+                }
+                if let Some(twin) = twin {
+                    tab.ui.notices.show(doubled(&connection, &twin));
                 }
             }
         },
@@ -421,6 +427,12 @@ fn joined(connection: &Connection, told: Option<Trouble>) -> Notice {
         Some(told) => Notice::new(Tone::Info, title, format!("One thing to know: {}", told.text())).sticky(),
         None => Notice::new(Tone::Success, title, "Nothing is sent until you choose Generate walkthrough."),
     }
+}
+
+fn doubled(connection: &Connection, twin: &Connection) -> Notice {
+    let title = format!("Signed in as {}", connection.title());
+    let text = format!("{} was already in the list. Both are kept, because OpenAI does not say whether they are for the same workspace. If they are, remove one of them in Preferences, under OpenAI.", twin.title());
+    Notice::new(Tone::Info, title, text).sticky()
 }
 
 fn save_key(tab: &mut Tab, office: Arc<Office>, cx: &mut Context<Tab>) {

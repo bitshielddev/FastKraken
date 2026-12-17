@@ -313,6 +313,11 @@ impl Office {
         guard(&self.saved).find(id).cloned()
     }
 
+    pub(super) fn twin(&self, connection: &Connection) -> Option<Connection> {
+        let same = |other: &&Connection| other.id != connection.id && other.subject.is_some() && other.subject == connection.subject;
+        guard(&self.saved).connections.iter().find(same).cloned()
+    }
+
     pub(crate) fn chosen(&self, directory: &Path) -> Choice {
         let saved = guard(&self.saved);
         let bytes = directory.as_os_str().as_bytes();
