@@ -668,9 +668,9 @@ impl Replay<'_> {
             return Err(format!("The start screen lists {rows:?}").into());
         }
 
-        self.type_keys("birch")?;
+        self.type_keys("birchhollow")?;
         if self.start_rows()? != [("Birch-hollow".to_owned(), true)] {
-            return Err(format!("\"birch\" lists {:?}", self.start_rows()?).into());
+            return Err(format!("\"birchhollow\" lists {:?}", self.start_rows()?).into());
         }
         self.key("enter")?;
         let title = "Birch-hollow no longer exists";
