@@ -232,6 +232,12 @@ mod tests {
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         drop(UnixListener::bind(&at).unwrap());
         assert!(at.exists());
+        for _ in 0..500 {
+            if UnixStream::connect(&at).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(hand_over(&at, Path::new("/tmp/trail")), Ok(Handed::Alone));
         let (send, received) = mpsc::channel();
         let _listener = Listener::bind(&at, move |path| send.send(path).is_ok()).unwrap();
