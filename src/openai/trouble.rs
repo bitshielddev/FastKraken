@@ -51,10 +51,23 @@ impl Trouble {
         self
     }
 
+    pub(super) fn traced(mut self, request: Option<&str>) -> Self {
+        let request = request.and_then(code).filter(|request| self.kind != Kind::Cancelled && !self.text().contains(request));
+        if let Some(request) = request {
+            let parts = [self.answer.take(), Some(traced(&request))];
+            self.answer = Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" "));
+        }
+        self
+    }
+
     pub(crate) fn text(&self) -> String {
         let parts = [Some(self.what.as_str()), self.answer.as_deref(), Some(self.next.as_str())];
         parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
     }
+}
+
+pub(super) fn traced(request: &str) -> String {
+    format!("OpenAI's ID for the request is {request}.")
 }
 
 pub(super) fn stored(error: String) -> Trouble {

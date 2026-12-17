@@ -643,6 +643,7 @@ fn a_plan_that_could_not_be_checked_is_told_after_signing_in() {
         let (connection, told) = desk.sign_in(new()).ended.map_err(|trouble| trouble.text()).unwrap();
         let told = told.unwrap_or_else(|| panic!("{status} {body} passed for a plan that works"));
         assert!(told.kind == kind && told.text().contains(words), "{status} {body}: {}", told.text());
+        assert!(told.text().contains("req_replay"), "{}", told.text());
         assert!(!told.text().contains("Allow plan use"), "{}", told.text());
         assert_eq!(desk.office.find(&connection.id).unwrap().health, Health::Ready);
     }

@@ -225,7 +225,8 @@ fn aid<T: Desk>(help: Help, cx: &Context<T>) -> Stateful<Div> {
         Help::Model => ("Choose another model", act(Step::Models(true))),
         Help::Again => ("Ask again", act(Step::FindModels)),
     };
-    kit::btn("reader-help-with-it", label).small().on(action, cx)
+    let button = kit::btn("reader-help-with-it", label).small();
+    if help == Help::Usage { button.primary() } else { button }.on(action, cx)
 }
 
 fn said<T: Desk>(told: &Told, cx: &Context<T>) -> Div {
@@ -504,6 +505,10 @@ fn unconnected(proposal: &Proposal) -> bool {
     proposal.material.is_some() && proposal.account.is_none() && !proposal.rehearsed
 }
 
+pub(super) fn limited(proposal: &Proposal) -> bool {
+    proposal.exact.is_none() && proposal.told.as_ref().is_some_and(|told| told.help == Some(Help::Usage))
+}
+
 fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
     let busy = proposal.reading || matches!(proposal.sending, Sending::Checking | Sending::Going);
     let told = proposal.told.as_ref().filter(|_| proposal.exact.is_some());
@@ -519,7 +524,8 @@ fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
     } else if unconnected(proposal) {
         kit::btn("reader-connect-first", CONNECT).primary().on(view::Action::OpenAi(Connect), cx)
     } else {
-        kit::btn("reader-generate", "Generate walkthrough").primary().enabled(proposal.ready()).on(act(Step::Generate), cx)
+        let button = kit::btn("reader-generate", "Generate walkthrough").enabled(proposal.ready());
+        if limited(proposal) { button } else { button.primary() }.on(act(Step::Generate), cx)
     };
     div()
         .min_h(px(48.))

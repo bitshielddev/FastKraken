@@ -41,7 +41,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "What leaves this computer",
-        "Only what is ticked in the preview: commit messages, changed lines and the lines around them. FastKraken adds no authors, dates or commit IDs, no uncommitted changes, and not where the repository is. It asks OpenAI not to store the response for later retrieval. OpenAI's own terms say what else it may keep, and for how long.",
+        "What is ticked in the preview: commit messages, file names, changed lines and the lines around them. The names of the branches being compared, the numbers of commits and files, and any note in the preview always go with it. FastKraken adds no authors, dates or commit IDs, no uncommitted changes, and not where the repository is. It asks OpenAI not to store the response for later retrieval. OpenAI's own terms say what else it may keep, and for how long.",
     ),
     (
         "While it is written",

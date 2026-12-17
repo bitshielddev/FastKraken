@@ -1457,10 +1457,42 @@ impl Replay<'_> {
         same("The file once the key is let go", &shown, &(Some(last.clone()), atlas.git(&["show", &format!("{oid}:{last}")])?))?;
         self.cx.background_executor().timer(quiet).await;
         let held = crate::activity::newest() - mark;
-        if one == 0 || held >= one * (COUNT as u64 - 2) {
+        if one == 0 || held > one * COUNT as u64 / 2 {
             return Err(format!("{one} commands read one file, and {held} ran while the key was held").into());
         }
+        self.cx.background_executor().timer(quiet).await;
         same("The file a moment later", &(self.chosen_file()?, crate::activity::newest() - mark), &(Some(last), held))?;
+        self.read_closed().await?;
+
+        let mut tips = vec![atlas.lines.clone()];
+        for index in 1..=COUNT {
+            let edit = Edit::write("sheets/index.txt", format!("Sheet {index}\n"));
+            tips.push(atlas.commit(76 + index as u64, &[&tips[index - 1]], &[edit], &format!("List sheet {index}"))?);
+        }
+        let place = "origin/sheets".to_owned();
+        self.read_action(Read::Open(Scope::Pushed { place, old: tips[0].clone(), new: tips[COUNT].clone() }))?;
+        self.landed("a push of many commits").await?;
+        self.chapters("the first of many chapters").await?;
+        self.cx.background_executor().timer(quiet).await;
+        let mark = crate::activity::newest();
+        self.key("alt-right")?;
+        self.landed("the second of many chapters").await?;
+        self.cx.background_executor().timer(quiet).await;
+        let one = crate::activity::newest() - mark;
+        let mark = crate::activity::newest();
+        for _ in 2..COUNT {
+            self.key("alt-right")?;
+        }
+        self.landed("the last of many chapters").await?;
+        self.says(&format!("List sheet {COUNT}"))?;
+        self.cx.background_executor().timer(quiet).await;
+        let held = crate::activity::newest() - mark;
+        if one == 0 || held > one * COUNT as u64 / 2 {
+            return Err(format!("{one} commands read one chapter, and {held} ran while the key was held").into());
+        }
+        self.cx.background_executor().timer(quiet).await;
+        let there = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.chapter().cloned())?;
+        same("The chapter a moment later", &(there.as_ref(), crate::activity::newest() - mark), &(tips.last(), held))?;
         self.read_closed().await
     }
 

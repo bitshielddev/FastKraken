@@ -22,7 +22,7 @@ const ROW: f32 = 57.;
 const AROUND: f32 = 403.;
 const NOTE: f32 = 64.;
 const USES: &str = "When you generate a walkthrough, it uses your ChatGPT plan, or your ChatGPT credits if you allow that. In ChatGPT you can see what is used, set a limit for FastKraken and choose whether it may use credits.";
-const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough, and only what is ticked there.";
+const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough: what is ticked there, the names of the compared branches, and a few counts and notes. The exact text can be read first.";
 
 fn act(action: Action) -> view::Action {
     view::Action::OpenAi(action)

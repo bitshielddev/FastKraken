@@ -86,7 +86,7 @@ impl Replay<'_> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.openai.page().clone())?)
     }
 
-    fn failure(&mut self) -> Result<(Kind, String, Who)> {
+    pub(super) fn failure(&mut self) -> Result<(Kind, String, Who)> {
         match self.page()? {
             Page::Failed(trouble, again) => Ok((trouble.kind, trouble.text(), again)),
             page => Err(format!("Expected a failure, got {page:?}").into()),

@@ -30,7 +30,7 @@ use crate::{
     storage,
     view::{self, CommitInput, Tone, Ui},
 };
-use gpui::{App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, Global, ScrollHandle, Window, prelude::*};
+use gpui::{App, BorrowAppContext, Context, Entity, FocusHandle, Focusable, Global, ScrollHandle, Subscription, Window, prelude::*};
 use signin::{Heard, Outcome};
 use std::{
     cell::Cell,
@@ -138,6 +138,7 @@ pub(crate) struct State {
     stops: Vec<[FocusHandle; 2]>,
     followed: Cell<Option<usize>>,
     pressed: Rc<Cell<bool>>,
+    _heard: Subscription,
 }
 
 impl State {
@@ -146,15 +147,14 @@ impl State {
         let key = cx.new(|cx| CommitInput::secret(cx, "sk-…"));
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         cx.observe(&key, |_, _, cx| cx.notify()).detach();
-        cx.observe_global::<Shared>(|tab, cx| {
+        let heard = cx.observe_global::<Shared>(|tab, cx| {
             attach(tab, cx);
             let rows = shared(cx).map_or(0, |office| office.connections().len());
             let stops = &mut tab.ui.openai.stops;
             stops.resize_with(rows.max(stops.len()), || std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
             crate::reader::account_changed(tab, cx);
             cx.notify();
-        })
-        .detach();
+        });
         Self {
             page: Page::Closed,
             directory: None,
@@ -170,6 +170,7 @@ impl State {
             stops: Vec::new(),
             followed: Cell::new(None),
             pressed: Rc::default(),
+            _heard: heard,
         }
     }
 
@@ -371,8 +372,8 @@ fn finished(tab: &mut Tab, outcome: Outcome, new: bool, cx: &mut Context<Tab>) {
         Ok((connection, told)) => match take_up(&tab.ui.openai, &office, &connection, new) {
             Err(trouble) => tab.ui.openai.turn(Page::Failed(trouble, outcome.again), cx),
             Ok(elsewhere) => {
-                tab.ui.openai.added = None;
-                let twin = office.twin(&connection).filter(|_| new);
+                let added = tab.ui.openai.added.take();
+                let twin = office.twin(&connection).filter(|_| new || added.as_ref() == Some(&connection.id));
                 if let Some(trouble) = told {
                     tab.ui.openai.turn(Page::Unchecked(trouble, connection.title()), cx);
                 } else if elsewhere.is_some() {

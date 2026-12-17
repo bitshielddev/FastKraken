@@ -80,6 +80,10 @@ impl Reply {
     fn said(&self, secrets: &[&str]) -> Said {
         Said::read(self.status, &self.body, self.request.clone(), secrets)
     }
+
+    fn traced(&self, trouble: Trouble) -> Trouble {
+        trouble.traced(self.request.as_deref())
+    }
 }
 
 pub(super) enum Renewed {
@@ -177,7 +181,7 @@ impl Service {
             Err(_) if bytes.is_empty() => Value::Null,
             Err(_) if !(200..300).contains(&status) => json!({"detail": format!("a page ({kind}) instead of data")}),
             Err(_) => {
-                return Err(Trouble::new(Kind::Refused, format!("OpenAI answered {status} at {}, but not with the data FastKraken expects.", host(place)), LATER));
+                return Err(Trouble::new(Kind::Refused, format!("OpenAI answered {status} at {}, but not with the data FastKraken expects.", host(place)), LATER).traced(request.as_deref()));
             }
         };
         Ok(Reply { status, body, request })
@@ -214,8 +218,8 @@ impl Service {
             let said = reply.said(&secrets);
             return Err(refused(&said, "OpenAI did not complete the sign-in.", "Try again. The code from the browser works only once and for a short time."));
         }
-        let grant = Grant::read(&reply.body, None, now)?;
-        let nameless = || Trouble::new(Kind::Refused, "OpenAI's answer to the sign-in was incomplete. It did not say who signed in, so nothing was saved.", LATER).answered(held(&reply.body));
+        let grant = Grant::read(&reply.body, None, now).map_err(|trouble| reply.traced(trouble))?;
+        let nameless = || Trouble::new(Kind::Refused, "OpenAI's answer to the sign-in was incomplete. It did not say who signed in, so nothing was saved.", LATER).answered(held(&reply.body)).traced(reply.request.as_deref());
         let identity = reply.body["id_token"].as_str().filter(|token| !token.is_empty()).map(str::to_owned).ok_or_else(nameless);
         Ok((grant, identity))
     }
@@ -234,7 +238,7 @@ impl Service {
             &[("grant_type", "refresh_token"), ("client_id", client), ("refresh_token", &grant.refresh), ("resource", RESOURCE)],
         )?;
         if reply.status == 200 && reply.body["error"].is_null() {
-            return Grant::read(&reply.body, Some(grant), now).map(Renewed::Fresh);
+            return Grant::read(&reply.body, Some(grant), now).map(Renewed::Fresh).map_err(|trouble| reply.traced(trouble));
         }
         let said = reply.said(&[&grant.refresh, &grant.access]);
         if said.coded(OVER) {
@@ -256,11 +260,11 @@ impl Service {
         let place = reply.body["revocation_endpoint"].as_str().unwrap_or_default();
         let same = Url::parse(place).is_ok_and(|url| url.origin().ascii_serialization() == self.sign_in && url.username().is_empty() && url.password().is_none());
         if place.is_empty() {
-            return Err(Trouble::new(Kind::Refused, "OpenAI did not name its sign-out address.", "").answered(held(&reply.body)));
+            return Err(Trouble::new(Kind::Refused, "OpenAI did not name its sign-out address.", "").answered(held(&reply.body)).traced(reply.request.as_deref()));
         }
         if !same {
             let led = Url::parse(place).map_or_else(|_| "somewhere FastKraken cannot read".to_owned(), |url| clean(&url.origin().ascii_serialization(), &[]));
-            return Err(Trouble::new(Kind::Unsafe, "OpenAI's sign-out address led somewhere else, so nothing was sent to it.", "").answered(format!("It led to {led}. FastKraken expects {}.", self.sign_in)));
+            return Err(Trouble::new(Kind::Unsafe, "OpenAI's sign-out address led somewhere else, so nothing was sent to it.", "").answered(format!("It led to {led}. FastKraken expects {}.", self.sign_in)).traced(reply.request.as_deref()));
         }
         Ok(place.to_owned())
     }
@@ -296,7 +300,7 @@ impl Service {
             Means::Key => ("data", "id", "id"),
         };
         let listed = reply.body[list].as_array().ok_or_else(|| {
-            Trouble::new(Kind::Refused, "OpenAI's list of models was not in the form FastKraken expects.", LATER).answered(held(&reply.body))
+            Trouble::new(Kind::Refused, "OpenAI's list of models was not in the form FastKraken expects.", LATER).answered(held(&reply.body)).traced(reply.request.as_deref())
         })?;
         let shown = listed.iter().filter(|model| means == Means::Key || model["visibility"] == "list");
         let word = |value: &Value| value.as_str().map(|text| clean(text, &[])).filter(|text| !text.is_empty());
@@ -306,7 +310,7 @@ impl Service {
                 Some(first) => format!("It listed {}. {}", listed.len(), shape("The first", first)),
                 None => "The list was empty.".to_owned(),
             };
-            return Err(Trouble::new(Kind::Refused, "OpenAI's list of models held none that FastKraken can use.", LATER).answered(told));
+            return Err(Trouble::new(Kind::Refused, "OpenAI's list of models held none that FastKraken can use.", LATER).answered(told).traced(reply.request.as_deref()));
         }
         Ok(models)
     }

@@ -1,6 +1,6 @@
 use super::{
     stream::{End, Events, Writing},
-    trouble::{Kind, Said, Trouble, clean, code},
+    trouble::{Kind, Said, Trouble, clean, code, traced},
     wire::{self, LATER, Service, reason},
 };
 use crate::reader::{Flight, Means, Model};
@@ -139,14 +139,6 @@ pub(super) fn interrupted(why: &str) -> Trouble {
 
 fn garbled() -> Trouble {
     Trouble::new(Kind::Cut, "OpenAI's answer was not in the form FastKraken expects, so no article can be shown.", format!("{COUNTED} If it keeps happening, this version of FastKraken may no longer match OpenAI's service."))
-}
-
-fn traced(mut trouble: Trouble, request: Option<&str>) -> Trouble {
-    if let Some(request) = request.filter(|request| trouble.kind != Kind::Cancelled && !trouble.text().contains(*request)) {
-        let parts = [trouble.answer.take(), Some(format!("OpenAI's ID for the request is {request}."))];
-        trouble.answer = Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" "));
-    }
-    trouble
 }
 
 fn ended(asked: &Asked, end: End, request: Option<&str>) -> Result<String, Trouble> {
@@ -294,10 +286,13 @@ impl Service {
             return Err(refused(asked, &Said::read(status, &told, request, &[asked.bearer]), wait));
         }
         if !kind.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")) {
-            return Err(traced(garbled(), request.as_deref()));
+            return Err(garbled().traced(request.as_deref()));
+        }
+        if let Some(request) = &request {
+            flight.trace(traced(request));
         }
         let end = listen(asked, response, patience, flight);
-        end.and_then(|end| ended(asked, end, request.as_deref())).map_err(|trouble| traced(trouble, request.as_deref()))
+        end.and_then(|end| ended(asked, end, request.as_deref())).map_err(|trouble| trouble.traced(request.as_deref()))
     }
 }
 

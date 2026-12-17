@@ -1,5 +1,5 @@
 use super::{
-    openai_mock::{Act, Bearer, Fake, Generation, Script, event, started},
+    openai_mock::{Act, Bearer, Consent, Fake, Generation, Script, event, started},
     reader::{lines, local, same},
     walkthrough::COMMAND,
     *,
@@ -14,6 +14,7 @@ use crate::{
     tabs,
 };
 
+const SHORE: &str = "survey/shore";
 const HALF: &str = "The half that was written before the line broke";
 
 fn finished() -> Act {
@@ -137,6 +138,8 @@ impl Replay<'_> {
         self.left_for_something_else(&atlas, fake, &plan).await?;
         self.behind_another_tab(dir, fake).await?;
         self.commits_arrive_meanwhile(&atlas, fake).await?;
+        self.pushed_once_it_is_written(&atlas, fake).await?;
+        self.pushed_or_deleted_while_it_writes(&atlas, fake).await?;
         self.removed_while_it_writes(fake, &plan).await?;
         let keys = fake.generations().iter().filter(|made| made.bearer == Bearer::Key).map(|made| made.body["max_output_tokens"].is_null()).collect::<Vec<_>>();
         same("The requests paid by key without a limit", &keys.contains(&true), &false)?;
@@ -185,6 +188,8 @@ impl Replay<'_> {
             let answer = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview().and_then(|preview| preview.answer().map(str::to_owned)))?;
             if words.starts_with("It begins") {
                 same("What can be copied", &self.answer_copied()?.as_deref(), &Some("Sorry, I cannot tell."))?;
+                let told = self.failed_with()?.0;
+                same("Whether the request can be named", &told.contains("OpenAI's ID for the request is req_written."), &true)?;
             } else {
                 same("The answer kept", &answer, &None)?;
             }
@@ -402,6 +407,131 @@ impl Replay<'_> {
         same("The requests after a new commit", &fake.generations().len(), &count)?;
         self.read_closed().await
     }
+
+    async fn shore_unpushed(&mut self, atlas: &Atlas, what: &str) -> Result<()> {
+        atlas.git(&["push", "--quiet", "--force", "origin", &format!("{}:refs/heads/{SHORE}", atlas.lines)])?;
+        atlas.branch(SHORE, &atlas.guide)?;
+        self.tip_listed(SHORE, &atlas.guide).await?;
+        let base = Base::Ref(format!("refs/remotes/origin/{SHORE}").into());
+        self.read_action(Read::Open(Scope::Branch { branch: SHORE.into(), base }))?;
+        let tip = atlas.guide.clone();
+        self.until(what, move |tab| tab.ui.reader.resolved().is_some_and(|found| found.commits.len() == 3 && found.commits.contains(&tip))).await?;
+        self.landed(what).await
+    }
+
+    async fn shore_pushed(&mut self, atlas: &Atlas) -> Result<()> {
+        atlas.git(&["push", "--quiet", "origin", SHORE])?;
+        self.action(Action::Refresh)?;
+        self.until("nothing left to read after a push", |tab| tab.ui.reader.resolved().is_some_and(|found| found.commits.is_empty())).await
+    }
+
+    fn blank_or_trouble(&mut self) -> Result<Option<String>> {
+        self.tab.read_with(self.cx, |tab, _| tab.ui.reader.trouble().or_else(|| tab.ui.reader.blank())).map_err(Into::into)
+    }
+
+    fn since(&mut self) -> Result<String> {
+        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.since())?.unwrap_or_default())
+    }
+
+    async fn pushed_once_it_is_written(&mut self, atlas: &Atlas, fake: &Fake) -> Result<()> {
+        self.shore_unpushed(atlas, "a branch that will be pushed").await?;
+        self.written(fake, "a walkthrough of unpushed commits").await?;
+        let count = fake.generations().len();
+        self.shore_pushed(atlas).await?;
+        self.landed("the article after a push").await?;
+        self.says("Every fifth line now says how high it is")?;
+        let state = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| (tab.ui.reader.telling(), tab.ui.reader.outdated()));
+        same("The article after a push", &(state(self)?, self.blank_or_trouble()?), &((true, true), None))?;
+        same("What the article says of the push", &self.since()?.contains("no commits left to read here"), &true)?;
+        self.read_action(Read::Follow(To::Cite(0)))?;
+        self.landed("an excerpt after a push").await?;
+        self.read_action(Read::Follow(To::Source(0)))?;
+        self.landed("a source after a push").await?;
+        same("Where a source leads after a push", &state(self)?, &(true, true))?;
+        self.ask(Step::Open)?;
+        same("A preview of nothing", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.proposing())?, &false)?;
+        self.read_action(Read::Tell(false))?;
+        self.landed("no commits beside the article").await?;
+        same("The original commits after a push", &(state(self)?.0, self.blank_or_trouble()?), &(false, Some("No commits to read".to_owned())))?;
+        self.read_action(Read::Tell(true))?;
+        self.landed("the article again after a push").await?;
+        self.says("Every fifth line now says how high it is")?;
+        self.read_action(Read::Tell(false))?;
+
+        let cove = atlas.commit(92, &[&atlas.guide], &[Edit::write("src/cove.rs", "pub struct Cove;\n")], "Start the cove")?;
+        atlas.branch(SHORE, &cove)?;
+        self.tip_listed(SHORE, &cove).await?;
+        let tip = cove.clone();
+        self.until("a commit after the push", move |tab| tab.ui.reader.resolved().is_some_and(|found| found.commits == [tip.clone()])).await?;
+        self.landed("the chapter of a commit after the push").await?;
+        self.says("Start the cove")?;
+        same("The chapter after the push", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.chapter().cloned())?, &Some(cove))?;
+        atlas.branch(SHORE, &atlas.guide)?;
+        atlas.git(&["update-ref", "-d", &format!("refs/heads/{SHORE}")])?;
+        self.action(Action::Refresh)?;
+        self.until("the branch of the article deleted", |tab| tab.ui.reader.trouble().is_some()).await?;
+        self.read_action(Read::Tell(true))?;
+        self.landed("the article of a deleted branch").await?;
+        self.says("Every fifth line now says how high it is")?;
+        same("The article of a deleted branch", &(state(self)?, self.since()?.contains("no longer exists")), &((true, true), true))?;
+        same("The requests for an article that was kept", &fake.generations().len(), &count)?;
+        self.read_closed().await
+    }
+
+    async fn pushed_or_deleted_while_it_writes(&mut self, atlas: &Atlas, fake: &Fake) -> Result<()> {
+        let there = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| (tab.ui.reader.proposing(), tab.ui.reader.writing()));
+        self.shore_unpushed(atlas, "a branch pushed while it is written about").await?;
+        self.on_air(fake, "a walkthrough overtaken by a push").await?;
+        self.shore_pushed(atlas).await?;
+        same("The waiting page after a push", &(there(self)?, self.blank_or_trouble()?), &((true, true), None))?;
+        self.key("escape")?;
+        same("The page behind it after a push", &(there(self)?, self.blank_or_trouble()?), &((false, true), Some("No commits to read".to_owned())))?;
+        self.key("escape")?;
+        same("Where Escape leads after a push", &there(self)?, &(true, true))?;
+        self.ask(Step::Cancel)?;
+        self.hung_up(fake, "cancelling after a push").await?;
+        same("The notice after cancelling", &self.latest_notice()?.0, &"The walkthrough was cancelled".to_owned())?;
+        same("The page after cancelling", &(there(self)?, self.blank_or_trouble()?), &((false, false), Some("No commits to read".to_owned())))?;
+        self.key("escape")?;
+        self.until("Reader closed by one Escape", |tab| !tab.ui.reader.open()).await?;
+
+        self.shore_unpushed(atlas, "a branch deleted while it is written about").await?;
+        let count = self.on_air(fake, "a walkthrough whose branch is deleted").await?;
+        self.ask(Step::Leave)?;
+        atlas.git(&["update-ref", "-d", &format!("refs/heads/{SHORE}")])?;
+        self.action(Action::Refresh)?;
+        self.until("the branch deleted meanwhile", |tab| tab.ui.reader.trouble().is_some_and(|told| told.contains("no longer exists"))).await?;
+        self.ask(Step::Open)?;
+        same("The way back to the waiting page", &there(self)?, &(true, true))?;
+        self.ask(Step::Leave)?;
+        fake.set(|stage| stage.paused = false);
+        self.until("the article of a branch deleted meanwhile", |tab| tab.ui.reader.walkthrough().is_some() && !tab.ui.reader.writing()).await?;
+        self.take_notice("The walkthrough is ready", "Read it")?;
+        self.landed("the article opened from its notice").await?;
+        self.says("Every fifth line now says how high it is")?;
+        same("The article opened from its notice", &(self.since()?.contains("no longer exists"), fake.generations().len()), &(true, count))?;
+        self.read_closed().await?;
+
+        self.shore_unpushed(atlas, "a branch whose article fails after a push").await?;
+        self.ask(Step::Open)?;
+        self.previewed("the preview before a failure after a push").await?;
+        fake.set(|stage| stage.paused = true);
+        fake.answer(Script::streamed([started("<h1>Half</h1>"), vec![Act::Hold, Act::Cut]].concat()));
+        self.ask(Step::Generate)?;
+        self.until("a request that will fail", |tab| tab.ui.reader.preview().is_some_and(|preview| matches!(preview.stage(), Some(Stage::Writing(_))))).await?;
+        self.shore_pushed(atlas).await?;
+        fake.set(|stage| stage.paused = false);
+        self.until("the failure after a push", |tab| !tab.ui.reader.writing()).await?;
+        let (title, text) = self.latest_notice()?;
+        same("The notice of a failure after a push", &(title.as_str(), text.contains("The article stopped before its end")), &("The walkthrough was not written", true))?;
+        same("The page after a failure", &(there(self)?, self.blank_or_trouble()?), &((false, false), Some("No commits to read".to_owned())))?;
+        self.read_closed().await
+    }
+
+    fn latest_notice(&mut self) -> Result<(String, String)> {
+        self.tab.read_with(self.cx, |tab, _| tab.ui.notices.newest().map(|notice| (notice.title.clone(), notice.text())))?.ok_or_else(|| "There is no notice".into())
+    }
+
     async fn removed_while_it_writes(&mut self, fake: &Fake, plan: &str) -> Result<()> {
         let listed = |replay: &mut Self| replay.cx.update(|cx| openai::office(cx).connections().into_iter().filter(|held| held.means == Means::Plan).map(|held| (held.id.clone(), held.title())).collect::<Vec<_>>());
         let payer = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| Some(tab.ui.reader.preview()?.account()?.name.clone()));
@@ -410,11 +540,25 @@ impl Replay<'_> {
         self.ask(Step::Open)?;
         self.previewed("the preview before an account is removed").await?;
         let (first, before) = (payer(self)?.ok_or("Nobody pays")?, listed(self)?);
+        let second = format!("{first} (2)");
+        fake.set(|stage| stage.consent = Consent::WithoutPlan);
+        self.action(Action::OpenAi(openai::Action::Connect))?;
+        self.signing_in(openai::Who::New { client: None }, "the same account without its plan").await?;
+        let again = self.failure()?.2;
+        fake.set(|stage| stage.consent = Consent::Given);
+        self.signing_in(again, "the plan of the same account allowed").await?;
+        self.notice_says(&format!("{first} was already in the list"))?;
+        let repaired = listed(self)?.into_iter().find(|(_, title)| *title == second).ok_or("The repaired sign-in is not listed")?;
+        self.agreed(openai::Action::Remove(repaired.0), "the repaired sign-in removed").await?;
+        same("What is left without it", &listed(self)?, &before)?;
         let live = fake.set(|stage| stage.live());
+        self.tab.update(self.cx, |tab, _, _| {
+            let shown: Vec<u64> = tab.ui.notices.items().iter().map(|notice| notice.id).collect();
+            shown.into_iter().for_each(|id| _ = tab.ui.notices.remove(id));
+        })?;
         self.action(Action::OpenAi(openai::Action::Connect))?;
         self.signing_in(openai::Who::New { client: None }, "the same account signed in twice").await?;
         self.notice_says(&format!("{first} was already in the list"))?;
-        let second = format!("{first} (2)");
         let both = listed(self)?;
         let added = both.iter().find(|(id, _)| before.iter().all(|(held, _)| held != id)).cloned().ok_or("The second sign-in is not listed")?;
         same("The second sign-in", &(both.len(), &added.1, payer(self)?, fake.set(|stage| stage.live())), &(before.len() + 1, &second, Some(second.clone()), live + 1))?;
