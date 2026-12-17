@@ -166,6 +166,7 @@ pub(crate) enum Kind {
     Repos(crate::repos::Ask),
     Collections(crate::collections::Ask),
     Files(crate::file_ops::Ask),
+    OpenAi(crate::openai::Ask),
 }
 
 fn describe(kind: &Kind, ui: &Ui) -> Spec {
@@ -203,6 +204,7 @@ fn describe(kind: &Kind, ui: &Ui) -> Spec {
         Kind::Repos(ask) => crate::repos::describe(ask, ui),
         Kind::Collections(ask) => crate::collections::describe(ask),
         Kind::Files(ask) => crate::file_ops::describe(ask, ui),
+        Kind::OpenAi(ask) => crate::openai::describe(ask),
     }
 }
 
@@ -241,6 +243,7 @@ fn confirm(tab: &mut Tab, kind: Kind, answer: Answer, window: &mut Window, cx: &
         Kind::Repos(ask) => crate::repos::confirm(tab, ask, answer, cx),
         Kind::Collections(ask) => crate::collections::confirm(tab, ask, answer, cx),
         Kind::Files(ask) => crate::file_ops::confirm(tab, ask, answer, window, cx),
+        Kind::OpenAi(ask) => crate::openai::confirm(tab, ask, answer, cx),
     }
 }
 

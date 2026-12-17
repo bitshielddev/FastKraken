@@ -1,4 +1,5 @@
 use super::request::Request;
+use serde::{Deserialize, Serialize};
 use std::{
     sync::{Condvar, Mutex},
     time::Duration,
@@ -6,7 +7,7 @@ use std::{
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Means {
     Plan,
     Key,
@@ -14,6 +15,7 @@ pub(crate) enum Means {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Account {
+    pub(crate) id: String,
     pub(crate) service: String,
     pub(crate) name: String,
     pub(crate) means: Means,
@@ -32,6 +34,12 @@ impl Account {
 
 pub(crate) trait Courier: Send + Sync {
     fn account(&self) -> Option<Account>;
+
+    fn lacking(&self) -> String {
+        "No account is connected.".to_owned()
+    }
+
+    fn look_again(&self) {}
 
     fn send(&self, request: &Request) -> Result<Option<String>, String>;
 }
@@ -53,11 +61,11 @@ impl Rehearsal {
     }
 
     pub(crate) fn pretend(means: Means) -> Account {
-        let (name, charge) = match means {
-            Means::Plan => ("lena@example.com", "Your plan. It counts towards the plan's own limits."),
-            Means::Key => ("ending 4c7e", "The API account, for every token sent and received."),
+        let (id, name, charge) = match means {
+            Means::Plan => ("plan", "lena@example.com", "Your plan. It counts towards the plan's own limits."),
+            Means::Key => ("key", "ending 4c7e", "The API account, for every token sent and received."),
         };
-        Account { service: "Rehearsal".to_owned(), name: name.to_owned(), means, charge: charge.to_owned() }
+        Account { id: id.to_owned(), service: "Rehearsal".to_owned(), name: name.to_owned(), means, charge: charge.to_owned() }
     }
 
     pub(crate) fn switch(&self, account: Option<Account>) {

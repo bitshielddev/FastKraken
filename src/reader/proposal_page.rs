@@ -1,6 +1,7 @@
 use super::{
     Action,
     brief::Format,
+    courier::Means,
     limits::Limits,
     material::{Finding, Key, Left, Material, Part, Refused, Spot, listed, plural},
     proposal::{Proposal, Sending, Step},
@@ -12,6 +13,7 @@ use super::{
 use crate::{
     conflict::size,
     kit,
+    openai::Action::{Connect, Usage},
     paging::grouped,
     theme::{px, *},
     view::{self, Desk},
@@ -99,7 +101,7 @@ pub(super) fn facts(proposal: &Proposal, material: &Material) -> Vec<(&'static s
         sent.push(if material.merges { MERGED } else { PICKED }.to_owned());
     }
     let account = proposal.account.as_ref();
-    let mut facts = vec![("Sends", sent), ("To", vec![account.map_or_else(|| "No account is connected.".to_owned(), |account| account.shown())])];
+    let mut facts = vec![("Sends", sent), ("To", vec![account.map_or_else(|| proposal.lacking.clone(), |account| account.shown())])];
     facts.extend(account.map(|account| ("Paid by", vec![account.charge.clone()])));
     facts.push(("Left out", vec![leaves(proposal, material), NEVER.to_owned()]));
     if !material.notes.is_empty() {
@@ -280,8 +282,15 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> [Div;
         let sends = name == "Sends";
         let first = if sends && large { palette().modified } else { palette().text };
         let told = told.into_iter().enumerate().map(|(at, text)| words(text).when(at == 0, |d| d.text_color(rgb(first))));
-        let exact = if sends { exact.take() } else { None };
-        fact(name, div().children(told).children(exact.map(|exact| div().flex().child(exact))))
+        let more = match name {
+            "Sends" => exact.take(),
+            "To" if !proposal.rehearsed && !proposal.locked() => {
+                let label = if proposal.account.is_some() { "Change…" } else { "Connect OpenAI…" };
+                Some(stopping(kit::link("reader-connect", label, view::Action::OpenAi(Connect), cx), proposal, 0, 1))
+            }
+            _ => None,
+        };
+        fact(name, div().children(told).children(more.map(|more| div().flex().child(more))))
     });
     let facts = div().flex().flex_col().gap(px(10.)).children(facts.collect::<Vec<_>>());
     let flagged = proposal.flagged();
@@ -401,6 +410,16 @@ fn list<T: Desk>(proposal: &Proposal, material: &Material, cx: &Context<T>) -> D
     lane(div().flex().flex_col().child(space(seen.start)).children(drawn).child(space(rows.len() - seen.end)))
 }
 
+fn paying<T: Desk>(proposal: &Proposal, cx: &Context<T>) -> Option<Div> {
+    let account = proposal.account.as_ref()?;
+    let (text, plan) = match account.means {
+        Means::Plan => ("Using ChatGPT plan", true),
+        Means::Key => ("Billed to the organization that owns this API key", false),
+    };
+    let usage = plan.then(|| kit::link("reader-usage", "Manage usage", view::Action::OpenAi(Usage), cx));
+    Some(div().flex().items_center().gap_2().child(kit::muted(text)).children(usage))
+}
+
 fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
     let busy = proposal.reading || matches!(proposal.sending, Sending::Checking | Sending::Going);
     let told = proposal.told.is_some() && proposal.exact.is_some();
@@ -424,7 +443,7 @@ fn foot<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {
         .border_color(rgb(palette().line))
         .when(busy, |d| d.child(kit::spinner("reader-proposal-busy")))
         .when(sent, |d| d.child(kit::icon("ok").size(px(14.)).text_color(rgb(palette().added))))
-        .child(words(text).flex_1().min_w_0())
+        .child(div().flex_1().min_w_0().flex().flex_col().child(words(text)).children(paying(proposal, cx)))
         .child(kit::btn("reader-not-now", if sent { "Back to the changes" } else { "Not now" }).tip(leaving).on(act(Step::Leave), cx).flex_shrink_0())
         .child(kit::btn("reader-generate", "Generate walkthrough").primary().enabled(proposal.ready()).on(act(Step::Generate), cx).flex_shrink_0())
 }

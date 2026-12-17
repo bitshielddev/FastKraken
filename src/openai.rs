@@ -1,0 +1,486 @@
+mod callback;
+mod courier;
+mod form;
+mod grant;
+mod identity;
+mod office;
+mod pose;
+mod signin;
+#[cfg(test)]
+mod tests;
+mod trouble;
+mod wire;
+
+pub(crate) use form::{dialog, preferences};
+pub(crate) use office::{Choice, Connection, Health, Office};
+pub(crate) use pose::pose;
+pub(crate) use signin::{Attempt, Who};
+pub(crate) use trouble::{Kind, SETTINGS, Trouble};
+pub(crate) use wire::{RESOURCE, serve_replay_from};
+
+use crate::{
+    Tab, handoff,
+    notice::Notice,
+    prompt::{self, Answer, Spec},
+    reader::Means,
+    storage,
+    view::{self, CommitInput, Tone, Ui},
+};
+use gpui::{App, BorrowAppContext, Context, Entity, Focusable, Global, Window, prelude::*};
+use signin::{Heard, Outcome};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub(crate) struct Shared(Arc<Office>);
+
+impl Global for Shared {}
+
+pub(crate) fn office(cx: &mut App) -> Arc<Office> {
+    if let Some(shared) = cx.try_global::<Shared>() {
+        return shared.0.clone();
+    }
+    let office = Arc::new(Office::open(storage::directory().ok(), wire::Service::current()));
+    cx.set_global(Shared(office.clone()));
+    office
+}
+
+fn shared(cx: &App) -> Option<&Arc<Office>> {
+    cx.try_global::<Shared>().map(|shared| &shared.0)
+}
+
+pub(crate) fn start_again(cx: &mut App) {
+    cx.set_global(Shared(Arc::new(Office::open(storage::directory().ok(), wire::Service::current()))));
+}
+
+pub(crate) fn altered(cx: &mut App) {
+    if cx.has_global::<Shared>() {
+        cx.update_global::<Shared, _>(|_, _| {});
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Connect,
+    Manage,
+    Add,
+    Close,
+    Back,
+    Choose(Option<String>),
+    SignIn(Who),
+    OpenPage,
+    SetUpKey(Option<String>),
+    SaveKey,
+    Check(String),
+    Disconnect(String),
+    Remove(String),
+    Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ask {
+    id: String,
+    title: String,
+    means: Means,
+    users: usize,
+    signed_in: bool,
+    remove: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Page {
+    #[default]
+    Closed,
+    Choose,
+    Waiting(String),
+    Finishing,
+    Welcome(Option<Trouble>),
+    Failed(Trouble, Who),
+    Key {
+        replaced: Option<String>,
+        saving: bool,
+        told: Option<Trouble>,
+    },
+}
+
+pub(crate) struct State {
+    page: Page,
+    directory: Option<PathBuf>,
+    home: Option<PathBuf>,
+    pub(crate) name: Entity<CommitInput>,
+    pub(crate) key: Entity<CommitInput>,
+    attempt: Option<Attempt>,
+    ticket: u64,
+    told: Option<String>,
+    busy: BTreeSet<String>,
+}
+
+impl State {
+    pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
+        let name = cx.new(|cx| CommitInput::with_placeholder(cx, "Work"));
+        let key = cx.new(|cx| CommitInput::secret(cx, "sk-…"));
+        cx.observe(&name, |_, _, cx| cx.notify()).detach();
+        cx.observe(&key, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Shared>(|tab, cx| {
+            attach(tab, cx);
+            crate::reader::account_changed(tab);
+            cx.notify();
+        })
+        .detach();
+        Self { page: Page::Closed, directory: None, home: None, name, key, attempt: None, ticket: 0, told: None, busy: BTreeSet::new() }
+    }
+
+    pub(crate) fn open(&self) -> bool {
+        self.page != Page::Closed
+    }
+
+    pub(crate) fn page(&self) -> &Page {
+        &self.page
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        !self.busy.is_empty()
+    }
+
+    fn turn(&mut self, page: Page, cx: &mut Context<Tab>) {
+        self.ticket += 1;
+        (self.page, self.attempt, self.told) = (page, None, None);
+        for field in [&self.name, &self.key] {
+            field.update(cx, |field, cx| field.clear(cx));
+        }
+    }
+}
+
+pub(crate) fn field_focused(ui: &Ui, window: &Window, cx: &App) -> bool {
+    let shown = matches!(ui.openai.page, Page::Key { .. });
+    !shown && [&ui.openai.name, &ui.openai.key].iter().any(|field| field.focus_handle(cx).is_focused(window))
+}
+
+pub(crate) fn attach(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let Some(directory) = tab.repo.as_ref().map(|repo| repo.common_dir().to_owned()) else { return };
+    if tab.ui.reader.wants_connection() {
+        let office = office(cx);
+        warn(tab, &office);
+        tab.ui.reader.connect(Arc::new(courier::Connected { office, directory }));
+    }
+}
+
+fn warn(tab: &mut Tab, office: &Office) {
+    if let Some(problem) = office.problem() {
+        tab.ui.notices.show(Notice::new(Tone::Error, "The OpenAI connections could not be read", problem));
+    }
+}
+
+fn open(tab: &mut Tab, directory: Option<PathBuf>, cx: &mut Context<Tab>) {
+    let office = office(cx);
+    warn(tab, &office);
+    office.look_again();
+    tab.ui.menu = None;
+    tab.ui.openai.directory = directory;
+    tab.ui.openai.turn(Page::Choose, cx);
+    altered(cx);
+}
+
+pub(crate) fn shown(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let office = office(cx);
+    warn(tab, &office);
+    office.look_again();
+    tab.ui.openai.home = tab.repo.as_ref().map(|repo| repo.common_dir().to_owned());
+    altered(cx);
+}
+
+pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
+    if !tab.ui.reader.walkthroughs() {
+        return;
+    }
+    let office = office(cx);
+    match action {
+        Action::Connect => {
+            let directory = tab.repo.as_ref().map(|repo| repo.common_dir().to_owned());
+            open(tab, directory, cx);
+            view::focus(&tab.ui, window);
+        }
+        Action::Add => {
+            open(tab, None, cx);
+            view::focus(&tab.ui, window);
+        }
+        Action::Manage => {
+            tab.ui.openai.turn(Page::Closed, cx);
+            crate::preferences::dispatch(tab, crate::preferences::Action::Open(Some(crate::preferences::Section::OpenAi)), window, cx);
+        }
+        Action::Close => match tab.ui.openai.page {
+            Page::Waiting(_) | Page::Finishing => {
+                let answered = tab.ui.openai.page == Page::Finishing;
+                tab.ui.openai.turn(Page::Choose, cx);
+                let told = if answered { "The sign-in was stopped. If OpenAI had already let you in, the account is in the list of connections." } else { "The sign-in was cancelled. Nothing was changed." };
+                tab.ui.openai.told = Some(told.to_owned());
+            }
+            _ => {
+                tab.ui.openai.turn(Page::Closed, cx);
+                view::focus(&tab.ui, window);
+            }
+        },
+        Action::Back => tab.ui.openai.turn(Page::Choose, cx),
+        Action::Choose(id) => {
+            let Some(directory) = tab.ui.openai.directory.clone() else { return };
+            match office.assign(&directory, id.as_deref()) {
+                Ok(()) if id.is_some() => {
+                    tab.ui.openai.turn(Page::Closed, cx);
+                    view::focus(&tab.ui, window);
+                }
+                Ok(()) => tab.ui.openai.told = None,
+                Err(trouble) => tab.ui.openai.told = Some(trouble.text()),
+            }
+            altered(cx);
+        }
+        Action::SignIn(who) => sign_in(tab, office, who, cx),
+        Action::OpenPage => {
+            if let Page::Waiting(url) = &tab.ui.openai.page
+                && !url.is_empty()
+            {
+                handoff::open_url(cx, url);
+            }
+        }
+        Action::SetUpKey(replaced) => {
+            let name = replaced.as_ref().and_then(|id| office.find(id)).map(|connection| connection.name);
+            if !tab.ui.openai.open() {
+                tab.ui.openai.directory = None;
+            }
+            tab.ui.openai.turn(Page::Key { replaced, saving: false, told: None }, cx);
+            let field = if name.is_some() { &tab.ui.openai.key } else { &tab.ui.openai.name };
+            window.focus(&field.focus_handle(cx));
+            tab.ui.openai.name.update(cx, |field, cx| field.set_text(&name.unwrap_or_default(), cx));
+        }
+        Action::SaveKey => save_key(tab, office, cx),
+        Action::Check(id) => check(tab, office, id, cx),
+        Action::Disconnect(id) => ask(tab, &office, id, false, cx),
+        Action::Remove(id) => ask(tab, &office, id, true, cx),
+        Action::Usage => handoff::open_url(cx, SETTINGS),
+    }
+    cx.notify();
+}
+
+fn sign_in(tab: &mut Tab, office: Arc<Office>, who: Who, cx: &mut Context<Tab>) {
+    if !tab.ui.openai.open() {
+        tab.ui.openai.directory = None;
+    }
+    tab.ui.openai.turn(Page::Waiting(String::new()), cx);
+    let (attempt, heard) = signin::begin(office, who);
+    tab.ui.openai.attempt = Some(attempt);
+    let ticket = tab.ui.openai.ticket;
+    cx.spawn(async move |tab, cx| {
+        while let Ok(heard) = heard.recv().await {
+            let told = tab.update(cx, |tab, cx| {
+                let current = tab.ui.openai.ticket == ticket;
+                match heard {
+                    Heard::Open(url) if current => {
+                        handoff::open_url(cx, &url);
+                        tab.ui.openai.page = Page::Waiting(url);
+                    }
+                    Heard::Answered if current => tab.ui.openai.page = Page::Finishing,
+                    Heard::Done(outcome) if current => finished(tab, *outcome, cx),
+                    _ => {}
+                }
+                altered(cx);
+                cx.notify();
+            });
+            if told.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+fn finished(tab: &mut Tab, outcome: Outcome, cx: &mut Context<Tab>) {
+    let office = office(cx);
+    match outcome.ended {
+        Ok((connection, told)) => {
+            if let Some(trouble) = take_up(tab, &office, &connection) {
+                tab.ui.openai.turn(Page::Failed(trouble, outcome.again), cx);
+            } else if office.welcomed() {
+                tab.ui.openai.turn(Page::Closed, cx);
+                tab.ui.notices.show(joined(&connection, told));
+            } else {
+                let _ = office.welcome();
+                tab.ui.openai.turn(Page::Welcome(told), cx);
+            }
+        }
+        Err(trouble) if trouble.kind == Kind::Cancelled => {
+            tab.ui.openai.turn(Page::Choose, cx);
+            tab.ui.openai.told = Some(trouble.text());
+        }
+        Err(trouble) => tab.ui.openai.turn(Page::Failed(trouble, outcome.again), cx),
+    }
+}
+
+fn take_up(tab: &Tab, office: &Office, connection: &Connection) -> Option<Trouble> {
+    let directory = tab.ui.openai.directory.as_ref()?;
+    office.assign(directory, Some(&connection.id)).err()
+}
+
+fn joined(connection: &Connection, told: Option<Trouble>) -> Notice {
+    let title = match connection.means {
+        Means::Plan => format!("Signed in as {}", connection.title()),
+        Means::Key => format!("Saved the API key {}", connection.title()),
+    };
+    match told {
+        Some(told) => Notice::new(Tone::Info, title, format!("One thing to know: {}", told.text())).sticky(),
+        None => Notice::new(Tone::Success, title, "Nothing is sent until you choose Generate walkthrough."),
+    }
+}
+
+fn save_key(tab: &mut Tab, office: Arc<Office>, cx: &mut Context<Tab>) {
+    let typed = tab.ui.openai.key.read(cx).text().trim().to_owned();
+    let name = tab.ui.openai.name.read(cx).text().trim().to_owned();
+    let Page::Key { replaced, saving, told } = &mut tab.ui.openai.page else { return };
+    if *saving {
+        return;
+    }
+    if let Some(problem) = office::key_problem(&typed) {
+        *told = Some(Trouble::new(Kind::KeyRefused, problem, ""));
+        return;
+    }
+    (*saving, *told) = (true, None);
+    let (ticket, replaced) = (tab.ui.openai.ticket, replaced.clone());
+    let asked = office.clone();
+    Tab::work(
+        cx,
+        move || (asked.try_key(&typed), typed),
+        move |tab, (tried, typed), cx| {
+            if tab.ui.openai.ticket != ticket {
+                return;
+            }
+            let note = match tried {
+                Ok(note) => note,
+                Err(trouble) => return key_refused(tab, trouble, cx),
+            };
+            let keeping = office.clone();
+            Tab::work(
+                cx,
+                move || keeping.keep_key(replaced.as_deref(), &name, &typed),
+                move |tab, kept, cx| {
+                    altered(cx);
+                    if tab.ui.openai.ticket != ticket {
+                        return;
+                    }
+                    let taken = kept.and_then(|connection| match take_up(tab, &office, &connection) {
+                        Some(trouble) => Err(trouble),
+                        None => Ok(connection),
+                    });
+                    match taken {
+                        Ok(connection) => {
+                            tab.ui.openai.turn(Page::Closed, cx);
+                            tab.ui.notices.show(joined(&connection, note));
+                            cx.notify();
+                        }
+                        Err(trouble) => key_refused(tab, trouble, cx),
+                    }
+                },
+            );
+        },
+    );
+}
+
+fn key_refused(tab: &mut Tab, trouble: Trouble, cx: &mut Context<Tab>) {
+    if let Page::Key { saving, told, .. } = &mut tab.ui.openai.page {
+        (*saving, *told) = (false, Some(trouble));
+    }
+    cx.notify();
+}
+
+fn check(tab: &mut Tab, office: Arc<Office>, id: String, cx: &mut Context<Tab>) {
+    if !tab.ui.openai.busy.insert(id.clone()) {
+        return;
+    }
+    tab.ui.openai.told = None;
+    Tab::work(
+        cx,
+        move || (office.models(&id).map(|models| (models.len(), office.find(&id))), id),
+        |tab, (checked, id), cx| {
+            tab.ui.openai.busy.remove(&id);
+            let notice = match checked {
+                Ok((count, connection)) => {
+                    let title = connection.map_or_else(|| "The connection works".to_owned(), |connection| format!("{} works", connection.title()));
+                    let models = if count == 1 { "1 model".to_owned() } else { format!("{count} models") };
+                    Notice::new(Tone::Success, title, format!("OpenAI offers it {models}. Nothing from your repositories was sent."))
+                }
+                Err(trouble) => troubled("The connection could not be used", &trouble),
+            };
+            tab.ui.notices.show(notice);
+            altered(cx);
+            cx.notify();
+        },
+    );
+}
+
+fn troubled(title: &str, trouble: &Trouble) -> Notice {
+    let notice = Notice::new(Tone::Error, title, trouble.text());
+    if trouble.kind == Kind::Limit { notice.offer("Manage usage", view::Action::OpenAi(Action::Usage)) } else { notice }
+}
+
+fn ask(tab: &mut Tab, office: &Office, id: String, remove: bool, cx: &mut Context<Tab>) {
+    let Some(connection) = office.find(&id) else { return };
+    let users = office.users(&id).len();
+    let signed_in = matches!(connection.health, Health::Ready | Health::NoPlan | Health::Barred);
+    let asked = Ask { id, title: connection.title(), means: connection.means, users, signed_in, remove };
+    prompt::ask(&mut tab.ui, prompt::Kind::OpenAi(asked), cx);
+}
+
+pub(crate) fn describe(ask: &Ask) -> Spec {
+    let title = &ask.title;
+    let used = match ask.users {
+        0 => "No repository uses it.".to_owned(),
+        1 => "One repository uses it. FastKraken asks there which connection to use, and never picks another by itself.".to_owned(),
+        count => format!("{count} repositories use it. FastKraken asks there which connection to use, and never picks another by itself."),
+    };
+    let kept = office::store();
+    match (ask.means, ask.remove) {
+        (Means::Plan, false) => Spec::new(format!("Disconnect {title}?"), "Disconnect")
+            .line(format!("FastKraken asks OpenAI to end this sign-in and deletes it from {kept}. The connection stays listed, so you can sign in again."))
+            .line(used)
+            .danger(),
+        (Means::Plan, true) => {
+            let first = if ask.signed_in { format!("FastKraken asks OpenAI to end this sign-in, deletes it from {kept} and forgets the account.") } else { "FastKraken forgets this account.".to_owned() };
+            Spec::new(format!("Remove {title}?"), "Remove").line(first).line(used).danger()
+        }
+        (Means::Key, _) => Spec::new(format!("Remove the API key {title}?"), "Remove")
+            .line(format!("FastKraken deletes it from {kept}. The key itself still works. To turn it off, delete it at platform.openai.com."))
+            .line(used)
+            .danger(),
+    }
+}
+
+pub(crate) fn confirm(tab: &mut Tab, ask: Ask, _: Answer, cx: &mut Context<Tab>) {
+    let office = office(cx);
+    if !tab.ui.openai.busy.insert(ask.id.clone()) {
+        return;
+    }
+    let remove = ask.remove;
+    Tab::work(
+        cx,
+        move || (if remove { office.remove(&ask.id) } else { office.disconnect(&ask.id) }, ask),
+        |tab, (ended, ask), cx| {
+            tab.ui.openai.busy.remove(&ask.id);
+            let title = match (ask.means, ask.remove) {
+                (Means::Plan, false) => format!("Disconnected {}", ask.title),
+                _ => format!("Removed {}", ask.title),
+            };
+            let notice = match ended {
+                Ok(None) => Notice::new(Tone::Success, title, ""),
+                Ok(Some(told)) => Notice::new(Tone::Info, title, told.text()).sticky(),
+                Err(trouble) => troubled(&format!("{} could not be fully disconnected", ask.title), &trouble),
+            };
+            tab.ui.notices.show(notice);
+            altered(cx);
+            cx.notify();
+        },
+    );
+    cx.notify();
+}
+
+pub(crate) fn uses(cx: &App, directory: &Path) -> Choice {
+    shared(cx).map_or(Choice::None, |office| office.chosen(directory))
+}

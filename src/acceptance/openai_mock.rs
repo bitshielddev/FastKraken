@@ -1,0 +1,535 @@
+use crate::openai::RESOURCE;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+    rsa::PublicKeyComponents,
+    signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    process::Command,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use url::Url;
+
+const SIGNING: &str = "replay-signing-key";
+const FULL: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+pub(crate) const LENA: Person = Person { subject: "user-lena", email: "lena@example.invalid" };
+pub(crate) const OMAR: Person = Person { subject: "user-omar", email: "omar@example.invalid" };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Person {
+    pub(crate) subject: &'static str,
+    pub(crate) email: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spoil {
+    State,
+    Nonce,
+    Audience,
+    TwoAudiences,
+    Issuer,
+    Signature,
+    Expired,
+    UnknownKey,
+    Unsigned,
+    NoIdentity,
+    NoClient,
+    OtherClient,
+    TwoCodes,
+    NoCode,
+    CodeRefused,
+}
+
+impl Spoil {
+    pub(crate) const FIRST: [Self; 14] = [
+        Self::State,
+        Self::Nonce,
+        Self::Audience,
+        Self::TwoAudiences,
+        Self::Issuer,
+        Self::Signature,
+        Self::Expired,
+        Self::UnknownKey,
+        Self::Unsigned,
+        Self::NoIdentity,
+        Self::NoClient,
+        Self::TwoCodes,
+        Self::NoCode,
+        Self::CodeRefused,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Consent {
+    #[default]
+    Given,
+    Refused,
+    WithoutPlan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bearer {
+    None,
+    Plan,
+    Key,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) bearer: Bearer,
+    pub(crate) fields: BTreeMap<String, String>,
+    pub(crate) status: u16,
+}
+
+#[derive(Clone)]
+struct Session {
+    client: String,
+    person: Person,
+    plan: bool,
+}
+
+struct Pending {
+    session: Session,
+    redirect: String,
+    challenge: String,
+    nonce: String,
+}
+
+pub(crate) struct Stage {
+    pub(crate) person: Person,
+    pub(crate) consent: Consent,
+    pub(crate) spoil: Option<Spoil>,
+    pub(crate) lasts: u64,
+    pub(crate) models: Option<(u16, Value)>,
+    pub(crate) renewal: Option<(u16, Value)>,
+    pub(crate) revocation: Option<u16>,
+    pub(crate) discovery: Option<String>,
+    pub(crate) keys: BTreeSet<String>,
+    pub(crate) held: bool,
+    clients: BTreeMap<String, String>,
+    codes: BTreeMap<String, Pending>,
+    refresh: BTreeMap<String, Session>,
+    access: BTreeMap<String, Session>,
+    given: Vec<String>,
+    seen: Vec<Seen>,
+}
+
+pub(crate) struct Fake {
+    address: SocketAddr,
+    stage: Arc<Mutex<Stage>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+fn invented(kind: &str) -> String {
+    let mut bytes = [0; 24];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    format!("{kind}_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn made() -> Result<RsaKeyPair, String> {
+    let output = Command::new("/usr/bin/openssl").args(["genrsa", "2048"]).output().map_err(|error| format!("Run openssl: {error}"))?;
+    let pem = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+    let der = STANDARD.decode(body).map_err(|error| error.to_string())?;
+    let read = if pem.contains("BEGIN RSA PRIVATE KEY") { RsaKeyPair::from_der(&der) } else { RsaKeyPair::from_pkcs8(&der) };
+    read.map_err(|error| error.to_string())
+}
+
+fn signer() -> &'static RsaKeyPair {
+    static KEY: OnceLock<RsaKeyPair> = OnceLock::new();
+    KEY.get_or_init(|| made().expect("openssl makes a key for the replay"))
+}
+
+pub(crate) fn listed_keys() -> Value {
+    let public = PublicKeyComponents::<Vec<u8>>::from(signer().public_key());
+    let (n, e) = (URL_SAFE_NO_PAD.encode(public.n), URL_SAFE_NO_PAD.encode(public.e));
+    json!({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": SIGNING, "n": n, "e": e}]})
+}
+
+pub(crate) fn token(header: &Value, claims: &Value) -> String {
+    let part = |value: &Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    let body = format!("{}.{}", part(header), part(claims));
+    let key = signer();
+    let mut signed = vec![0; key.public().modulus_len()];
+    key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), body.as_bytes(), &mut signed).expect("the replay signs");
+    format!("{body}.{}", URL_SAFE_NO_PAD.encode(signed))
+}
+
+pub(crate) fn header() -> Value {
+    json!({"alg": "RS256", "typ": "JWT", "kid": SIGNING})
+}
+
+pub(crate) fn claims(person: Person, client: &str, nonce: &str) -> Value {
+    let now = now();
+    json!({"iss": "https://auth.openai.com", "aud": client, "sub": person.subject, "email": person.email, "iat": now, "exp": now + 3600, "nonce": nonce})
+}
+
+fn identity(session: &Session, nonce: &str, spoil: Option<Spoil>) -> Option<String> {
+    let (mut header, mut claims) = (header(), claims(session.person, &session.client, nonce));
+    match spoil {
+        Some(Spoil::NoIdentity) => return None,
+        Some(Spoil::Nonce) => claims["nonce"] = json!("another-nonce"),
+        Some(Spoil::Audience) => claims["aud"] = json!("oaiapp_another"),
+        Some(Spoil::TwoAudiences) => claims["aud"] = json!([session.client, "oaiapp_another"]),
+        Some(Spoil::Issuer) => claims["iss"] = json!("https://auth.example.invalid"),
+        Some(Spoil::Expired) => claims["exp"] = json!(now() - 600),
+        Some(Spoil::UnknownKey) => header["kid"] = json!("another-key"),
+        Some(Spoil::Unsigned) => header["alg"] = json!("none"),
+        _ => {}
+    }
+    let mut token = token(&header, &claims);
+    if spoil == Some(Spoil::Signature) {
+        let at = token.rfind('.').unwrap_or_default() + 9;
+        let other = if token.as_bytes()[at] == b'A' { "B" } else { "A" };
+        token.replace_range(at..=at, other);
+    }
+    Some(token)
+}
+
+impl Stage {
+    fn new() -> Self {
+        Self {
+            person: LENA,
+            consent: Consent::Given,
+            spoil: None,
+            lasts: 3600,
+            models: None,
+            renewal: None,
+            revocation: None,
+            discovery: None,
+            keys: BTreeSet::new(),
+            held: false,
+            clients: BTreeMap::new(),
+            codes: BTreeMap::new(),
+            refresh: BTreeMap::new(),
+            access: BTreeMap::new(),
+            given: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    pub(crate) fn live(&self) -> usize {
+        self.refresh.len()
+    }
+
+    pub(crate) fn end_sessions(&mut self) {
+        self.refresh.clear();
+        self.access.clear();
+    }
+
+    fn secret(&mut self, kind: &str) -> String {
+        let secret = invented(kind);
+        self.given.push(secret.clone());
+        secret
+    }
+
+    fn tokens(&mut self, session: &Session) -> Value {
+        let (access, refresh) = (self.secret("at"), self.secret("rt"));
+        self.access.insert(access.clone(), session.clone());
+        self.refresh.insert(refresh.clone(), session.clone());
+        let scope = if session.plan { FULL } else { "openid profile email offline_access" };
+        json!({"access_token": access, "refresh_token": refresh, "token_type": "Bearer", "expires_in": self.lasts, "scope": scope})
+    }
+
+    fn authorize(&mut self, fields: &BTreeMap<String, String>) -> Result<String, String> {
+        let field = |name: &str| fields.get(name).filter(|value| !value.is_empty()).cloned().ok_or_else(|| format!("{name} is missing"));
+        for (name, wanted) in [("response_type", "code"), ("resource", RESOURCE), ("code_challenge_method", "S256"), ("scope", FULL)] {
+            let found = field(name)?;
+            if found != wanted {
+                return Err(format!("{name} is {found}"));
+            }
+        }
+        let (redirect, host, state) = (field("redirect_uri")?, field("ext_agent_host_id")?, field("state")?);
+        let back = Url::parse(&redirect).map_err(|error| error.to_string())?;
+        if back.scheme() != "http" || back.host_str() != Some("127.0.0.1") || back.port().is_none() || back.path() != "/auth/callback" || back.query().is_some() {
+            return Err(format!("redirect_uri is {redirect}"));
+        }
+        let asked = field("client_id")?;
+        let first = asked == "dynamic_agent_client";
+        if first != fields.contains_key("agent_name_hint") {
+            return Err("agent_name_hint belongs to the first registration".into());
+        }
+        let client = if first { invented("oaiapp") } else { asked };
+        if first {
+            self.clients.insert(client.clone(), host);
+        } else if self.clients.get(&client) != Some(&host) {
+            return Err("this registration belongs to another host".into());
+        }
+        let spoil = self.spoil;
+        let mut back = back;
+        {
+            let mut query = back.query_pairs_mut();
+            query.append_pair("state", if spoil == Some(Spoil::State) { "another-state" } else { &state });
+            if self.consent == Consent::Refused {
+                query.append_pair("error", "access_denied").append_pair("error_description", "The user denied the request");
+            } else {
+                let session = Session { client: client.clone(), person: self.person, plan: self.consent == Consent::Given };
+                let code = self.secret("ac");
+                self.codes.insert(code.clone(), Pending { session, redirect, challenge: field("code_challenge")?, nonce: field("nonce")? });
+                if spoil != Some(Spoil::NoCode) {
+                    query.append_pair("code", &code);
+                }
+                if spoil == Some(Spoil::TwoCodes) {
+                    query.append_pair("code", "another-code");
+                }
+                match spoil {
+                    Some(Spoil::OtherClient) => drop(query.append_pair("client_id", "oaiapp_another")),
+                    Some(Spoil::NoClient) => {}
+                    _ if first => drop(query.append_pair("client_id", &client)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(back.into())
+    }
+
+    fn exchange(&mut self, fields: &BTreeMap<String, String>) -> (u16, Value) {
+        let empty = String::new();
+        let field = |name: &str| fields.get(name).unwrap_or(&empty);
+        let refused = |why: &str| (400, json!({"error": "invalid_grant", "error_description": why}));
+        if field("resource") != RESOURCE {
+            return refused("The resource is wrong");
+        }
+        if field("grant_type") == "refresh_token" {
+            if let Some((status, body)) = &self.renewal {
+                return (*status, body.clone());
+            }
+            return match self.refresh.remove(field("refresh_token")) {
+                Some(session) if session.client == *field("client_id") => (200, self.tokens(&session)),
+                _ => (400, json!({"error": {"code": "refresh_token_reused", "message": "This refresh token was already used."}})),
+            };
+        }
+        let Some(pending) = self.codes.remove(field("code")) else { return refused("The code is unknown or was used") };
+        let challenge = URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, field("code_verifier").as_bytes()));
+        if self.spoil == Some(Spoil::CodeRefused) || pending.session.client != *field("client_id") || pending.redirect != *field("redirect_uri") || pending.challenge != challenge {
+            return refused("The code does not belong to this sign-in");
+        }
+        let mut body = self.tokens(&pending.session);
+        if let Some(token) = identity(&pending.session, &pending.nonce, self.spoil) {
+            body["id_token"] = json!(token);
+        }
+        (200, body)
+    }
+
+    fn carried(&self, authorization: Option<&str>) -> Bearer {
+        match authorization.map(|value| value.trim_start_matches("Bearer ")) {
+            None => Bearer::None,
+            Some(token) if self.access.contains_key(token) => Bearer::Plan,
+            Some(token) if token.starts_with("sk-") => Bearer::Key,
+            Some(_) => Bearer::Unknown,
+        }
+    }
+
+    fn offered(&self, bearer: Bearer, token: Option<&str>) -> (u16, Value) {
+        if let Some((status, body)) = &self.models {
+            return (*status, body.clone());
+        }
+        let known = token.is_some_and(|token| self.keys.contains(token.trim_start_matches("Bearer ")));
+        match bearer {
+            Bearer::Plan => (
+                200,
+                json!({"models": [
+                    {"slug": "gpt-plan", "display_name": "GPT Plan", "visibility": "list"},
+                    {"slug": "gpt-hidden", "display_name": "GPT Hidden", "visibility": "hide"},
+                ]}),
+            ),
+            Bearer::Key if known => (200, json!({"object": "list", "data": [{"id": "gpt-api", "object": "model"}, {"id": "gpt-api-small", "object": "model"}]})),
+            Bearer::Key => (401, json!({"error": {"code": "invalid_api_key", "type": "invalid_request_error", "message": format!("Incorrect API key provided: {}.", token.unwrap_or_default().trim_start_matches("Bearer "))}})),
+            _ => (401, json!({"error": {"code": "subscription_sharing_invalid_user", "message": "The user could not be found."}})),
+        }
+    }
+}
+
+struct Asked {
+    method: String,
+    target: String,
+    authorization: Option<String>,
+    body: String,
+}
+
+fn heard(stream: &mut TcpStream) -> io::Result<Asked> {
+    let mut bytes = Vec::new();
+    let mut part = [0; 4096];
+    let end = loop {
+        if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            break at;
+        }
+        let count = stream.read(&mut part)?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes.extend_from_slice(&part[..count]);
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let mut body = bytes[end + 4..].to_vec();
+    let value = |wanted: &str| head.lines().skip(1).filter_map(|line| line.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case(wanted)).map(|(_, value)| value.trim().to_owned());
+    let long = value("content-length").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    while body.len() < long {
+        let count = stream.read(&mut part)?;
+        if count == 0 {
+            break;
+        }
+        body.extend_from_slice(&part[..count]);
+    }
+    let mut first = head.lines().next().unwrap_or_default().split(' ').map(str::to_owned);
+    Ok(Asked {
+        method: first.next().unwrap_or_default(),
+        target: first.next().unwrap_or_default(),
+        authorization: value("authorization"),
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+fn handle(mut stream: TcpStream, stage: &Mutex<Stage>, stop: &AtomicBool) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let asked = heard(&mut stream)?;
+    let url = Url::parse(&format!("http://{}{}", stream.local_addr()?, asked.target)).map_err(io::Error::other)?;
+    let mut fields: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+    fields.extend(url::form_urlencoded::parse(asked.body.as_bytes()).into_owned());
+    while url.path().ends_with("/token") && lock(stage).held && !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut stage = lock(stage);
+    let bearer = stage.carried(asked.authorization.as_deref());
+    let mut place = None;
+    let (status, body) = match (asked.method.as_str(), url.path()) {
+        ("GET", "/api/accounts/authorize") => match stage.authorize(&fields) {
+            Ok(back) => {
+                place = Some(back);
+                (302, Value::Null)
+            }
+            Err(why) => (400, json!({"error": "invalid_request", "error_description": why})),
+        },
+        ("POST", "/api/accounts/oauth/token") => stage.exchange(&fields),
+        ("GET", "/.well-known/jwks.json") => (200, listed_keys()),
+        ("GET", "/.well-known/openid-configuration") => {
+            let revocation = stage.discovery.clone().unwrap_or_else(|| format!("{}/api/accounts/oauth/revoke", url.origin().ascii_serialization()));
+            (200, json!({"issuer": "https://auth.openai.com", "revocation_endpoint": revocation}))
+        }
+        ("POST", "/api/accounts/oauth/revoke") => match stage.revocation {
+            Some(status) => (status, json!({"error": "server_error"})),
+            None => {
+                if let Some(session) = fields.get("token").and_then(|token| stage.refresh.remove(token)) {
+                    stage.access.retain(|_, held| held.client != session.client || held.person != session.person);
+                }
+                (200, Value::Null)
+            }
+        },
+        ("GET", "/v1/models") => stage.offered(bearer, asked.authorization.as_deref()),
+        _ => (404, json!({"error": {"message": "There is nothing here"}})),
+    };
+    stage.seen.push(Seen { method: asked.method, path: url.path().to_owned(), bearer, fields, status });
+    drop(stage);
+    let body = if body.is_null() { String::new() } else { body.to_string() };
+    let place = place.map(|place| format!("Location: {place}\r\n")).unwrap_or_default();
+    write!(stream, "HTTP/1.1 {status} Replay\r\n{place}Content-Type: application/json\r\nx-request-id: req_replay\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    stream.flush()
+}
+
+fn lock(stage: &Mutex<Stage>) -> MutexGuard<'_, Stage> {
+    stage.lock().unwrap_or_else(|held| held.into_inner())
+}
+
+impl Fake {
+    pub(crate) fn start() -> io::Result<Self> {
+        signer();
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let (stage, stop) = (Arc::new(Mutex::new(Stage::new())), Arc::new(AtomicBool::new(false)));
+        let (seen, over) = (stage.clone(), stop.clone());
+        let worker = thread::Builder::new().name("openai-replay".into()).spawn(move || {
+            for stream in listener.incoming() {
+                if over.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let (seen, over) = (seen.clone(), over.clone());
+                thread::spawn(move || handle(stream, &seen, &over));
+            }
+        })?;
+        Ok(Self { address, stage, stop, worker: Some(worker) })
+    }
+
+    pub(crate) fn base(&self) -> String {
+        format!("http://{}/", self.address)
+    }
+
+    pub(crate) fn set<R>(&self, set: impl FnOnce(&mut Stage) -> R) -> R {
+        set(&mut lock(&self.stage))
+    }
+
+    pub(crate) fn seen(&self) -> Vec<Seen> {
+        self.set(|stage| stage.seen.clone())
+    }
+
+    pub(crate) fn asked(&self, path: &str) -> usize {
+        self.seen().iter().filter(|seen| seen.path.ends_with(path)).count()
+    }
+
+    pub(crate) fn secrets(&self) -> Vec<String> {
+        self.set(|stage| stage.given.iter().chain(&stage.keys).cloned().collect())
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.address);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(crate) fn fetched(url: &str) -> Result<(u16, String, String), String> {
+    let url = Url::parse(url).map_err(|error| error.to_string())?;
+    let (host, port) = (url.host_str().ok_or("no host")?, url.port().ok_or("no port")?);
+    let target = &url[url::Position::BeforePath..];
+    request(host, port, &format!("GET {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"))
+}
+
+pub(crate) fn request(host: &str, port: u16, text: &str) -> Result<(u16, String, String), String> {
+    let say = |error: io::Error| error.to_string();
+    let mut stream = TcpStream::connect((host, port)).map_err(say)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(say)?;
+    stream.write_all(text.as_bytes()).map_err(say)?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).map_err(say)?;
+    let (head, body) = answer.split_once("\r\n\r\n").ok_or("The answer has no end to its head")?;
+    let status = head.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or(0);
+    Ok((status, head.to_owned(), body.to_owned()))
+}
+
+pub(crate) fn sent_back(url: &str) -> Result<String, String> {
+    let (status, head, body) = fetched(url)?;
+    let back = head.lines().find_map(|line| line.strip_prefix("Location: "));
+    back.filter(|_| status == 302).map(str::to_owned).ok_or_else(|| format!("The sign-in page answered {status}: {body}"))
+}
+
+pub(crate) fn browse(url: &str) -> Result<String, String> {
+    let (status, _, page) = fetched(&sent_back(url)?)?;
+    if status == 200 { Ok(page) } else { Err(format!("The way back answered {status}")) }
+}

@@ -16,6 +16,7 @@ mod chapters;
 mod collections;
 mod documents;
 mod hosting_mock;
+pub(crate) mod openai_mock;
 mod merges;
 mod mcp;
 pub(crate) use mcp::pause_agent_write;

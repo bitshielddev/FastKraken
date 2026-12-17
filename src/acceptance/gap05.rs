@@ -812,7 +812,7 @@ impl Replay<'_> {
         let (branch, listed, shown) = self.tab.read_with(self.cx, |tab, cx| {
             (
                 tab.ui.preferences.branch.read(cx).text().to_owned(),
-                preferences::sections(tab.repo.is_some()),
+                preferences::sections(tab.repo.is_some(), false),
                 tab.ui.repo.clone(),
             )
         })?;

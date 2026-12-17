@@ -1,0 +1,141 @@
+use serde_json::Value;
+
+const LONGEST: usize = 300;
+const OPAQUE: usize = 48;
+pub(crate) const SETTINGS: &str = "https://chatgpt.com/settings/usage";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Cancelled,
+    Declined,
+    NoPlan,
+    Mismatch,
+    Ended,
+    NotEligible,
+    Limit,
+    Unreachable,
+    Busy,
+    KeyRefused,
+    Refused,
+    Unsafe,
+    Store,
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Trouble {
+    pub(crate) kind: Kind,
+    pub(crate) what: String,
+    pub(crate) answer: Option<String>,
+    pub(crate) next: String,
+}
+
+impl Trouble {
+    pub(crate) fn new(kind: Kind, what: impl Into<String>, next: impl Into<String>) -> Self {
+        Self { kind, what: what.into(), answer: None, next: next.into() }
+    }
+
+    pub(crate) fn answered(mut self, answer: impl Into<String>) -> Self {
+        self.answer = Some(answer.into());
+        self
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let parts = [Some(self.what.as_str()), self.answer.as_deref(), Some(self.next.as_str())];
+        parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+}
+
+pub(super) fn stored(error: String) -> Trouble {
+    let next = if cfg!(target_os = "macos") { "Unlock your login keychain in Keychain Access, then try again." } else { "Unlock your keyring, then try again." };
+    Trouble::new(Kind::Store, format!("{} FastKraken never keeps it anywhere else.", sentence(&error)), next)
+}
+
+pub(super) fn local(error: String) -> Trouble {
+    Trouble::new(Kind::Local, sentence(&error), "Check that FastKraken can write to its settings folder, then try again.")
+}
+
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    if text.ends_with(['.', '!', '?']) { text.to_owned() } else { format!("{text}.") }
+}
+
+fn opaque(word: &str) -> bool {
+    let secretive = ["sk-", "eyJ", "rt_", "at_", "ac_"].iter().any(|start| word.starts_with(start) && word.len() > start.len() + 4);
+    secretive || (word.len() >= OPAQUE && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.~+/=*".contains(&byte)))
+}
+
+pub(super) fn clean(text: &str, secrets: &[&str]) -> String {
+    let mut text: String = text.chars().filter(|c| !crate::reader::unseen(*c)).map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret, "[hidden]");
+    }
+    let apart = |c: char| c.is_whitespace() || "\"'`,;:()[]{}<>&=?".contains(c);
+    let mut said = String::new();
+    for piece in text.split_inclusive(apart) {
+        let word = piece.trim_end_matches(apart);
+        let bare = word.trim_end_matches('.');
+        if opaque(bare) {
+            said.push_str(&piece.replace(bare, "[hidden]"));
+        } else {
+            said.push_str(piece);
+        }
+    }
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    match said.char_indices().nth(LONGEST) {
+        Some((at, _)) => format!("{}…", &said[..at]),
+        None => said,
+    }
+}
+
+pub(super) fn code(text: &str) -> Option<String> {
+    let plain = !text.is_empty() && text.len() <= 80 && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte));
+    (plain && !opaque(text)).then(|| text.to_owned())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Said {
+    pub(crate) status: u16,
+    pub(crate) code: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) request: Option<String>,
+}
+
+impl Said {
+    pub(super) fn read(status: u16, body: &Value, request: Option<String>, secrets: &[&str]) -> Self {
+        let error = &body["error"];
+        let named = [&error["code"], &error["type"], error, &body["code"]];
+        let told = [&error["message"], &body["error_description"], &body["detail"], &body["message"]];
+        Self {
+            status,
+            code: named.iter().find_map(|value| code(value.as_str()?)),
+            message: told.iter().find_map(|value| value.as_str()).map(|text| clean(text, secrets)).filter(|text| !text.is_empty()),
+            request: request.as_deref().and_then(code),
+        }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let mut text = format!("OpenAI answered {}", self.status);
+        match (&self.code, &self.message) {
+            (Some(code), Some(message)) => text.push_str(&format!(", {code}: “{message}”")),
+            (Some(code), None) => text.push_str(&format!(", {code}")),
+            (None, Some(message)) => text.push_str(&format!(": “{message}”")),
+            (None, None) => text.push_str(" and gave no reason"),
+        }
+        if let Some(request) = &self.request {
+            text.push_str(&format!(" (request {request})"));
+        }
+        text.push('.');
+        text
+    }
+
+    pub(super) fn coded(&self, codes: &[&str]) -> bool {
+        self.code.as_deref().is_some_and(|code| codes.contains(&code))
+    }
+}
+
+pub(super) fn held(body: &Value) -> String {
+    let Some(object) = body.as_object() else { return "The answer was not in the expected form.".to_owned() };
+    let names: Vec<String> = object.keys().filter_map(|name| code(name)).take(12).collect();
+    if names.is_empty() { "The answer was empty.".to_owned() } else { format!("The answer held only: {}.", names.join(", ")) }
+}

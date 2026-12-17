@@ -35,6 +35,7 @@ pub(crate) enum Section {
     Commit,
     Diff,
     Tools,
+    OpenAi,
     Shortcuts,
     Repository,
 }
@@ -51,13 +52,14 @@ impl Section {
             Section::Commit => "Commit".into(),
             Section::Diff => "Diff".into(),
             Section::Tools => "External tools".into(),
+            Section::OpenAi => "OpenAI".into(),
             Section::Shortcuts => "Shortcuts".into(),
             Section::Repository => ui.repo.clone(),
         }
     }
 }
 
-pub(crate) fn sections(repository: bool) -> Vec<Section> {
+pub(crate) fn sections(repository: bool, walkthroughs: bool) -> Vec<Section> {
     let mut listed = vec![
         Section::General,
         Section::Appearance,
@@ -70,6 +72,9 @@ pub(crate) fn sections(repository: bool) -> Vec<Section> {
         Section::Tools,
         Section::Shortcuts,
     ];
+    if walkthroughs {
+        listed.insert(listed.len() - 1, Section::OpenAi);
+    }
     if repository {
         listed.push(Section::Repository);
     }
@@ -234,6 +239,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
 
 fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
     let section = if section == Section::Repository && tab.repo.is_none() { Section::General } else { section };
+    let section = if section == Section::OpenAi && !tab.ui.reader.walkthroughs() { Section::General } else { section };
     let state = &mut tab.ui.preferences;
     let was = state.section;
     state.section = section;
@@ -251,6 +257,7 @@ fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
             crate::difftool::read(tab, cx);
         }
         Section::Diff => crate::diff_text::look(tab, cx),
+        Section::OpenAi => crate::openai::shown(tab, cx),
         Section::Repository => {
             crate::agent_ui::show(tab, cx);
             crate::lfs::read_patterns(tab, cx);
@@ -309,7 +316,7 @@ pub(crate) fn branch_problem(name: &str) -> Option<String> {
 }
 
 pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
-    let listed = sections(tab.repo.is_some());
+    let listed = sections(tab.repo.is_some(), tab.ui.reader.walkthroughs());
     if let Some(next) = moved(&listed, tab.ui.preferences.section, action) {
         dispatch(tab, Action::Show(next), window, cx);
     }
@@ -368,7 +375,7 @@ pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             .child(kit::fit(section.title(ui)).size(12.5));
         kit::pressable(item.focusable().focus(if chosen { kit::ring } else { kit::ring_clear }), view::Action::Preferences(Action::Show(section)), cx)
     };
-    for section in sections(false) {
+    for section in sections(false, ui.reader.walkthroughs()) {
         nav = nav.child(row(section, cx));
     }
     if !ui.repo.is_empty() {
@@ -395,6 +402,7 @@ pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 Section::Commit => crate::commit_options::preferences(cx),
                 Section::Diff => crate::diff_text::preferences(ui, cx),
                 Section::Tools => crate::tools::preferences(ui, cx),
+                Section::OpenAi => crate::openai::preferences(ui, cx),
                 _ => repository(ui, cx),
             };
             div()
@@ -803,7 +811,7 @@ mod tests {
     #[test]
     fn the_repositorys_section_is_listed_last_and_only_with_one_open() {
         assert_eq!(
-            sections(false),
+            sections(false, false),
             [
                 Section::General,
                 Section::Appearance,
@@ -817,13 +825,24 @@ mod tests {
                 Section::Shortcuts
             ]
         );
-        assert_eq!(sections(true).last(), Some(&Section::Repository));
-        assert_eq!(sections(true).len(), 11);
+        assert_eq!(sections(true, false).last(), Some(&Section::Repository));
+        assert_eq!(sections(true, false).len(), 11);
+    }
+
+    #[test]
+    fn the_openai_section_is_listed_only_where_walkthroughs_are_offered() {
+        for repository in [false, true] {
+            assert!(!sections(repository, false).contains(&Section::OpenAi));
+            let mut listed = sections(repository, true);
+            listed.retain(|section| *section != Section::OpenAi);
+            assert_eq!(listed, sections(repository, false));
+        }
+        assert_eq!(sections(false, true)[9..], [Section::OpenAi, Section::Shortcuts]);
     }
 
     #[test]
     fn movement_keys_step_through_the_sections_and_stop_at_the_ends() {
-        let listed = sections(true);
+        let listed = sections(true, false);
         assert_eq!(moved(&listed, Section::General, N::Step(1)), Some(Section::Appearance));
         assert_eq!(moved(&listed, Section::Appearance, N::Step(1)), Some(Section::Accounts));
         assert_eq!(moved(&listed, Section::Accounts, N::Step(-1)), Some(Section::Appearance));
@@ -837,7 +856,7 @@ mod tests {
         assert_eq!(moved(&listed, Section::Git, N::End), Some(Section::Repository));
         assert_eq!(moved(&listed, Section::Git, N::Page(9)), Some(Section::Repository));
         assert_eq!(moved(&listed, Section::Git, N::Left), None);
-        assert_eq!(moved(&sections(false), Section::Git, N::Last), Some(Section::Shortcuts));
+        assert_eq!(moved(&sections(false, false), Section::Git, N::Last), Some(Section::Shortcuts));
         assert_eq!(moved(&[], Section::General, N::Step(1)), None);
     }
 

@@ -688,6 +688,7 @@ pub enum Action {
     Init(crate::init::Action),
     Start(crate::start::Action),
     Preferences(crate::preferences::Action),
+    OpenAi(crate::openai::Action),
     Identity(crate::identity::Action),
     AutoFetch(crate::autofetch::Action),
     Tabs(crate::tabs::Action),
@@ -795,6 +796,7 @@ pub struct Ui {
     pub(crate) start: crate::start::State,
     pub(crate) repos: crate::repos::State,
     pub(crate) preferences: crate::preferences::State,
+    pub(crate) openai: crate::openai::State,
     pub(crate) identity: crate::identity::State,
     pub(crate) autofetch: crate::autofetch::State,
     pub(crate) tools: crate::tools::State,
@@ -922,6 +924,7 @@ impl Ui {
             start: crate::start::State::new(cx),
             repos: crate::repos::State::new(cx),
             preferences: crate::preferences::State::new(cx),
+            openai: crate::openai::State::new(cx),
             identity: crate::identity::State::new(cx),
             autofetch: Default::default(),
             tools: crate::tools::State::new(cx),
@@ -1138,7 +1141,7 @@ impl Ui {
     }
 
     pub(crate) fn dialog_open(&self) -> bool {
-        self.prompt.open() || self.publish.open() || self.refs.draft.is_some() || self.cloning.open() || self.init.open()
+        self.prompt.open() || self.publish.open() || self.refs.draft.is_some() || self.cloning.open() || self.init.open() || self.openai.open()
     }
 
     pub(crate) fn window_title(&self, name: &str) -> String {
@@ -1190,6 +1193,7 @@ impl Ui {
             || self.refs.draft.is_some()
             || self.cloning.open()
             || self.init.open()
+            || self.openai.open()
             || self.help.open()
             || self.palette.open()
     }
@@ -3338,6 +3342,7 @@ pub fn render<T: Desk>(
                     || ui.init.branch.focus_handle(cx).is_focused(window)))
             || (!crate::start::filter_shown(ui, cx) && ui.start.filter.focus_handle(cx).is_focused(window))
             || crate::preferences::field_focused(ui, window, cx)
+            || crate::openai::field_focused(ui, window, cx)
             || crate::identity::panel_field_focused(ui, window, cx)
             || crate::commit_options::field_focused(ui, window, cx)
             || crate::graph_view::field_focused(ui, window, cx)
@@ -3495,6 +3500,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Clone(crate::clone::Action::Close), w, cx);
             } else if ui.init.open() {
                 app.dispatch(Action::Init(crate::init::Action::Close), w, cx);
+            } else if ui.openai.open() {
+                app.dispatch(Action::OpenAi(crate::openai::Action::Close), w, cx);
             } else if ui.publish.open() {
                 app.dispatch(Action::Publish(crate::publish::Action::Escape), w, cx);
             } else if ui.menu.is_some() && ui.menu_cursor.open {
@@ -3677,6 +3684,7 @@ pub fn render<T: Desk>(
         .children(crate::refs::dialog(app, cx))
         .children(crate::clone::dialog(app, cx))
         .children(crate::init::dialog(app, cx))
+        .children(crate::openai::dialog(app, cx))
         .children(crate::publish::dialog(app, cx))
         .children(crate::help::render(app, cx))
         .children(crate::palette::render(app, cx))

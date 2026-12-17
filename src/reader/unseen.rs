@@ -3,7 +3,7 @@ use std::ops::Range;
 const JOINER: char = '\u{200d}';
 const PARTING: char = '\u{200c}';
 
-pub(super) fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     matches!(
         c as u32,
         0xad | 0x34f

@@ -357,6 +357,7 @@ pub(crate) struct State {
     pub(super) rested: Option<(Rest, Task<()>)>,
     pub(super) walkthroughs: bool,
     pub(super) courier: Option<Arc<dyn Courier>>,
+    pub(super) rehearsed: bool,
     pub(super) limits: Limits,
 }
 
@@ -378,6 +379,7 @@ impl State {
             rested: None,
             walkthroughs: false,
             courier: None,
+            rehearsed: false,
             limits: LIMITS,
         }
     }

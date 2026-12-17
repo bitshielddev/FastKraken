@@ -38,6 +38,8 @@ use std::{
 const AGAIN: &str = "Nothing was sent. Check the preview, then choose Generate walkthrough again.";
 const AFTER: &str = "The commits being read changed after the request was sent. The preview below is of the commits as they are now.";
 pub(super) const LEAVE: &str = "Close the preview of the request first";
+const NOBODY: &str = "No account is connected.";
+type Payer = Result<Account, String>;
 static TICKETS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
@@ -78,6 +80,8 @@ pub(super) struct Proposal {
     pub(super) material: Option<Material>,
     pub(super) refused: Option<Refused>,
     pub(super) account: Option<Account>,
+    pub(super) lacking: String,
+    pub(super) rehearsed: bool,
     pub(super) format: Format,
     pub(super) included: BTreeSet<Key>,
     pub(super) tally: Tally,
@@ -114,6 +118,8 @@ impl Proposal {
             material: None,
             refused: None,
             account: None,
+            lacking: NOBODY.to_owned(),
+            rehearsed: false,
             format: Format::default(),
             included: BTreeSet::new(),
             tally: Tally::default(),
@@ -142,6 +148,13 @@ impl Proposal {
         self.included = material.parts.iter().filter(|part| self.ticked(part)).map(|part| part.key.clone()).collect();
         self.tally = Tally::of(material, &self.included, self.format, limits);
         self.refusal = refused(material, &self.included, &self.tally, self.account.as_ref(), limits);
+    }
+
+    fn charge(&mut self, payer: Payer) {
+        (self.account, self.lacking) = match payer {
+            Ok(account) => (Some(account), String::new()),
+            Err(lacking) => (None, lacking),
+        };
     }
 
     fn reconsider(&mut self, scope: &Scope, limits: &Limits) {
@@ -257,7 +270,21 @@ impl State {
     }
 
     pub(crate) fn rehearse(&mut self, courier: Arc<dyn Courier>, limits: Limits) {
-        (self.walkthroughs, self.courier, self.limits) = (true, Some(courier), limits);
+        (self.walkthroughs, self.rehearsed, self.courier, self.limits) = (true, true, Some(courier), limits);
+    }
+
+    pub(crate) fn offer(&mut self) {
+        (self.walkthroughs, self.rehearsed, self.courier) = (true, false, None);
+    }
+
+    pub(crate) fn wants_connection(&self) -> bool {
+        self.walkthroughs && !self.rehearsed
+    }
+
+    pub(crate) fn connect(&mut self, courier: Arc<dyn Courier>) {
+        if self.wants_connection() {
+            self.courier = Some(courier);
+        }
     }
 
     pub(crate) fn proposing(&self) -> bool {
@@ -277,8 +304,9 @@ impl State {
         self.open.as_ref()?.proposing().map(Preview)
     }
 
-    fn account(&self) -> Option<Account> {
-        self.courier.as_ref()?.account()
+    fn account(&self) -> Payer {
+        let Some(courier) = &self.courier else { return Err(NOBODY.to_owned()) };
+        courier.account().ok_or_else(|| courier.lacking())
     }
 }
 
@@ -291,6 +319,14 @@ impl Preview<'_> {
 
     pub(crate) fn told(&self) -> Option<&str> {
         self.0.told.as_deref()
+    }
+
+    pub(crate) fn account(&self) -> Option<&Account> {
+        self.0.account.as_ref()
+    }
+
+    pub(crate) fn lacking(&self) -> &str {
+        &self.0.lacking
     }
 
     pub(crate) fn sending(&self) -> Sending {
@@ -361,9 +397,10 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     progress::remember(tab, cx);
+    crate::openai::attach(tab, cx);
     let format = settings(cx).walkthrough;
     let reader = &mut tab.ui.reader;
-    let (account, limits) = (reader.account(), reader.limits.clone());
+    let (account, limits, rehearsed) = (reader.account(), reader.limits.clone(), reader.rehearsed);
     (reader.quiet, reader.contents, reader.looking) = (false, false, false);
     reader.picker.close();
     let Some(open) = reader.open.as_mut().filter(|open| offered(open).is_none()) else { return };
@@ -375,7 +412,8 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
     if proposal.locked() {
         return;
     }
-    (proposal.account, proposal.format) = (account, format);
+    proposal.charge(account);
+    (proposal.format, proposal.rehearsed) = (format, rehearsed);
     if proposal.resolved == resolved && proposal.material.is_some() {
         proposal.reconsider(&open.scope, &limits);
     } else {
@@ -464,9 +502,15 @@ fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(proposal) = open.proposal.as_deref_mut() else { return };
     (proposal.sending, proposal.ticket, proposal.told) = (Sending::Checking, ticket(), None);
     let (local, held) = (Local::of(&repo), proposal.ticket);
+    let courier = tab.ui.reader.courier.clone();
     Tab::work(
         cx,
-        move || local.resolve(&scope, suggested.as_deref()).map(|found| (found, suggested)),
+        move || {
+            if let Some(courier) = courier {
+                courier.look_again();
+            }
+            local.resolve(&scope, suggested.as_deref()).map(|found| (found, suggested))
+        },
         move |tab, found, cx| {
             if standing(tab, epoch, held).is_none() {
                 return;
@@ -505,7 +549,7 @@ fn checked(tab: &mut Tab, approved: Request, now: Resolved, cx: &mut Context<Tab
     let (account, limits) = (tab.ui.reader.account(), tab.ui.reader.limits.clone());
     let Some(open) = tab.ui.reader.open.as_ref() else { return };
     let Some(proposal) = open.proposal.as_deref() else { return };
-    let changed = match (&account, proposal.outgoing(&limits)) {
+    let changed = match (account.as_ref().ok(), proposal.outgoing(&limits)) {
         (Some(account), Some(outgoing)) => approved.identity.changed(&Identity::new(&open.scope, &now, account, &outgoing)),
         _ => Some(Changed::Account),
     };
@@ -517,7 +561,7 @@ fn checked(tab: &mut Tab, approved: Request, now: Resolved, cx: &mut Context<Tab
         }
         Some(changed) => {
             if let Some(Open { proposal: Some(proposal), scope, .. }) = tab.ui.reader.open.as_mut() {
-                proposal.account = account;
+                proposal.charge(account);
                 proposal.reconsider(scope, &limits);
             }
             tell(tab, changed);
@@ -540,6 +584,7 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
             (answer, request.identity)
         },
         move |tab, (answer, identity), cx| {
+            crate::openai::altered(cx);
             let Some(proposal) = standing(tab, epoch, held) else { return };
             let (told, error) = match answer {
                 Ok(told) => (told, None),
@@ -555,6 +600,31 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
             cx.notify();
         },
     );
+}
+
+pub(crate) fn account_changed(tab: &mut Tab) {
+    let reader = &mut tab.ui.reader;
+    if !reader.wants_connection() {
+        return;
+    }
+    let (payer, limits) = (reader.account(), reader.limits.clone());
+    let Some(open) = reader.open.as_mut() else { return };
+    let Some(proposal) = open.proposal.as_deref_mut().filter(|proposal| proposal.shown && !proposal.locked()) else { return };
+    let before = proposal.account.clone();
+    proposal.charge(payer);
+    if proposal.account == before {
+        return;
+    }
+    let failed = if proposal.sending == Sending::Failed { proposal.told.clone() } else { None };
+    if proposal.material.is_none() {
+        return;
+    }
+    proposal.reconsider(&open.scope, &limits);
+    if failed.is_some() {
+        (proposal.sending, proposal.told) = (Sending::Failed, failed);
+    } else if before.is_some() {
+        tell(tab, Changed::Account);
+    }
 }
 
 fn look(tab: &mut Tab, key: &Key, window: &mut Window, cx: &mut Context<Tab>) {

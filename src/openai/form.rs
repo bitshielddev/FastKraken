@@ -1,0 +1,384 @@
+use super::{
+    Action, Page, State, Trouble, Who,
+    courier::{account, lacking},
+    office::{Choice, Connection, Health, key_problem, store},
+    shared,
+    trouble::Kind,
+};
+use crate::{
+    kit,
+    preferences::{group, setting},
+    reader::Means,
+    theme::{px, *},
+    view::{self, Desk, Ui},
+};
+use gpui::{AnyElement, App, Context, Div, FontWeight, KeyDownEvent, SharedString, Window, div, prelude::*, rgb};
+use std::path::Path;
+
+const WIDTH: f32 = 540.;
+const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough, and only what is ticked there.";
+
+fn act(action: Action) -> view::Action {
+    view::Action::OpenAi(action)
+}
+
+fn words(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(TEXT_BASE)).line_height(px(19.)).text_color(rgb(palette().text_2)).child(text.into())
+}
+
+fn strong(text: impl Into<SharedString>) -> Div {
+    words(text).text_color(rgb(palette().text))
+}
+
+fn here() -> &'static str {
+    if cfg!(target_os = "macos") { "on this Mac" } else { "on this computer" }
+}
+
+fn kept() -> String {
+    format!("Sign-ins and keys are kept in {} {}, and nowhere else. {NOT_YET}", store(), here())
+}
+
+fn alert(text: impl Into<SharedString>) -> Div {
+    div()
+        .px_3()
+        .py_2()
+        .flex()
+        .items_start()
+        .gap_2()
+        .rounded(px(RADIUS))
+        .bg(rgb(palette().raised))
+        .child(div().pt(px(3.)).child(kit::icon("alert").size(px(13.)).text_color(rgb(palette().modified))))
+        .child(strong(text).flex_1().min_w_0())
+}
+
+fn foot() -> Div {
+    div().pt_1().flex().items_center().justify_end().gap_2()
+}
+
+fn folder(directory: &Path) -> String {
+    let named = if directory.ends_with(".git") { directory.parent().unwrap_or(directory) } else { directory };
+    named.file_name().map_or_else(|| named.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+fn pays(means: Means) -> &'static str {
+    match means {
+        Means::Plan => "Uses this account's ChatGPT plan",
+        Means::Key => "Billed to the OpenAI organization that owns the key",
+    }
+}
+
+fn mend(connection: &Connection) -> Option<(&'static str, Action)> {
+    let id = connection.id.clone();
+    Some(match (connection.means, connection.health) {
+        (_, Health::Ready) => return None,
+        (Means::Plan, Health::NoPlan) => ("Allow plan use", Action::SignIn(Who::Saved { id, consent: true })),
+        (Means::Plan, Health::Barred) => ("Check again", Action::Check(id)),
+        (Means::Plan, _) => ("Sign in again", Action::SignIn(Who::Saved { id, consent: false })),
+        (Means::Key, _) => ("Paste the key again", Action::SetUpKey(Some(id))),
+    })
+}
+
+fn option<T: Desk>(id: impl Into<gpui::ElementId>, chosen: bool, title: String, about: String, action: Option<Action>, cx: &Context<T>) -> gpui::Stateful<Div> {
+    let edge = if chosen { palette().accent } else { palette().line };
+    let row = div()
+        .id(id)
+        .px_3()
+        .py_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(rgb(edge))
+        .when(chosen, |d| d.bg(rgb(palette().raised)))
+        .child(div().w(px(14.)).flex_shrink_0().when(chosen, |d| d.child(kit::icon("check").size(px(13.)).text_color(rgb(palette().accent)))))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(kit::fit(title).size(TEXT_BASE).color(palette().text))
+                .child(kit::muted(about)),
+        );
+    match action {
+        Some(action) => kit::pressable(row.cursor_pointer().hover(|s| s.bg(rgb(palette().hover))).focusable().focus(kit::ring_clear), act(action), cx),
+        None => row,
+    }
+}
+
+fn saved_rows<T: Desk>(connections: &[Connection], choice: &Choice, state: &State, cx: &Context<T>) -> Vec<AnyElement> {
+    let rows = connections.iter().enumerate().map(|(index, connection)| {
+        let chosen = matches!(choice, Choice::One(current) if current.id == connection.id);
+        let usable = connection.health == Health::Ready;
+        let about = connection.lacking().unwrap_or_else(|| pays(connection.means).to_owned());
+        let choose = (usable && !chosen).then(|| Action::Choose(Some(connection.id.clone())));
+        let row = option(("openai-connection", index), chosen, connection.title(), about, choose, cx);
+        let busy = state.busy.contains(&connection.id);
+        row.when(busy, |d| d.child(kit::spinner(("openai-busy", index))))
+            .children(mend(connection).map(|(label, action)| kit::btn(("openai-mend", index), label).small().enabled(!busy).on(act(action), cx).flex_shrink_0()))
+            .into_any_element()
+    });
+    rows.collect()
+}
+
+fn way<T: Desk>(title: &'static str, about: &'static str, button: &'static str, id: &'static str, action: Action, cx: &Context<T>) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(220.))
+        .px_3()
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(rgb(palette().line_strong))
+        .child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(kit::muted(about).line_height(px(17.)))
+        .child(kit::grow())
+        .child(kit::btn(id, button).wide().on(act(action), cx))
+}
+
+fn choosing<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
+    let state = &ui.openai;
+    let office = shared(cx);
+    let connections = office.map(|office| office.connections()).unwrap_or_default();
+    let choice = state.directory.as_ref().zip(office).map_or(Choice::None, |(directory, office)| office.chosen(directory));
+    let place = state.directory.as_deref().map(folder);
+    let intro = match &place {
+        Some(place) => format!("An OpenAI model writes the walkthrough. Choose what pays for it in {place}. Other repositories keep their own choice."),
+        None => "Add a connection here, then choose it in each repository that should use it.".to_owned(),
+    };
+    let standing = state.directory.as_ref().and_then(|_| if choice == Choice::None { None } else { lacking(&choice) });
+    let listed = state.directory.is_some() && !connections.is_empty();
+    let rows = if state.directory.is_some() { saved_rows(&connections, &choice, state, cx) } else { Vec::new() };
+    let short = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(kit::btn("openai-plan", "Continue with ChatGPT").on(act(Action::SignIn(Who::New { client: None })), cx))
+        .child(kit::btn("openai-key", "Set up API key").on(act(Action::SetUpKey(None)), cx));
+    let ways = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(way(
+            "ChatGPT plan",
+            "Sign in with ChatGPT in your browser. Walkthroughs count towards your plan's own limits, and are not billed as API usage.",
+            "Continue with ChatGPT",
+            "openai-plan",
+            Action::SignIn(Who::New { client: None }),
+            cx,
+        ))
+        .child(way(
+            "OpenAI API key",
+            "Paste a key from platform.openai.com. OpenAI bills the organization that owns it for every token. A ChatGPT plan does not cover it.",
+            "Set up API key",
+            "openai-key",
+            Action::SetUpKey(None),
+            cx,
+        ));
+    kit::dialog("Connect OpenAI", WIDTH)
+        .child(words(intro))
+        .children(state.told.clone().map(alert))
+        .children(standing.map(alert))
+        .when(listed, |d| {
+            d.child(
+                div()
+                    .id("openai-connections")
+                    .max_h(px(204.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(rows)
+                    .child(option("openai-none", choice == Choice::None, "No connection".to_owned(), "Walkthroughs cannot be generated in this repository".to_owned(), (choice != Choice::None).then_some(Action::Choose(None)), cx)),
+            )
+            .child(kit::label("ADD ANOTHER"))
+        })
+        .child(if listed { short } else { ways })
+        .child(kit::muted(kept()).line_height(px(17.)))
+        .child(
+            foot()
+                .when(!connections.is_empty() && state.directory.is_some(), |d| d.child(kit::link("openai-manage", "Manage connections", act(Action::Manage), cx)).child(kit::grow()))
+                .child(kit::btn("openai-close", if choice == Choice::None { "Not now" } else { "Close" }).on(act(Action::Close), cx)),
+        )
+}
+
+fn waiting<T: Desk>(opened: bool, cx: &Context<T>) -> Div {
+    let text = if opened { "Finish signing in on OpenAI's page in your browser. FastKraken continues by itself when you are done." } else { "Opening OpenAI's page in your browser…" };
+    kit::dialog("Continue with ChatGPT", WIDTH)
+        .child(div().flex().items_start().gap_2().child(div().pt(px(2.)).child(kit::spinner("openai-waiting"))).child(strong(text).flex_1().min_w_0()))
+        .child(words("OpenAI asks whether FastKraken may know who you are and use your ChatGPT plan. FastKraken needs both, and never sees your password."))
+        .child(kit::muted(NOT_YET).line_height(px(17.)))
+        .child(
+            foot()
+                .child(kit::btn("openai-again", "Open the page again").enabled(opened).on(act(Action::OpenPage), cx))
+                .child(kit::btn("openai-cancel", "Cancel").on(act(Action::Close), cx)),
+        )
+}
+
+fn finishing<T: Desk>(cx: &Context<T>) -> Div {
+    kit::dialog("Continue with ChatGPT", WIDTH)
+        .child(div().flex().items_center().gap_2().child(kit::spinner("openai-finishing")).child(strong("Checking the sign-in with OpenAI…")))
+        .child(foot().child(kit::btn("openai-cancel", "Cancel").on(act(Action::Close), cx)))
+}
+
+fn welcome<T: Desk>(told: Option<&Trouble>, cx: &Context<T>) -> Div {
+    kit::dialog("You're using your ChatGPT plan", WIDTH)
+        .child(words("When you generate a walkthrough, it counts towards your ChatGPT plan's limits. You can see what is used, or set a limit for FastKraken, in ChatGPT."))
+        .children(told.map(|told| alert(told.text())))
+        .child(kit::muted(NOT_YET).line_height(px(17.)))
+        .child(
+            foot()
+                .child(kit::btn("openai-usage", "Manage usage").trailing("external").on(act(Action::Usage), cx))
+                .child(kit::btn("openai-got-it", "Got it").primary().on(act(Action::Close), cx)),
+        )
+}
+
+fn failed<T: Desk>(trouble: &Trouble, again: &Who, cx: &Context<T>) -> Div {
+    let title = match trouble.kind {
+        Kind::Declined => "Not connected",
+        Kind::NoPlan => "Plan use was not allowed",
+        Kind::Mismatch => "That is a different account",
+        Kind::NotEligible => "This account's plan cannot be used",
+        Kind::Limit => "A usage limit was reached",
+        _ => "The sign-in did not finish",
+    };
+    let retry = |label: &'static str, who: Who| kit::btn("openai-retry", label).primary().on(act(Action::SignIn(who)), cx);
+    let first = match trouble.kind {
+        Kind::NotEligible => kit::btn("openai-key-instead", "Set up API key").primary().on(act(Action::SetUpKey(None)), cx),
+        Kind::Limit => kit::btn("openai-usage", "Manage usage").primary().trailing("external").on(act(Action::Usage), cx),
+        Kind::NoPlan => retry("Allow plan use", again.clone()),
+        _ => retry("Try again", again.clone()),
+    };
+    kit::dialog(title, WIDTH)
+        .child(strong(trouble.what.clone()))
+        .children(trouble.answer.clone().map(|answer| kit::muted(answer).line_height(px(17.))))
+        .when(!trouble.next.is_empty(), |d| d.child(words(trouble.next.clone())))
+        .child(
+            foot()
+                .child(kit::btn("openai-close", "Close").on(act(Action::Close), cx))
+                .child(kit::btn("openai-back", "Choose another way").on(act(Action::Back), cx))
+                .child(first),
+        )
+}
+
+fn entering<T: Desk>(state: &State, saving: bool, told: Option<&Trouble>, replaced: Option<&str>, cx: &mut Context<T>) -> Div {
+    let typed = !state.key.read(cx).text().trim().is_empty();
+    let ready = key_problem(state.key.read(cx).text()).is_none();
+    let submit = cx.listener(|app: &mut T, event: &KeyDownEvent, window: &mut Window, cx| {
+        if event.keystroke.key == "enter" && event.keystroke.modifiers == Default::default() {
+            app.dispatch(act(Action::SaveKey), window, cx);
+            cx.stop_propagation();
+        }
+    });
+    let odd = (typed && !ready).then(|| key_problem(state.key.read(cx).text()).unwrap_or_default().into());
+    let title = if replaced.is_some() { "Replace the API key" } else { "Set up API key" };
+    kit::dialog(title, WIDTH)
+        .child(words("Make a key at platform.openai.com and paste it here. OpenAI bills the organization that owns it for every token, separately from any ChatGPT plan."))
+        .child(
+            div()
+                .on_key_down(submit)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(kit::field("Name", state.name.clone(), Some("Only to tell your keys apart.".into())))
+                .child(kit::field("API key", state.key.clone(), odd)),
+        )
+        .children(told.map(|told| alert(told.text())))
+        .child(kit::muted(format!("The key is kept in {} {}. FastKraken checks it by asking OpenAI for its list of models. {NOT_YET}", store(), here())).line_height(px(17.)))
+        .child(
+            foot()
+                .when(saving, |d| d.child(kit::spinner("openai-saving")).child(kit::muted("Checking the key…")).child(kit::grow()))
+                .child(kit::btn("openai-back", "Back").on(act(Action::Back), cx))
+                .child(kit::btn("openai-save-key", "Save key").primary().enabled(ready && !saving).on(act(Action::SaveKey), cx)),
+        )
+}
+
+pub(crate) fn dialog<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoElement + use<T>> {
+    let ui = app.ui();
+    let state = &ui.openai;
+    let surface = match &state.page {
+        Page::Closed => return None,
+        Page::Choose => choosing(ui, cx),
+        Page::Waiting(url) => waiting(!url.is_empty(), cx),
+        Page::Finishing => finishing(cx),
+        Page::Welcome(told) => welcome(told.as_ref(), cx),
+        Page::Failed(trouble, again) => failed(trouble, again, cx),
+        Page::Key { replaced, saving, told } => entering(state, *saving, told.as_ref(), replaced.as_deref(), cx),
+    };
+    let dismiss = matches!(state.page, Page::Choose).then(|| act(Action::Close));
+    Some(kit::modal(surface, dismiss, &ui.modal_focus, cx))
+}
+
+fn used(count: usize) -> String {
+    match count {
+        0 => "No repository uses it".to_owned(),
+        1 => "Used by 1 repository".to_owned(),
+        count => format!("Used by {count} repositories"),
+    }
+}
+
+fn managed<T: Desk>(index: usize, connection: &Connection, users: usize, busy: bool, cx: &Context<T>) -> Div {
+    let about = match connection.lacking() {
+        Some(lacking) => format!("{lacking} {}.", used(users)),
+        None => format!("{}. {}.", pays(connection.means), used(users)),
+    };
+    let id = || connection.id.clone();
+    let mut controls = div().flex().items_center().gap_2().when(busy, |d| d.child(kit::spinner(("openai-managed-busy", index))));
+    let mut push = |label: &'static str, action: Action| {
+        let place = match label {
+            "Remove" => 1,
+            "Disconnect" => 2,
+            _ => 3,
+        };
+        let button = kit::btn(SharedString::from(format!("openai-managed-{index}-{place}")), label).small().enabled(!busy).on(act(action), cx);
+        controls = std::mem::replace(&mut controls, div()).child(button);
+    };
+    match mend(connection) {
+        Some((label, action)) => push(label, action),
+        None => push("Check", Action::Check(id())),
+    }
+    match (connection.means, connection.health) {
+        (Means::Plan, Health::Ready | Health::NoPlan | Health::Barred) => push("Disconnect", Action::Disconnect(id())),
+        (Means::Key, Health::Ready) => push("Replace key", Action::SetUpKey(Some(id()))),
+        _ => {}
+    }
+    push("Remove", Action::Remove(id()));
+    setting(connection.title(), Some(about.into()), controls)
+}
+
+fn chosen_here(cx: &App, directory: &Path) -> (String, String) {
+    match super::uses(cx, directory) {
+        Choice::One(connection) if connection.health == Health::Ready => {
+            (account(&connection).shown(), format!("{}.", pays(connection.means)))
+        }
+        choice => ("No connection".to_owned(), lacking(&choice).unwrap_or_default()),
+    }
+}
+
+pub(crate) fn preferences<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
+    let office = shared(cx);
+    let connections = office.map(|office| office.connections()).unwrap_or_default();
+    let rows = connections.iter().enumerate().map(|(index, connection)| {
+        let users = office.map_or(0, |office| office.users(&connection.id).len());
+        managed(index, connection, users, ui.openai.busy.contains(&connection.id), cx)
+    });
+    let here = ui.openai.home.as_deref().map(|directory| {
+        let (title, about) = chosen_here(cx, directory);
+        div().child(group("THIS REPOSITORY")).child(setting(title, Some(about.into()), kit::btn("openai-change", "Change…").small().on(act(Action::Connect), cx)))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .child(words("Reader can ask an OpenAI model to write a walkthrough of a change. Each repository remembers which connection it uses, and FastKraken never switches to another one by itself."))
+        .child(group("CONNECTIONS"))
+        .children(rows.collect::<Vec<_>>())
+        .when(connections.is_empty(), |d| d.child(div().py_2().child(kit::muted("Nothing is connected."))))
+        .child(div().pt_2().flex().child(kit::btn("openai-add", "Add a connection…").small().on(act(Action::Add), cx)))
+        .children(here)
+        .child(div().pt_4().child(kit::muted(kept()).line_height(px(17.))))
+}

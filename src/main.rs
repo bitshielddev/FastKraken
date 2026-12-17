@@ -74,6 +74,7 @@ mod maintenance;
 mod merge;
 mod navigate;
 mod notice;
+mod openai;
 mod operation;
 mod overview;
 mod paging;
@@ -1790,6 +1791,9 @@ impl Tab {
         if !self.ui.prompt.open() && self.ui.init.open() && !chrome && !matches!(action, Action::Init(_)) {
             return;
         }
+        if !self.ui.prompt.open() && self.ui.openai.open() && !chrome && !matches!(action, Action::OpenAi(_)) {
+            return;
+        }
         // Hover transitions and lazy history loading continue underneath an open menu.
         let keeps_menu = matches!(
             action,
@@ -2023,6 +2027,7 @@ impl Tab {
             Action::Activity(action) => activity::dispatch(self, action, window, cx),
             Action::Help(action) => help::dispatch(self, action, window, cx),
             Action::Preferences(action) => preferences::dispatch(self, action, window, cx),
+            Action::OpenAi(action) => openai::dispatch(self, action, window, cx),
             Action::Identity(action) => identity::dispatch(self, action, window, cx),
             Action::AutoFetch(action) => autofetch::dispatch(self, action, window, cx),
             Action::Tools(action) => tools::dispatch(self, action, window, cx),

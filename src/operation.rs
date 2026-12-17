@@ -1239,6 +1239,7 @@ pub(crate) fn disturbs(action: &view::Action) -> bool {
         | A::Init(_)
         | A::Start(_)
         | A::Preferences(_)
+        | A::OpenAi(_)
         | A::Appearance(_)
         | A::Zoom(_)
         | A::Identity(_)

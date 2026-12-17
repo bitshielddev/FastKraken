@@ -230,6 +230,11 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             tab.ui.reader.rehearse(std::sync::Arc::new(courier), Limits { request, ..LIMITS });
             Some(ask(Step::Open))
         }
+        "openai" => {
+            crate::openai::pose(tab, argument, cx);
+            None
+        }
+        "askshow" => Some(ask(Step::Open)),
         "askexact" => Some(ask(Step::Exact(argument != "back"))),
         "asktick" | "askuntick" | "asklook" => {
             let key = tab.ui.reader.preview().and_then(|preview| Some(preview.material()?.parts.get(index)?.key.clone()));
@@ -358,6 +363,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
                 "git" => Section::Git,
                 "diff" => Section::Diff,
                 "tools" => Section::Tools,
+                "openai" => Section::OpenAi,
                 "shortcuts" => Section::Shortcuts,
                 "repository" => Section::Repository,
                 _ => Section::General,
