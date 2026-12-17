@@ -36,6 +36,7 @@ mod steer;
 mod target;
 mod touches;
 mod trail;
+mod unseen;
 #[cfg(test)]
 mod chapter_tests;
 #[cfg(test)]

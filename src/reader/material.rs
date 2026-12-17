@@ -6,7 +6,7 @@ use super::{
     manifest::{self, Manifest, Origin},
     markdown, page,
     places::{Place, Side},
-    secrets,
+    secrets, unseen,
 };
 use crate::{
     compare::NO_COMBINED_CHANGE,
@@ -182,39 +182,17 @@ pub(crate) fn listed(parts: &[String]) -> String {
     }
 }
 
-fn unseen(c: char) -> bool {
-    matches!(
-        c as u32,
-        0xad | 0x34f
-            | 0x61c
-            | 0x115f..=0x1160
-            | 0x17b4..=0x17b5
-            | 0x180b..=0x180f
-            | 0x200b..=0x200f
-            | 0x202a..=0x202e
-            | 0x2060..=0x206f
-            | 0x3164
-            | 0xfe00..=0xfe0f
-            | 0xfeff
-            | 0xffa0
-            | 0xfff0..=0xfffb
-            | 0x13430..=0x13440
-            | 0x1bca0..=0x1bca3
-            | 0x1d173..=0x1d17a
-            | 0xe0000..=0xe0fff
-    )
-}
-
 pub(crate) fn safe(text: &str) -> String {
     let mut drawn = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut hidden = unseen::hidden(text).into_iter().peekable();
+    for (at, c) in text.char_indices() {
         match c {
             '\t' => drawn.push('\t'),
             '\u{7f}' => drawn.push('\u{2421}'),
             '\u{2028}' | '\u{2029}' | '\u{85}' => drawn.push('\u{2424}'),
             c if (c as u32) < 0x20 => drawn.push(char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}')),
             c if c.is_control() => drawn.push('\u{fffd}'),
-            c if unseen(c) => drawn.push_str(&format!("<U+{:04X}>", c as u32)),
+            c if hidden.next_if(|held| held.start == at).is_some() => drawn.push_str(&format!("<U+{:04X}>", c as u32)),
             c => drawn.push(c),
         }
     }
