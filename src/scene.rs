@@ -226,7 +226,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             };
             let request = words.next().and_then(|most| most.parse().ok()).unwrap_or(LIMITS.request);
             let courier = Rehearsal::new(account);
-            courier.answer(crate::reader::atlas_article);
+            courier.answer(if words.next() == Some("other") { crate::reader::other_article } else { crate::reader::atlas_article });
             tab.ui.reader.rehearse(std::sync::Arc::new(courier), Limits { request, ..LIMITS });
             Some(ask(Step::Open))
         }

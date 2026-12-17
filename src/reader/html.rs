@@ -1,8 +1,10 @@
 use html5ever::{
-    Attribute, LocalName, Namespace, ParseOpts, QualName,
+    Attribute, LocalName, Namespace, QualName, TokenizerResult,
     interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink},
-    ns, parse_document,
-    tendril::{StrTendril, TendrilSink},
+    ns,
+    tendril::StrTendril,
+    tokenizer::{BufferQueue, EndTag, StartTag, Tag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts},
+    tree_builder::{TreeBuilder, TreeBuilderOpts},
 };
 use std::{
     borrow::Cow,
@@ -12,7 +14,11 @@ use std::{
 pub(super) const NODES: usize = 20_000;
 pub(super) const DEPTH: usize = 48;
 const TAGS: usize = 12_000;
-const KEPT: &[&str] = &["class", "source", "data-source", "ref", "href", "start"];
+const STYLED: usize = 200;
+const VALUE: usize = 200;
+const KEPT: &[&str] = &["class", "source", "data-source", "ref", "href", "start", "rowspan", "colspan"];
+const EMPTY: &[&str] = &["cite", "pre", "code"];
+const STYLING: &[&str] = &["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"];
 
 const FORBIDDEN: &[&str] = &[
     "applet", "area", "audio", "base", "button", "canvas", "datalist", "dialog", "embed", "fieldset", "form", "frame", "frameset", "head", "iframe",
@@ -189,7 +195,7 @@ impl TreeSink for Sink {
         let node = if name.ns != ns!(html) || FORBIDDEN.contains(&local.as_str()) {
             Node::Nothing
         } else {
-            let kept = attributes.into_iter().filter(|held| KEPT.contains(&&*held.name.local));
+            let kept = attributes.into_iter().filter(|held| KEPT.contains(&&*held.name.local) && held.value.len() <= VALUE);
             let attributes = kept.map(|held| (held.name.local.to_string(), held.value.to_string())).collect();
             Node::Element { name: local, attributes, children: Vec::new() }
         };
@@ -252,9 +258,56 @@ impl TreeSink for Sink {
     }
 }
 
+struct Gate {
+    builder: TreeBuilder<usize, Sink>,
+    styled: Cell<usize>,
+}
+
+impl Gate {
+    fn count(&self, tag: &Tag) {
+        if STYLING.contains(&&*tag.name) {
+            self.styled.set(if tag.kind == StartTag { self.styled.get() + 1 } else { self.styled.get().saturating_sub(1) });
+            self.builder.sink.large.set(self.builder.sink.large.get() || self.styled.get() > STYLED);
+        }
+    }
+}
+
+impl TokenSink for Gate {
+    type Handle = usize;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<usize> {
+        let mut closing = None;
+        if let TagToken(tag) = &token {
+            self.count(tag);
+            let closed = tag.kind == StartTag && tag.self_closing && EMPTY.contains(&&*tag.name);
+            closing = closed.then(|| Tag { kind: EndTag, name: tag.name.clone(), self_closing: false, attrs: Vec::new(), had_duplicate_attributes: false });
+        }
+        if self.builder.sink.large.get() {
+            return TokenSinkResult::Continue;
+        }
+        let result = self.builder.process_token(token, line);
+        let Some(closing) = closing else { return result };
+        self.count(&closing);
+        self.builder.process_token(TagToken(closing), line)
+    }
+
+    fn end(&self) {
+        self.builder.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.builder.adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
 pub(super) fn read(text: &str) -> Result<Tree, Large> {
     if text.matches('<').count() > TAGS * 2 {
         return Err(Large);
     }
-    parse_document(Sink::new(), ParseOpts::default()).one(text)
+    let gate = Gate { builder: TreeBuilder::new(Sink::new(), TreeBuilderOpts::default()), styled: Cell::new(0) };
+    let (tokenizer, input) = (Tokenizer::new(gate, TokenizerOpts::default()), BufferQueue::default());
+    input.push_back(StrTendril::from(text));
+    while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+    tokenizer.end();
+    tokenizer.sink.builder.sink.finish()
 }

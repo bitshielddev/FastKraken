@@ -83,5 +83,5 @@ pub(crate) use steer::{
     arrange, breaks, change_offered, code_at, face, from_view, hang, image, in_view, line_at, lines, piece, prose, reveal, run, scroll_to, step_change, text_key, text_shown,
     track, units, verbatim,
 };
-pub(crate) use story::atlas as atlas_article;
+pub(crate) use story::{atlas as atlas_article, other as other_article};
 pub(crate) use trail::Mode;

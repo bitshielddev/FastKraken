@@ -16,6 +16,11 @@ const INLINE: &[&str] = &[
     "rt", "ruby", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
 ];
 
+const BLOCKS: &[&str] = &[
+    "address", "article", "aside", "blockquote", "caption", "center", "dd", "details", "dir", "div", "dl", "dt", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4",
+    "h5", "h6", "header", "hr", "li", "listing", "main", "menu", "nav", "ol", "p", "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+];
+
 const CUTOUTS: &[(&[&str], Cutout)] = &[
     (&["keyidea", "key", "keypoint", "takeaway", "keytakeaway", "idea"], Cutout::Key),
     (&["example", "workedexample", "worked", "walkthrough"], Cutout::Example),
@@ -73,9 +78,8 @@ impl Draft {
         }
     }
 
-    fn cite(&mut self, to: String) {
-        let at = self.text.len();
-        self.words.links.push(Link { range: at..at, to: To::Written(to), picture: false });
+    fn cite(&mut self, from: usize, to: String) {
+        self.words.links.push(Link { range: from..self.text.len(), to: To::Written(to), picture: false });
     }
 
     fn finish(mut self) -> Option<Words> {
@@ -104,6 +108,26 @@ fn cited(tree: &Tree, at: usize) -> Option<String> {
     (bare.is_some() || tree.name(at) != "a").then(|| format!("{SOURCE}{}", bare.unwrap_or(held)))
 }
 
+fn claimed(tree: &Tree, at: usize) -> Option<String> {
+    if matches!(tree.name(at), "cite" | "a" | "span" | "q") { cited(tree, at) } else { None }
+}
+
+fn holds(tree: &Tree, at: usize, wanted: impl Fn(usize) -> bool) -> bool {
+    let mut held = tree.children(at).to_vec();
+    while let Some(at) = held.pop() {
+        if wanted(at) {
+            return true;
+        }
+        held.extend(tree.children(at));
+    }
+    false
+}
+
+fn leads(tree: &Tree, at: usize) -> bool {
+    let spaced = tree.children(at).first().is_some_and(|first| matches!(tree.node(*first), Node::Text(text) if text.starts_with(char::is_whitespace)));
+    (spaced && !tree.text(at).trim().is_empty()) || holds(tree, at, |inner| claimed(tree, inner).is_some())
+}
+
 fn paragraph(words: Words) -> Block {
     Block::new(0..1, Kind::Paragraph(words))
 }
@@ -130,13 +154,17 @@ impl Reader<'_> {
             "code" | "kbd" | "samp" | "tt" => Style { code: true, ..style },
             _ => style,
         };
+        let (from, apart, mut to) = (draft.text.len(), BLOCKS.contains(&name), claimed(tree, at));
+        if let Some(to) = to.take_if(|_| leads(tree, at)) {
+            draft.cite(from, to);
+        }
+        draft.waiting |= apart;
         for &child in tree.children(at) {
             self.inline(child, style, depth + 1, draft);
         }
-        if matches!(name, "cite" | "a" | "span" | "q")
-            && let Some(to) = cited(tree, at)
-        {
-            draft.cite(to);
+        draft.waiting |= apart;
+        if let Some(to) = to {
+            draft.cite(if name == "cite" { from } else { draft.text.len() }, to);
         }
     }
 
@@ -152,7 +180,7 @@ impl Reader<'_> {
         match self.tree.node(at) {
             Node::Text(_) => true,
             Node::Nothing => false,
-            Node::Element { name, .. } => INLINE.contains(&name.as_str()),
+            Node::Element { name, .. } => INLINE.contains(&name.as_str()) && !holds(self.tree, at, |inner| BLOCKS.contains(&self.tree.name(inner))),
         }
     }
 
@@ -163,11 +191,19 @@ impl Reader<'_> {
             draft.add(&tree.text(at), Style::default());
             return draft.finish().map(paragraph).into_iter().collect();
         }
+        self.flow(tree.children(at), depth)
+    }
+
+    fn flow(&mut self, children: &[usize], depth: usize) -> Vec<Block> {
+        let tree = self.tree;
         let (mut blocks, mut draft) = (Vec::new(), Draft::default());
-        for &child in tree.children(at).iter().filter(|child| !matches!(tree.node(**child), Node::Nothing)) {
+        for &child in children.iter().filter(|child| !matches!(tree.node(**child), Node::Nothing)) {
             if self.flows(child) {
                 self.inline(child, Style::default(), 0, &mut draft);
                 continue;
+            }
+            if let Some(to) = claimed(tree, child) {
+                draft.cite(draft.text.len(), to);
             }
             blocks.extend(std::mem::take(&mut draft).finish().map(paragraph));
             self.block(child, depth + 1, &mut blocks);
@@ -204,7 +240,7 @@ impl Reader<'_> {
             "hr" => blocks.push(Block::new(0..1, Kind::Rule)),
             "ul" | "ol" | "menu" | "dir" => self.list(at, name == "ol", &classes, depth, blocks),
             "dl" => self.terms(at, &classes, depth, blocks),
-            "pre" | "listing" => self.code(at, blocks),
+            "pre" | "listing" => self.code(at, depth, blocks),
             "table" => self.table(at, blocks),
             "figcaption" | "caption" => self.set(at, Setting::Caption, blocks),
             "blockquote" if cutout.is_none() => {
@@ -333,11 +369,16 @@ impl Reader<'_> {
         }
     }
 
-    fn code(&mut self, at: usize, blocks: &mut Vec<Block>) {
+    fn code(&mut self, at: usize, depth: usize, blocks: &mut Vec<Block>) {
         let tree = self.tree;
         let inner = tree.find(at, "code");
         if let Some(to) = cited(tree, at).or_else(|| cited(tree, inner?)) {
-            return blocks.push(Block::new(0..1, Kind::Quoted(to)));
+            blocks.push(Block::new(0..1, Kind::Quoted(to)));
+            let children = tree.children(at);
+            if let Some(first) = children.iter().position(|child| !self.flows(*child) && !matches!(tree.node(*child), Node::Nothing)) {
+                blocks.extend(self.flow(&children[first..], depth));
+            }
+            return;
         }
         let text = tree.text(at);
         let text = text.trim_matches('\n').trim_end();
@@ -362,7 +403,24 @@ impl Reader<'_> {
             }
         }
         let cells = |row: usize| tree.children(row).iter().copied().filter(|cell| matches!(tree.name(*cell), "td" | "th")).collect::<Vec<_>>();
-        let across = rows.iter().map(|row| cells(*row).len()).max().unwrap_or(0);
+        let span = |cell: usize, name: &str| tree.attribute(cell, name).and_then(|held| held.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
+        let (mut placed, mut taken): (Vec<Vec<Option<usize>>>, Vec<usize>) = (Vec::new(), Vec::new());
+        for &row in rows.iter().take(ROWS) {
+            let mut held = Vec::new();
+            for cell in cells(row) {
+                while taken.get(held.len()).is_some_and(|left| *left > 0) {
+                    held.push(None);
+                }
+                for nth in 0..span(cell, "colspan").min(CELLS) {
+                    taken.resize(taken.len().max(held.len() + 1), 0);
+                    taken[held.len()] = span(cell, "rowspan");
+                    held.push((nth == 0).then_some(cell));
+                }
+            }
+            taken.iter_mut().for_each(|left| *left = left.saturating_sub(1));
+            placed.push(held);
+        }
+        let across = placed.iter().filter_map(|row| row.iter().rposition(Option::is_some)).max().map_or(0, |last| last + 1);
         self.cut |= across > CELLS || rows.len() > ROWS;
         let across = across.min(CELLS);
         if across == 0 {
@@ -373,8 +431,8 @@ impl Reader<'_> {
         if !headed {
             written.push(Row { lines: 0..1, cells: vec![Words::default(); across] });
         }
-        for row in rows.into_iter().take(ROWS) {
-            let mut held: Vec<Words> = cells(row).into_iter().take(across).map(|cell| self.words(cell).unwrap_or_default()).collect();
+        for row in placed {
+            let mut held: Vec<Words> = row.into_iter().take(across).map(|cell| cell.and_then(|cell| self.words(cell)).unwrap_or_default()).collect();
             held.resize(across, Words::default());
             written.push(Row { lines: 0..1, cells: held });
         }
@@ -390,6 +448,7 @@ impl Reader<'_> {
             if matches!(block.kind, Kind::Heading { level: 1, .. }) {
                 self.sections += 1;
                 let kicked = held.pop_if(|last| matches!(last.kind, Kind::Set(Setting::Kicker, _)));
+                while held.pop_if(|last| matches!(last.kind, Kind::Rule)).is_some() {}
                 held.push(Block::new(0..1, Kind::Opener));
                 let number = Words::plain(&self.sections.to_string());
                 held.push(kicked.unwrap_or_else(|| Block::new(0..1, Kind::Set(Setting::Kicker, number))));

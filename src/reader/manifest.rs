@@ -77,6 +77,12 @@ impl Origin {
 }
 
 impl Source {
+    pub(super) fn passage(&self) -> Option<RangeInclusive<u32>> {
+        let Origin::File { block: Some(_), .. } = self.origin else { return None };
+        let (first, last) = (self.lines.first()?, self.lines.last()?);
+        Some(first.start..=last.end.checked_sub(1)?.max(first.start))
+    }
+
     pub(crate) fn holds(&self, lines: &RangeInclusive<u32>) -> bool {
         lines.start() <= lines.end() && self.lines.iter().any(|held| held.contains(lines.start()) && held.contains(lines.end()))
     }

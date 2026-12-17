@@ -139,6 +139,7 @@ pub(super) struct Open {
     pub(super) proposal: Option<Box<Proposal>>,
     pub(super) walkthrough: Option<Box<Walkthrough>>,
     pub(super) telling: bool,
+    pub(super) cited: Option<telling::Cited>,
     pub(super) stale: bool,
     pub(super) resume: Option<Progress>,
     pub(super) rebased: bool,
@@ -150,6 +151,7 @@ pub(super) struct Open {
     pub(super) list: List,
     pub(super) commit_scroll: UniformListScrollHandle,
     pub(super) file_scroll: UniformListScrollHandle,
+    pub(super) section_scroll: UniformListScrollHandle,
     pub(super) root: PathBuf,
     stop: Arc<AtomicBool>,
     brush: Brush,
@@ -184,6 +186,7 @@ impl Open {
             proposal: None,
             walkthrough: None,
             telling: false,
+            cited: None,
             stale: false,
             resume: None,
             rebased: false,
@@ -195,6 +198,7 @@ impl Open {
             list: List::Text,
             commit_scroll: UniformListScrollHandle::new(),
             file_scroll: UniformListScrollHandle::new(),
+            section_scroll: UniformListScrollHandle::new(),
             root: PathBuf::new(),
             stop: Arc::default(),
             brush: Brush::default(),
@@ -757,6 +761,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 reader.look.column = !reader.look.column;
             }
             let listed = reader.contents || (!chapters && open.text.frame.roomy && reader.look.column);
+            if let Some(section) = open.section() {
+                open.section_scroll.scroll_to_item(section, ScrollStrategy::Center);
+            }
             open.list = match listed {
                 true if chapters => List::Commits,
                 true => List::Files,

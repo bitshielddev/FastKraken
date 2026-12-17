@@ -40,6 +40,23 @@ impl<'a> Iterator for Events<'a> {
     }
 }
 
+pub(super) fn unclosed(source: &str) -> bool {
+    let whole = source.trim_end().len();
+    let (mut fence, mut read) = (None, 0);
+    for (event, span) in Parser::new_ext(source, options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                read = span.start + source[span.clone()].find('\n').map_or(span.len(), |line| line + 1);
+                fence = Some(span);
+            }
+            Event::Text(_) if fence.as_ref().is_some_and(|fence| fence.contains(&span.start)) => read = read.max(span.end),
+            _ => {}
+        }
+    }
+    let last = fence.filter(|fence| fence.end >= whole);
+    last.is_some_and(|fence| source.get(read..fence.end).is_none_or(|rest| !rest.contains(['`', '~'])))
+}
+
 fn front_matter(source: &str) -> Option<(&str, usize)> {
     let mut lines = source.split_inclusive('\n');
     let start = lines.next().filter(|line| line.trim_end() == "---")?.len();

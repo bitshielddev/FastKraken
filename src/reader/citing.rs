@@ -95,7 +95,8 @@ pub(super) fn marked(words: &Words, mut cite: impl FnMut(&str) -> (usize, Option
             continue;
         }
         let label = words.text.get(link.range.clone()).unwrap_or_default();
-        let taken = !label.is_empty() && bare(label);
+        let named = label.trim().trim_matches(['[', ']', '(', ')']);
+        let taken = !label.is_empty() && (bare(label) || Some(named) == to.trim().strip_prefix(SOURCE));
         let at = if taken { link.range.clone() } else { link.range.end..link.range.end };
         match places.last_mut() {
             Some((last, held)) if last.end == at.start && !taken => held.push(cite(to)),

@@ -6,7 +6,6 @@ use super::{
     state::{At, List, Open, listing, subject},
     steer::{COLUMN, TITLES},
     trail::Mode,
-    walkthrough::Walkthrough,
 };
 use crate::{
     kit,
@@ -411,7 +410,7 @@ fn lists<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
     let width = if open.mode == Mode::Chapters { TITLES } else { COLUMN };
     let panel = div().w(px(width)).max_w(relative(0.8)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(palette().panel));
     if let Some(told) = open.telling() {
-        return panel.child(section_list(open, told, cx));
+        return panel.child(section_list(open, told.sections.len(), cx));
     }
     if open.mode == Mode::Chapters {
         return panel.child(chapter_list(open, cx));
@@ -488,29 +487,41 @@ fn chapter_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
         .child(kit::scrollbar("reader-chapters-scrollbar", &open.commit_scroll))
 }
 
-fn section_list<T: Desk>(open: &Open, told: &Walkthrough, cx: &mut Context<T>) -> Div {
-    let here = open.section();
-    let rows = told.sections.iter().enumerate().map(|(index, section)| {
-        let (named, clipped) = (section.title.clone(), kit::Clipped::default());
-        kit::row(("reader-section-row", index), here == Some(index))
-            .h(whole_px(ROW))
-            .pl(px(10.))
-            .pr_2()
-            .gap_2()
-            .child(div().w(px(22.)).flex_shrink_0().text_size(px(TEXT_SMALL)).text_color(rgb(palette().text_3)).child((index + 1).to_string()))
-            .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
-            .tooltip(kit::tip_when_clipped(named, &clipped))
-            .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Section(index)), w, cx)))
-            .into_any_element()
-    });
-    let rows: Vec<AnyElement> = rows.collect();
+fn section_row<T: Desk>(index: usize, title: &str, here: bool, cx: &mut Context<T>) -> AnyElement {
+    let (named, clipped) = (title.to_owned(), kit::Clipped::default());
+    kit::row(("reader-section-row", index), here)
+        .h(whole_px(ROW))
+        .pl(px(10.))
+        .pr_2()
+        .gap_2()
+        .child(div().w(px(22.)).flex_shrink_0().text_size(px(TEXT_SMALL)).text_color(rgb(palette().text_3)).child((index + 1).to_string()))
+        .child(kit::fit(named.clone()).size(12.5).clipped(&clipped).grow())
+        .tooltip(kit::tip_when_clipped(named, &clipped))
+        .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Reader(Action::Section(index)), w, cx)))
+        .into_any_element()
+}
+
+fn section_list<T: Desk>(open: &Open, count: usize, cx: &mut Context<T>) -> Div {
+    let list = uniform_list(
+        "reader-section-list",
+        count,
+        cx.processor(|app, range: Range<usize>, _, cx| {
+            let Some((open, told)) = app.ui().reader.open.as_ref().and_then(|open| Some((open, open.telling()?))) else { return Vec::new() };
+            let here = open.section();
+            range.filter_map(|index| Some(section_row(index, &told.sections.get(index)?.title, here == Some(index), cx))).collect()
+        }),
+    )
+    .track_scroll(open.section_scroll.clone())
+    .flex_1()
+    .min_h_0();
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
         .child(heading("Contents".to_owned()))
-        .child(div().id("reader-section-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().children(rows))
+        .child(list)
+        .child(kit::scrollbar("reader-sections-scrollbar", &open.section_scroll))
 }
 
 fn chapter_row<T: Desk>(open: &Open, index: usize, cx: &mut Context<T>) -> AnyElement {

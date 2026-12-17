@@ -7,6 +7,7 @@ use super::{
     screen::{ALL, centred, sentence},
     state::{At, Open, subject},
     steer::{ABOUT, BAR, END, REST, SIDE},
+    telling::Cited,
     trail::Mode,
 };
 use crate::{
@@ -29,6 +30,7 @@ const SPARE: usize = 12;
 const LISTED: usize = 8;
 const WAIT: Duration = Duration::from_millis(600);
 const PICTURE: f32 = 420.;
+const TINT: u8 = 0x2e;
 const WRITTEN: &str = "AI walkthrough";
 const PROOF: &str = "A numbered reference opens what a claim rests on. It shows where to look and does not prove the claim.";
 const OUTDATED: &str = "The commits changed after this was written, so it may no longer describe them.";
@@ -381,14 +383,20 @@ pub(super) struct Drawn<'a> {
     pub(super) marks: bool,
     pub(super) number: f32,
     pub(super) cell: f32,
+    pub(super) cited: Option<&'a Cited>,
 }
 
-fn ground(drawn: &Drawn, line: &Line) -> Option<u32> {
-    match line.kind {
+fn ground(drawn: &Drawn, row: usize, line: &Line) -> Option<u32> {
+    let ground = match line.kind {
         Kind::Hunk | Kind::File => Some(palette().panel),
         kind if drawn.doc.file.is_none() => view::diff_background(kind),
         _ => None,
-    }
+    };
+    if drawn.cited.is_some_and(|cited| cited.holds(drawn.doc, row)) { Some(tinted(ground)) } else { ground }
+}
+
+pub(super) fn tinted(ground: Option<u32>) -> u32 {
+    blend(ground.unwrap_or(palette().canvas), palette().accent, TINT)
 }
 
 fn numbered(drawn: &Drawn, row: usize, part: usize) -> Option<Div> {
@@ -405,7 +413,7 @@ fn numbered(drawn: &Drawn, row: usize, part: usize) -> Option<Div> {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .when_some(ground(drawn, line), |d, ground| d.bg(rgb(ground)))
+            .when_some(ground(drawn, row, line), |d, ground| d.bg(rgb(ground)))
             .when(drawn.number > 0., |d| {
                 d.child(
                     div()
@@ -427,7 +435,7 @@ fn numbered(drawn: &Drawn, row: usize, part: usize) -> Option<Div> {
 fn written<T: Desk>(ui: &Ui, drawn: &Drawn, row: usize, part: usize, cx: &Context<T>) -> Option<Div> {
     let (doc, face) = (drawn.doc, &drawn.face);
     let line = doc.lines.get(row)?;
-    let shell = div().h(whole_px(face.line())).w_full().flex().items_center().when_some(ground(drawn, line), |d, ground| d.bg(rgb(ground)));
+    let shell = div().h(whole_px(face.line())).w_full().flex().items_center().when_some(ground(drawn, row, line), |d, ground| d.bg(rgb(ground)));
     let quiet = |text: String| kit::fit(text).size(TEXT_SMALL).color(palette().text_3);
     Some(match line.kind {
         Kind::Hunk => shell.child(quiet(heading(doc.text(line)))),
@@ -449,7 +457,7 @@ fn written<T: Desk>(ui: &Ui, drawn: &Drawn, row: usize, part: usize, cx: &Contex
 
 fn code<T: Desk>(ui: &Ui, open: &Open, doc: &DiffDoc, cx: &mut Context<T>) -> Div {
     let text = &open.text;
-    let drawn = Drawn { face: super::face(ui), doc, flow: &text.flow, marks: ui.reader.look.marks, number: text.frame.number, cell: text.frame.cell };
+    let drawn = Drawn { face: super::face(ui), doc, flow: &text.flow, marks: ui.reader.look.marks, number: text.frame.number, cell: text.frame.cell, cited: open.cited() };
     let line = whole_px(drawn.face.line());
     let rows = text.flow.rows();
     let seen = text.seen();

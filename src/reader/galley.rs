@@ -20,6 +20,7 @@ const THINNEST: f32 = 44.;
 const READABLE: f32 = 200.;
 const LONGEST: f32 = 0.6;
 const LEAST: f32 = 120.;
+const LONG: usize = 100;
 pub(super) const RAIL: f32 = 12.;
 pub(super) const SIGN: usize = 2;
 
@@ -35,6 +36,7 @@ pub(super) struct Scale {
     pub(super) zoom: f32,
     pub(super) numbers: bool,
     pub(super) margin: f32,
+    pub(super) beyond: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,8 +57,8 @@ pub(super) struct Room {
 impl Spread {
     fn least(self) -> f32 {
         match self {
-            Self::Columns => 17.,
-            Self::Facts => 8.,
+            Self::Columns => 15.,
+            Self::Facts => 9.,
             Self::Compared => 23.,
         }
     }
@@ -79,7 +81,7 @@ impl Scale {
                 Role::Standfirst => 1.28,
                 Role::Intro => 1.14,
                 Role::Pull => 1.4,
-                Role::Value => 1.05,
+                Role::Value => 1.3,
                 Role::Body | Role::Caption | Role::Kicker => 1.,
                 Role::Label | Role::Head | Role::Cell | Role::Aside | Role::Under => 13. / 14.,
                 Role::Tag | Role::Name => 0.86,
@@ -114,10 +116,28 @@ impl Scale {
         insets.iter().filter(|inset| matches!(inset, Inset::Panel(_))).map(|inset| self.inset(inset)).sum()
     }
 
-    fn across(&self, group: &Group, insets: &[Inset]) -> usize {
+    fn lane(&self, group: &Group, cells: usize) -> f32 {
+        let gutter = group.needs.digits.map_or(0, |digits| if self.numbers { digits } else { 0 } + SIGN + 1);
+        ((cells.min(LONG) + gutter + 1) as f32 * self.cell + self.pad() * 2.).ceil()
+    }
+
+    fn span(&self, group: &Group, insets: &[Inset]) -> (f32, f32) {
         let outside = &insets[..group.depth.min(insets.len())];
-        let room = self.wide - outside.iter().map(|inset| self.inset(inset)).sum::<f32>() - self.right(outside);
+        let left = outside.iter().map(|inset| self.inset(inset)).sum::<f32>();
+        let room = self.wide - left - self.right(outside);
+        if group.spread != Spread::Compared || !outside.is_empty() {
+            return (left, room);
+        }
+        let (_, longest) = group.needs.cells(self.tab);
+        let wanted = (self.lane(group, longest) + group.spread.between() * self.body) * group.lanes as f32 - group.spread.between() * self.body;
+        let more = (wanted - room).clamp(0., self.beyond * 2.);
+        (left - if more > self.beyond { more / 2. } else { 0. }, room + more)
+    }
+
+    fn across(&self, group: &Group, insets: &[Inset]) -> usize {
+        let (_, room) = self.span(group, insets);
         let (least, between) = (group.spread.least() * self.body, group.spread.between() * self.body);
+        let least = if group.spread == Spread::Compared { least.max(self.lane(group, group.needs.cells(self.tab).0)) } else { least };
         let fit = (((room + between) / (least + between)).floor() as usize).clamp(1, group.lanes.max(1));
         match group.spread {
             _ if fit == group.lanes => fit,
@@ -145,10 +165,9 @@ impl Scale {
             Placed::Side(_) => (0, Room { left: self.wide - self.margin, measure: self.margin, wide: self.margin, full: true }),
             Placed::Lane { group, lane, across } => {
                 let group = &prose.groups[group];
-                let outside = &insets[..group.depth.min(insets.len())];
-                let (left, right) = (outside.iter().map(|inset| self.inset(inset)).sum::<f32>(), self.right(outside));
+                let (left, room) = self.span(group, insets);
                 let between = group.spread.between() * self.body;
-                let width = ((self.wide - left - right - between * (across - 1) as f32) / across as f32).floor();
+                let width = ((room - between * (across - 1) as f32) / across as f32).floor();
                 (group.depth, Room { left: left + (lane % across) as f32 * (width + between), measure: width, wide: width, full: true })
             }
         };
@@ -162,6 +181,18 @@ impl Scale {
 
     pub(super) fn room(&self, prose: &Prose, piece: &Piece) -> Room {
         self.bounds(prose, piece, usize::MAX)
+    }
+
+    fn slim(&self, prose: &Prose, piece: &Piece) -> bool {
+        let lane = match piece.form {
+            Form::Code => 0,
+            Form::Excerpt => prose.passages.get(&piece.units.start).map_or(1, |passage| self.digits(passage)) + SIGN + 1,
+            _ => return false,
+        };
+        let room = self.room(prose, piece);
+        let longest = prose.units.get(piece.units.start).and_then(|unit| unit.words.text.split('\n').map(|line| view::diff_cells(line, self.tab)).max()).unwrap_or(0);
+        let apart = !room.full && !piece.insets.iter().any(|inset| matches!(inset, Inset::Panel(_)));
+        apart && (longest + lane + 1) as f32 * self.cell + self.pad() * 2. <= room.measure
     }
 
     pub(super) fn start(&self, prose: &Prose, piece: &Piece, depth: usize) -> f32 {
@@ -419,7 +450,7 @@ impl Galley {
             let placed = scale.placed(prose, piece);
             let top = match placed {
                 Placed::Main => {
-                    let held = piece.clear && side > main;
+                    let held = piece.clear && side > main && !scale.slim(prose, piece);
                     let top = if held { side.max(main + gap) + scale.em(SIDES).min(gap) } else { main + gap } + lead;
                     (main, beside) = (top + height + tail, top);
                     top

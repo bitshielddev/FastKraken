@@ -46,6 +46,7 @@ const LARGER: f32 = 1.;
 const TOLD: f32 = 35.;
 const BESIDE: f32 = 15.5;
 const APART: f32 = 2.4;
+const FIGURE: f32 = 230.;
 const SLIDE: f32 = 0.6;
 const WIDEST: f32 = 160.;
 const MARGIN: f32 = 16.;
@@ -105,6 +106,7 @@ pub(super) struct Frame {
     pub(super) measure: f32,
     pub(super) margin: f32,
     pub(super) larger: f32,
+    pub(super) beyond: f32,
 }
 
 impl Frame {
@@ -133,7 +135,9 @@ impl Frame {
         let sides = (measure + body * (BESIDE + APART)).round();
         let margin = if designed && free >= sides { (body * BESIDE).round() } else { 0. };
         let wide = if margin > 0. { sides } else { free.min(measure * if designed { 1.3 } else { 1.15 }) };
-        Self { roomy: window >= ROOM, width: (wide + MARGIN).floor(), cell, measure: measure.min(wide), margin, larger: LARGER, ..Self::default() }
+        let width = (wide + MARGIN).floor();
+        let beyond = if designed { ((window - SIDE * 2. - width) / 2.).min(cell * FIGURE - wide).max(0.).floor() } else { 0. };
+        Self { roomy: window >= ROOM, width, cell, measure: measure.min(wide), margin, larger: LARGER, beyond, ..Self::default() }
     }
 }
 
@@ -315,17 +319,21 @@ impl Reading {
     fn cast(&mut self, cast: &Cast, scale: super::galley::Scale, reading: bool) -> Option<f32> {
         let y = self.top() - self.sight.head;
         let resized = self.galley.holds(self.serial) && self.galley.scale() != scale;
-        let held = (resized && reading).then(|| {
-            let piece = self.galley.at(cast.prose, y);
-            (piece, (y - self.galley.top(piece)) / self.galley.tall(piece).max(1.))
+        let seen = |piece: &usize| (y..y + self.sight.height).contains(&self.galley.top(*piece));
+        let held = (resized && reading).then(|| match cast.claim.filter(seen) {
+            Some(piece) => (piece, 0., y - self.galley.top(piece)),
+            None => {
+                let piece = self.galley.at(cast.prose, y);
+                (piece, (y - self.galley.top(piece)) / self.galley.tall(piece).max(1.), 0.)
+            }
         });
         self.galley.renew(cast.prose, self.serial, scale);
         if let (true, Some(Landing::Back { spot: Some((place, y)), .. })) = (resized, self.landing) {
             self.landing = Some(Landing::at(place, y));
         }
-        let (piece, part) = held?;
+        let (piece, part, rest) = held?;
         self.galley.around(cast.prose, piece, self.sight.height.max(1.), &cast.press);
-        Some(self.galley.top(piece) + part * self.galley.tall(piece))
+        Some(self.galley.top(piece) + part * self.galley.tall(piece) + rest)
     }
 
     fn spread(&mut self, cast: &Cast, top: f32, ended: bool) -> f32 {
@@ -363,6 +371,7 @@ struct Cast<'a> {
     doc: Option<&'a DiffDoc>,
     changes: &'a [Place],
     after: f32,
+    claim: Option<usize>,
 }
 
 fn headed(page: &Page, print: u64) -> Option<Place> {
@@ -473,15 +482,16 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
     }
     let (shown, after, waiting) = (open.shown(), open.after(), open.reading);
     let Open { page, text, mode, chapters, proposal, walkthrough, telling, .. } = open;
-    let told = told(*telling, walkthrough);
     let exact = proposal.as_ref().and_then(|proposal| proposal.exact.as_ref());
+    let claim = walkthrough.as_ref().filter(|_| *telling && *mode == Mode::Chapters && exact.is_none()).and_then(|told| told.claim());
+    let told = told(*telling, walkthrough);
     let page = page.as_ref().filter(|_| *mode == Mode::Files && exact.is_none());
     let there = exact.is_some() || page.is_some() || (*mode == Mode::Chapters && (told.is_some() || chapters.held.is_some()));
     let doc = page.and_then(|page| doc(page, shown));
     let changes = page.map_or(&[][..], |page| page.changes.as_slice());
     let cast = document(exact, *mode, page, (chapters, told), shown).map(|(prose, doc)| {
         let scale = prose::scale(look, &face, &text.frame, MARGIN);
-        (Cast { prose, press: Press::new(window, &face, scale), doc, changes, after }, scale)
+        (Cast { prose, press: Press::new(window, &face, scale), doc, changes, after, claim }, scale)
     });
     text.pace = f32::from(if cast.is_some() { px(look.body().line) } else { whole_px(face.line()) });
     let line = if cast.is_some() { 1. } else { text.pace };
@@ -660,7 +670,7 @@ pub(super) fn headed_by(piece: &super::pieces::Piece) -> Landing {
 
 pub(super) fn stay(open: &Open, index: usize) -> Option<Landing> {
     let prose = open.prose()?;
-    let y = open.text.sight.head + open.text.galley.top(index) - open.text.top();
+    let y = open.text.sight.head + open.text.galley.top(index).trunc() - open.text.top();
     Some(anchored(open, (Place::at(prose.pieces[index].lines.start, false), y)))
 }
 

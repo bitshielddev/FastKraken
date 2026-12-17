@@ -149,15 +149,16 @@ fn shown(told: &mut Walkthrough, occurrence: usize) -> Vec<(Option<(diff_doc::Ki
 #[test]
 fn every_citation_in_both_articles_shows_the_lines_git_has() {
     let desk = Desk::new();
-    for format in Format::ALL {
+    let articles: [(Format, fn(&Request) -> String); 3] = [(Format::Html, story::atlas), (Format::Html, story::other), (Format::Markdown, story::atlas)];
+    for (format, article) in articles {
         let request = desk.request(format);
-        let article = story::atlas(&request);
+        let article = article(&request);
         let mut told = desk.read(&request, &article).unwrap();
         let cited = citations(&told);
         let references = written(&article);
         assert!(!told.cut && !page(&told.prose).contains("unavailable"), "{format:?}");
         assert_eq!(cited.len(), references.len());
-        assert!(cited.len() >= 14, "{format:?} cites {}", cited.len());
+        assert!(cited.len() >= 10, "{format:?} cites {}", cited.len());
         for (occurrence, (id, lines)) in cited.into_iter().zip(references) {
             let source = request.manifest.sources().iter().find(|source| source.id == id).unwrap();
             let (from, to) = lines.unwrap();
@@ -219,7 +220,7 @@ fn an_opened_citation_leads_to_the_side_it_names() {
         for (unit, link) in told.prose.links().collect::<Vec<_>>() {
             let held = &told.prose.units[unit].words;
             if let To::Source(at) = held.links[link].to {
-                let Errand::Read { at, file, view, place } = told.errand(at).unwrap();
+                let Errand::Read { at, file, view, place, .. } = told.errand(at).unwrap();
                 assert_eq!(*at, At::Together);
                 errands.push((held.text[held.links[link].range.clone()].to_owned(), file.clone().unwrap().display().to_string(), *view, *place));
             }
@@ -486,7 +487,7 @@ fn scale(width: f32, body: f32) -> Scale {
     let (measure, beside) = (body * 35., body * 15.5);
     let sides = measure + beside + body * 2.4;
     let margin = if width >= sides { beside } else { 0. };
-    Scale { body, code: 13., code_line: 20., cell: CELL, tab: 4, measure: measure.min(width), wide: if margin > 0. { sides } else { width.min(measure * 1.3) }, zoom: 1., numbers: true, margin }
+    Scale { body, code: 13., code_line: 20., cell: CELL, tab: 4, measure: measure.min(width), wide: if margin > 0. { sides } else { width.min(measure * 1.3) }, zoom: 1., numbers: true, margin, beyond: 0. }
 }
 
 fn laid(prose: &Prose, scale: Scale) -> Galley {
@@ -571,6 +572,8 @@ fn a_cutout_stands_beside_its_paragraph_or_right_below_it() {
     let narrow = laid(prose, scale(420., 15.));
     assert!(narrow.top(first) - lead > narrow.top(before) + narrow.tall(before) + 8., "with air between them");
     assert!(prose.panels.iter().filter(|panel| matches!(prose.pieces[panel.pieces.start].seat, Seat::Margin(_))).count() >= 3);
+    let (_, told) = desk.html(&format!("<p>A claim.<cite source=\"@#L12\"></cite></p><aside class=\"inference\"><p>{}</p></aside><p>A short one.</p><aside class=\"gap\"><p>Nothing says.</p></aside>", "Some more words. ".repeat(12)));
+    let prose = &told.prose;
     let gap = prose.panels.iter().find(|panel| panel.holder == Holder::Cutout(Cutout::Gap)).unwrap();
     assert_eq!(prose.pieces[gap.pieces.start].seat, Seat::Main, "a second cutout waits for the first to end");
 }
@@ -666,5 +669,236 @@ fn a_long_excerpt_says_how_much_of_it_is_not_shown() {
         let links = told.prose.units.iter().find(|unit| unit.role == Role::Aside).unwrap().words.text.clone();
         assert!(links.ends_with(more), "{links}");
         told.toggle(occurrence);
+    }
+}
+
+fn rewritten(rows: u32, edits: &[(std::ops::RangeInclusive<u32>, &str)]) -> String {
+    (1..=rows).map(|row| format!("{} {row}\n\n", edits.iter().find(|(range, _)| range.contains(&row)).map_or("Line", |(_, word)| word))).collect::<String>().replace("\n\n", "\n")
+}
+
+impl Desk {
+    fn edited(&self, path: &str, before: &str, after: &str, format: Format) -> Request {
+        let first = self.atlas.commit(90, &[&self.atlas.guide], &[Edit::write(path, before)], "Write it").unwrap();
+        let second = self.atlas.commit(91, &[&first], &[Edit::write(path, after)], "Write it again").unwrap();
+        self.asked(&Scope::Commits([second].into_iter().collect()), format)
+    }
+
+    fn html(&self, text: &str) -> (Request, Walkthrough) {
+        let request = self.request(Format::Html);
+        let id = source(&request, "src/contours.rs", Side::New);
+        let told = self.read(&request, &text.replace("@", &id)).unwrap();
+        (request, told)
+    }
+}
+
+#[test]
+fn a_long_rewritten_block_still_shows_the_lines_that_were_cited() {
+    let desk = Desk::new();
+    let request = desk.edited("survey.txt", &rewritten(90, &[]), &rewritten(90, &[(20..=59, "Height")]), Format::Html);
+    let (old, new) = (source(&request, "survey.txt", Side::Old), source(&request, "survey.txt", Side::New));
+    let mut told = desk.read(&request, &format!("<p>New.<cite source=\"{new}#L19-L25\"></cite></p><p>Old.<cite source=\"{old}#L55-L60\"></cite></p><p>Short.<cite source=\"{new}#L60-L61\"></cite></p>")).unwrap();
+    let rows = shown(&mut told, 0);
+    assert_eq!(rows.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["Line 19", "Height 20", "Height 21", "Height 22", "Height 23", "Height 24", "Height 25"]);
+    told.toggle(0);
+    assert!(page(&told.prose).contains("40 removed lines not shown here"), "{}", page(&told.prose));
+    told.toggle(0);
+    let rows = shown(&mut told, 1);
+    assert_eq!(rows.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["Line 55", "Line 56", "Line 57", "Line 58", "Line 59", "Line 60"]);
+}
+
+#[test]
+fn a_block_cited_without_lines_shows_its_own_lines() {
+    let desk = Desk::new();
+    let text = |five: &str, late: &str| (1..=40).map(|row| format!("{} {row}.\n\n", match row { 3 => five, 40 => late, _ => "Paragraph" })).collect::<String>();
+    let request = desk.edited("docs/tides.md", &text("Paragraph", "Paragraph"), &text("Early", "Late"), Format::Html);
+    let block = request.manifest.sources().iter().find(|source| source.passage() == Some(79..=79) && source.origin.side() == Some(Side::New)).unwrap().id.clone();
+    let mut told = desk.read(&request, &format!("<p>The end moved.<cite source=\"{block}\"></cite></p><pre data-source=\"{block}\"></pre>")).unwrap();
+    assert!(told.tip(&To::Cite(0)).unwrap().starts_with("docs/tides.md, line 79, "), "{:?}", told.tip(&To::Cite(0)));
+    assert_eq!(shown(&mut told, 0).last().unwrap().1, "Late 40.");
+    assert!(page(&told.prose).contains("Late 40.") && !page(&told.prose).contains("Early"));
+    told.toggle(0);
+    let errands: Vec<_> = (0..2).filter_map(|at| told.errand(at)).map(|Errand::Read { place, .. }| *place).collect();
+    assert_eq!(errands, vec![Some(places::Place::at(79, false)); 2]);
+}
+
+#[test]
+fn an_element_that_closes_itself_keeps_what_follows() {
+    let desk = Desk::new();
+    let (_, told) = desk.html("<section><h2>One</h2><p>Before.</p><pre data-source=\"@#L3-L4\"/><p>After one.</p><p>After two.</p><aside class=\"gap\">Open.</aside></section>");
+    for kept in ["Before.", "After one.", "After two.", "Open.", "Gap in the evidence"] {
+        assert!(page(&told.prose).contains(kept), "{kept} is in {}", page(&told.prose));
+    }
+    let (_, told) = desk.html("<h2>One</h2><figure><pre data-source=\"@#L3-L4\"/><figcaption>Two constants.</figcaption></figure>");
+    assert!(page(&told.prose).contains("Two constants."));
+    let (_, told) = desk.html("<p>First claim.<cite source=\"@#L3\"/> Second claim.<cite source=\"@#L4\"/> Third claim.<cite source=\"@#L12\"/></p>");
+    assert_eq!(page(&told.prose), "First claim.\u{a0}[1] Second claim.\u{a0}[2] Third claim.\u{a0}[3]");
+    let (_, told) = desk.html("<p>First claim.<cite source=\"@#L3\"> Second claim.<cite source=\"@#L4\"> Third claim.<cite source=\"@#L12\"></p>");
+    assert_eq!(page(&told.prose), "First claim.\u{a0}[1] Second claim.\u{a0}[2] Third claim.\u{a0}[3]");
+    let (_, told) = desk.html("<h2>One</h2><pre data-source=\"@#L3-L4\"><p>After one.</p><p>After two.</p></pre>");
+    assert!(page(&told.prose).contains("After one.\nAfter two."), "{}", page(&told.prose));
+}
+
+#[test]
+fn paragraphs_inside_a_cell_a_heading_or_a_caption_stay_apart() {
+    let desk = Desk::new();
+    let claim = "<p>A claim.<cite source=\"@#L12\"></cite></p>";
+    for (text, wanted) in [
+        ("<table><tr><th>a</th></tr><tr><td><p>First line.</p><p>Second line.</p></td></tr></table>", "First line. Second line."),
+        ("<table><tr><th>a</th></tr><tr><td><ul><li>alpha</li><li>beta</li></ul></td></tr></table>", "alpha beta"),
+        ("<figure><pre>x</pre><figcaption><p>one</p><p>two</p></figcaption></figure>", "one two"),
+        ("<h2><div>one</div><div>two</div></h2>", "one two"),
+    ] {
+        let (_, told) = desk.html(&format!("{claim}{text}"));
+        assert!(page(&told.prose).lines().any(|line| line == wanted), "{wanted} in {}", page(&told.prose));
+    }
+    let (_, told) = desk.html("<span><section><h2>A</h2><p>One.<cite source=\"@#L12\"></cite></p></section><section><h2>B</h2><p>Two.</p></section></span>");
+    assert_eq!(told.sections.iter().map(|section| section.title.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    assert_eq!(texts(&told.prose).iter().filter(|(role, _)| *role == Role::Body).map(|(_, text)| *text).collect::<Vec<_>>(), ["One.\u{a0}[1]", "Two."]);
+}
+
+#[test]
+fn a_whole_markdown_article_is_not_taken_for_a_cut_one() {
+    let desk = Desk::new();
+    let request = desk.request(Format::Markdown);
+    let id = source(&request, "src/contours.rs", Side::New);
+    let claim = format!("[A claim](source:{id}#L12)\n\n");
+    for whole in ["- ```rust\n  let a = 1;\n  ```\n- two", "    ```rust\n    let a = 1;", "~~~\n```\n~~~", "````\n```\n````", "```rust\nlet a = 1;\n```", "> ```\n> a\n> ```"] {
+        assert!(desk.read(&request, &format!("{claim}{whole}")).is_ok(), "{whole}");
+    }
+    for cut in ["- ```rust\n  let a = 1;", "```rust\nlet a = 1;", "```rust", "````\na\n```"] {
+        assert_eq!(desk.read(&request, &format!("{claim}{cut}")).err(), Some(Fault::Cut), "{cut}");
+    }
+}
+
+#[test]
+fn every_supplied_line_can_be_cited_however_many_there_are() {
+    let desk = Desk::new();
+    let request = desk.edited("survey.txt", "", &rewritten(230, &[]), Format::Html);
+    let id = source(&request, "survey.txt", Side::New);
+    let text: String = (1..=230).map(|line| format!("<h2>Height {line}</h2><p>Claim {line}.<cite source=\"{id}#L{line}\"></cite></p>")).collect();
+    let told = desk.read(&request, &text).unwrap();
+    assert_eq!(citations(&told).into_iter().filter(|at| told.mistake(*at).is_some()).count(), 0);
+    assert!(page(&told.prose).contains("Claim 230.\u{a0}[230]"));
+}
+
+#[test]
+fn an_answer_that_would_fill_the_memory_is_refused_early() {
+    let text = |names: usize, paragraphs: usize| format!("<p>{}{}", (0..names).map(|name| format!("<b class=n{name}>")).collect::<String>(), "<p>a".repeat(paragraphs));
+    let started = Instant::now();
+    for (names, paragraphs) in [(100, 2_000), (300, 2_000), (1_500, 6_000), (150, 12_000)] {
+        assert!(html::read(&text(names, paragraphs)).is_err(), "{names} and {paragraphs}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert!(html::read(&text(20, 40)).is_ok());
+}
+
+#[test]
+fn a_citation_that_brings_its_own_number_is_drawn_once() {
+    let desk = Desk::new();
+    for inside in ["1", "[1]", "1.", "@#L3"] {
+        let (_, told) = desk.html(&format!("<p>One.<cite source=\"@#L3\">{inside}</cite></p>"));
+        assert_eq!(page(&told.prose), "One.\u{a0}[1]", "{inside}");
+    }
+    let (_, told) = desk.html("<p>So <cite source=\"@#L3\">the spacing is 20 m</cite>.</p>");
+    assert_eq!(page(&told.prose), "So the spacing is 20 m\u{a0}[1].");
+}
+
+#[test]
+fn a_remark_after_the_closing_fence_is_left_out() {
+    let desk = Desk::new();
+    for format in Format::ALL {
+        let request = desk.request(format);
+        let article = story::atlas(&request);
+        let name = format.name().to_ascii_lowercase();
+        let plain = page(&desk.read(&request, &article).unwrap().prose);
+        let told = desk.read(&request, &format!("```{name}\n{article}```\n\nI hope this helps.")).unwrap();
+        assert_eq!(page(&told.prose), plain);
+        assert_eq!(desk.read(&request, &format!("```{name}\n{article}")).err(), Some(Fault::Cut));
+    }
+}
+
+#[test]
+fn a_cell_that_spans_leaves_the_others_under_their_headings() {
+    let desk = Desk::new();
+    let (_, told) = desk.html(concat!(
+        "<p>A claim.<cite source=\"@#L12\"></cite></p>",
+        "<table><tr><th>a</th><th>b</th><th>c</th></tr><tr><td rowspan=\"2\">1</td><td>2</td><td>3</td></tr><tr><td>4</td><td>5</td></tr><tr><td colspan=\"2\">6</td><td>7</td></tr></table>",
+    ));
+    let pieces = told.prose.grids[0].pieces.clone();
+    let rows: Vec<Vec<&str>> = told.prose.pieces[pieces].iter().map(|piece| told.prose.units[piece.units.clone()].iter().map(|unit| &*unit.words.text).collect()).collect();
+    assert_eq!(rows, [["a", "b", "c"], ["1", "2", "3"], ["", "4", "5"], ["6", "", "7"]]);
+}
+
+#[test]
+fn a_title_alone_does_not_divide_a_long_article() {
+    let desk = Desk::new();
+    let [html, markdown] = Format::ALL.map(|format| desk.request(format));
+    let id = source(&html, "src/contours.rs", Side::New);
+    let words = |count: usize| "word ".repeat(count);
+    let texts = |count: usize| [format!("<h1>A title</h1><p>{}<cite source=\"{id}#L12\"></cite></p>", words(count)), format!("# A title\n\n{}[a claim](source:{id}#L12)", words(count))];
+    for (request, text) in [&html, &markdown].into_iter().zip(texts(450)) {
+        assert_eq!(desk.read(request, &text).err(), Some(Fault::Shapeless));
+    }
+    for (request, text) in [&html, &markdown].into_iter().zip(texts(40)) {
+        assert_eq!(desk.read(request, &text).unwrap().sections, []);
+    }
+    let divided = format!("# A title\n\n{}\n\n## A part\n\n[a claim](source:{id}#L12)", words(450));
+    assert_eq!(desk.read(&markdown, &divided).unwrap().sections.len(), 1);
+}
+
+#[test]
+fn a_divider_next_to_a_section_is_left_to_the_section() {
+    let desk = Desk::new();
+    let rules = |text: &str| desk.html(text).1.prose.pieces.iter().filter(|piece| piece.form == Form::Rule).count();
+    let claim = "<p>A claim.<cite source=\"@#L12\"></cite></p>";
+    assert_eq!(rules(&format!("{claim}<hr><h2>One</h2><p>a</p><hr><section><p class=\"kicker\">Named</p><h2>Two</h2><p>b</p></section>")), 0);
+    assert_eq!(rules(&format!("<h2>One</h2>{claim}<hr><p>b</p>")), 1);
+}
+
+#[test]
+fn before_and_after_take_the_free_room_or_stand_below_each_other() {
+    let desk = Desk::new();
+    let long = |word: &str| (1..=8).map(|row| format!("    let {word}_{row} = surveyed_heights.iter().copied().fold(0.0, f32::max) * {row}.0;\n")).collect::<String>();
+    let request = desk.edited("src/survey.rs", &long("low"), &long("high"), Format::Html);
+    let (old, new) = (source(&request, "src/survey.rs", Side::Old), source(&request, "src/survey.rs", Side::New));
+    let told = desk.read(&request, &format!("<h1>A title</h1><p>Text.</p><figure class=\"compare\"><div><h4>Before</h4><pre data-source=\"{old}#L1-L8\"></pre></div><div><h4>After</h4><pre data-source=\"{new}#L1-L8\"></pre></div></figure>")).unwrap();
+    let code: Vec<usize> = (0..told.prose.pieces.len()).filter(|piece| told.prose.pieces[*piece].form == Form::Excerpt).collect();
+    let at = |beyond: f32| {
+        let galley = laid(&told.prose, Scale { beyond, ..scale(1000., 15.) });
+        let rows: Vec<usize> = code.iter().map(|piece| galley.laid(*piece).unwrap().columns[0].rows()).collect();
+        (galley.top(code[0]) == galley.top(code[1]), galley.laid(code[0]).unwrap().left, rows)
+    };
+    let (beside, left, rows) = at(0.);
+    assert!(!beside && left >= 0., "long lines stand below each other in a page without free room");
+    assert_eq!(rows, [8, 8]);
+    let (beside, left, rows) = at(400.);
+    assert!(beside && (-400. ..=0.).contains(&left), "they stand beside each other when the window has the room: {left}");
+    assert_eq!(rows, [8, 8]);
+}
+
+#[test]
+fn three_columns_fit_in_an_ordinary_page() {
+    let desk = Desk::new();
+    let request = desk.request(Format::Html);
+    let told = desk.read(&request, &story::other(&request)).unwrap();
+    let group = told.prose.groups.iter().position(|group| group.lanes == 3).unwrap();
+    let firsts: Vec<usize> = (0..3).map(|lane| told.prose.pieces.iter().position(|piece| piece.seat == Seat::Lane { group, lane }).unwrap()).collect();
+    for (width, beside) in [(1000., true), (640., false)] {
+        let galley = laid(&told.prose, scale(width, 15.));
+        assert_eq!(firsts.iter().all(|piece| galley.top(*piece) == galley.top(firsts[0])), beside, "{width}");
+    }
+}
+
+#[test]
+fn a_narrow_piece_of_code_does_not_wait_for_the_cutout_beside_it() {
+    let desk = Desk::new();
+    let scale = scale(1000., 15.);
+    for (code, waits) in [("let a = 1;".to_owned(), false), (format!("let a = {};", "1 + ".repeat(30)), true)] {
+        let (_, told) = desk.html(&format!("<p>A claim.<cite source=\"@#L12\"></cite></p><aside class=\"inference\"><p>{}</p></aside><pre><code>{code}</code></pre>", "Some more words. ".repeat(12)));
+        let galley = laid(&told.prose, scale);
+        let at = told.prose.pieces.iter().position(|piece| piece.form == Form::Code).unwrap();
+        let side = (0..at).filter(|piece| matches!(told.prose.pieces[*piece].seat, Seat::Margin(_))).map(|piece| galley.top(piece) + galley.tall(piece)).fold(0., f32::max);
+        assert!(side > galley.top(0) + galley.tall(0) + 60.);
+        assert_eq!(galley.top(at) >= side, waits, "{code}");
     }
 }

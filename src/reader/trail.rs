@@ -92,6 +92,7 @@ pub(super) fn kept(reader: &State) -> Option<Kept> {
 pub(super) fn here(reader: &mut State) -> Option<Stop> {
     let kept = kept(reader)?;
     let open = reader.open.as_mut()?;
+    open.put_by();
     match open.mode {
         Mode::Files => Some(Stop::File(Box::new(kept))),
         Mode::Chapters if open.tells() => Some(Stop::Walkthrough { aim: kept.aim, left: open.chapters.left.take().map(Box::new) }),
@@ -232,6 +233,7 @@ pub(super) fn switch(tab: &mut Tab, mode: Mode, window: &mut Window, cx: &mut Co
         }
         Mode::Files => {
             let aim = kept.map(|kept| kept.aim);
+            open.put_by();
             if open.tells() { open.chapters.told = aim } else { open.chapters.aim = aim }
             match open.chapters.left.take() {
                 Some(Left { kept, trail }) => {

@@ -4,7 +4,7 @@ use super::{
     brief::Format,
     citing::{self, Reference},
     html,
-    manifest::{Manifest, Mistake, Origin},
+    manifest::{Manifest, Mistake, Origin, Source},
     markdown, material,
     page,
     pieces::Prose,
@@ -26,9 +26,9 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-const LINES: usize = 24;
-const CITED: usize = 200;
+pub(super) const LINES: usize = 24;
 const UNDIVIDED: usize = 400;
+const REMARK: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -56,14 +56,20 @@ impl Fault {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Errand {
-    Read { at: At, file: Option<PathBuf>, view: View, place: Option<Place> },
+    Read { cite: usize, at: At, file: Option<PathBuf>, view: View, place: Option<Place> },
 }
 
 #[derive(Clone, Debug)]
 struct Shown {
     passage: Arc<Passage>,
     colours: Vec<Spans>,
+    left: Left,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Left {
     more: usize,
+    others: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +115,7 @@ pub(crate) struct Walkthrough {
     cites: Vec<Cite>,
     evidence: Vec<Evidence>,
     opened: BTreeSet<usize>,
+    last: Option<usize>,
     errands: Vec<Errand>,
     painted: HashMap<String, Vec<Spans>>,
     colour: bool,
@@ -125,7 +132,12 @@ fn unfenced(text: &str, format: Format) -> Result<&str, Fault> {
     if !named {
         return Ok(text);
     }
-    body.trim_end().strip_suffix("```").map(str::trim).ok_or(Fault::Cut)
+    if let Some(article) = body.trim_end().strip_suffix("```") {
+        return Ok(article.trim());
+    }
+    let closed = body.rmatch_indices("\n```").find(|(at, mark)| body[at + mark.len()..].lines().next().is_none_or(|rest| rest.trim().is_empty()));
+    let closed = closed.filter(|(at, _)| body.len() - at <= REMARK);
+    closed.map(|(at, _)| body[..at].trim()).ok_or(Fault::Cut)
 }
 
 fn tagged(text: &str, tag: &str) -> bool {
@@ -148,17 +160,7 @@ fn checked(text: &str, format: Format) -> Result<(), Fault> {
             if ["<!doctype", "<html", "<body", "<article", "<section", "<header", "<h1", "<div", "<p", "<main"].contains(&first) {
                 return Err(Fault::Wrong(format));
             }
-            let mut fence: Option<(char, usize)> = None;
-            for line in text.lines().map(str::trim_start) {
-                let Some(mark) = line.chars().next().filter(|mark| matches!(mark, '`' | '~')) else { continue };
-                let count = line.chars().take_while(|c| *c == mark).count();
-                fence = match fence {
-                    None if count >= 3 && !line[count..].contains('`') => Some((mark, count)),
-                    Some((held, least)) if held == mark && count >= least && line[count..].trim().is_empty() => None,
-                    held => held,
-                };
-            }
-            if fence.is_some() { Err(Fault::Cut) } else { Ok(()) }
+            if markdown::unclosed(text) { Err(Fault::Cut) } else { Ok(()) }
         }
     }
 }
@@ -175,7 +177,7 @@ struct Settler<'a> {
     stop: &'a AtomicBool,
 }
 
-fn number(line: &Line, side: Side) -> Option<u32> {
+pub(super) fn number(line: &Line, side: Side) -> Option<u32> {
     match (line.kind, side) {
         (diff_doc::Kind::Context | diff_doc::Kind::Deleted, Side::Old) => line.old,
         (diff_doc::Kind::Context | diff_doc::Kind::Added, Side::New) => line.new,
@@ -184,13 +186,15 @@ fn number(line: &Line, side: Side) -> Option<u32> {
 }
 
 fn shown(doc: &DiffDoc, side: Side, rows: Vec<usize>) -> Option<Shown> {
-    let more = rows.len().saturating_sub(LINES);
-    let lines: Vec<&Line> = rows.iter().take(LINES).filter_map(|row| doc.lines.get(*row)).collect();
+    let (long, whole) = (rows.len() > LINES, rows.len());
+    let held: Vec<&Line> = rows.into_iter().filter_map(|row| doc.lines.get(row)).filter(|line| !long || number(line, side).is_some()).collect();
+    let left = Left { more: held.len().saturating_sub(LINES), others: whole - held.len() };
+    let lines = &held[..held.len().min(LINES)];
     let text = lines.iter().map(|line| doc.code(line)).collect::<Vec<_>>().join("\n");
-    let number = |line: &Line| if side == Side::Old { line.old.or(line.new) } else { line.new.or(line.old) };
-    let rows = lines.iter().map(|line| (line.kind, number(line))).collect();
+    let numbered = |line: &Line| if side == Side::Old { line.old.or(line.new) } else { line.new.or(line.old) };
+    let rows = lines.iter().map(|line| (line.kind, numbered(line))).collect();
     let passage = Arc::new(Passage { file: 0, text: text.into(), rows });
-    (!lines.is_empty()).then(|| Shown { passage, colours: lines.iter().map(|line| line.syntax.clone()).collect(), more })
+    (!lines.is_empty()).then(|| Shown { passage, colours: lines.iter().map(|line| line.syntax.clone()).collect(), left })
 }
 
 fn cut_from(doc: &DiffDoc, side: Side, lines: Option<&RangeInclusive<u32>>, both: bool) -> Option<Shown> {
@@ -213,8 +217,13 @@ pub(super) fn spanned(lines: &RangeInclusive<u32>) -> String {
     if lines.start() == lines.end() { format!("line {}", lines.start()) } else { format!("lines {} to {}", lines.start(), lines.end()) }
 }
 
-fn unshown(more: usize) -> String {
-    format!("{} not shown here", material::plural(more, "more line"))
+impl Left {
+    fn said(self, side: Option<Side>) -> Option<String> {
+        let other = if side == Some(Side::Old) { "added line" } else { "removed line" };
+        let parts = [(self.more, "more line"), (self.others, other)].into_iter().filter(|(count, _)| *count > 0);
+        let parts: Vec<String> = parts.map(|(count, one)| material::plural(count, one)).collect();
+        (!parts.is_empty()).then(|| format!("{} not shown here", parts.join(" and ")))
+    }
 }
 
 impl Settler<'_> {
@@ -239,7 +248,7 @@ impl Settler<'_> {
         read
     }
 
-    fn evidence(&mut self, origin: &Origin, lines: Option<RangeInclusive<u32>>) -> Evidence {
+    fn evidence(&mut self, Source { origin, .. }: &Source, lines: Option<RangeInclusive<u32>>) -> Evidence {
         let told = lines.as_ref().map_or_else(String::new, |lines| format!(", {}", spanned(lines)));
         match origin {
             Origin::Message { oid } => {
@@ -278,14 +287,12 @@ impl Settler<'_> {
             Ok(cited) => cited,
             Err(mistake) => return Cite::Lost(mistake),
         };
-        let key = (cited.source.id.clone(), cited.lines.clone());
+        let lines = cited.lines.or_else(|| cited.source.passage());
+        let key = (cited.source.id.clone(), lines.clone());
         if let Some(at) = self.known.get(&key) {
             return Cite::Held(*at);
         }
-        if self.evidence.len() >= CITED {
-            return Cite::Lost(Mistake::Unknown);
-        }
-        let evidence = self.evidence(&cited.source.origin, cited.lines);
+        let evidence = self.evidence(cited.source, lines);
         self.evidence.push(evidence);
         self.known.insert(key, self.evidence.len() - 1);
         Cite::Held(self.evidence.len() - 1)
@@ -307,8 +314,8 @@ impl Settler<'_> {
             Cite::Held(at) => (self.evidence[at].side.clone(), self.evidence[at].label.clone()),
             Cite::Lost(_) => (None, "This excerpt is not part of what was sent".to_owned()),
         };
-        let more = if let Cite::Held(at) = held { shown.as_ref().map_or(self.evidence[at].unsaid, |shown| shown.more) } else { 0 };
-        let label = if more > 0 { format!("{label}. {}", unshown(more)) } else { label };
+        let left = if let Cite::Held(at) = held { self.evidence[at].left(shown.as_ref()) } else { None };
+        let label = left.map_or_else(|| label.clone(), |left| format!("{label}. {left}"));
         let text = caption.map_or_else(String::new, |caption| format!("{} ", caption.text.trim_end())) + &label;
         let at = text.len();
         let link = super::article::Link { range: at..at, to: To::Written(to.to_owned()), picture: false };
@@ -419,6 +426,10 @@ fn cites_in(block: &Block, found: &mut Vec<usize>) {
 }
 
 impl Evidence {
+    fn left(&self, shown: Option<&Shown>) -> Option<String> {
+        shown.map_or(Left { more: self.unsaid, others: 0 }, |shown| shown.left).said(self.origin.side())
+    }
+
     fn place(&self) -> Option<Place> {
         let line = *self.lines.as_ref()?.start();
         Some(Place::at(line, self.origin.side()? == Side::Old))
@@ -432,11 +443,11 @@ impl Evidence {
         self.origin.path().is_some_and(markdown::written_in)
     }
 
-    fn links(&self, errands: &mut Vec<Errand>) -> Vec<(&'static str, To)> {
+    fn links(&self, cite: usize, errands: &mut Vec<Errand>) -> Vec<(&'static str, To)> {
         let (file, place) = (self.file(), self.place());
         let mut links = Vec::new();
         let mut offer = |label, file: Option<PathBuf>, view| {
-            errands.push(Errand::Read { at: self.at.clone(), file, view, place });
+            errands.push(Errand::Read { cite, at: self.at.clone(), file, view, place });
             links.push((label, To::Source(errands.len() - 1)));
         };
         let Some(side) = self.origin.side() else {
@@ -498,9 +509,6 @@ impl Walkthrough {
         if !cites.iter().any(|cite| matches!(cite, Cite::Held(_))) {
             return Err(Fault::Ungrounded);
         }
-        if length(&blocks) > UNDIVIDED && !blocks.iter().any(|block| matches!(block.kind, Kind::Heading { .. })) {
-            return Err(Fault::Shapeless);
-        }
         blocks.shrink_to_fit();
         let coverage = Coverage::of(&request.manifest, request.omitted);
         let writer = request.identity.account().service.clone();
@@ -516,11 +524,15 @@ impl Walkthrough {
             cites,
             evidence,
             opened: BTreeSet::new(),
+            last: None,
             errands: Vec::new(),
             painted: HashMap::new(),
             colour: true,
         };
         held.compose();
+        if held.sections.is_empty() && length(&held.blocks) > UNDIVIDED {
+            return Err(Fault::Shapeless);
+        }
         for fence in &held.prose.fences {
             if let Some(spans) = syntax::colour_fence(&fence.language, &fence.text, stop) {
                 held.painted.insert(format!("{}\0{}", fence.language, fence.text), spans);
@@ -541,9 +553,7 @@ impl Walkthrough {
         let Some(Cite::Held(at)) = self.cites.get(occurrence) else { return None };
         let evidence = &self.evidence[*at];
         let mut blocks = vec![Block::new(0..1, Kind::Set(Setting::Source, Words::plain(&evidence.label)))];
-        let mut more = evidence.unsaid;
         if let Some(shown) = &evidence.both {
-            more = shown.more;
             blocks.push(Block::new(0..1, Kind::Excerpt(shown.passage.clone())));
         } else if !evidence.message.is_empty() {
             let said = Words::plain(&evidence.message.join("\n"));
@@ -552,13 +562,11 @@ impl Walkthrough {
             blocks.push(Block::new(0..1, Kind::Paragraph(Words::plain("There is no text to show from here."))));
         }
         let mut parts: Vec<(String, Option<To>)> = Vec::new();
-        for (label, to) in evidence.links(errands) {
+        for (label, to) in evidence.links(occurrence, errands) {
             parts.extend([(label.to_owned(), Some(to)), (" · ".to_owned(), None)]);
         }
         parts.push(("Close".to_owned(), Some(To::Cite(occurrence))));
-        if more > 0 {
-            parts.push((format!(" · {}", unshown(more)), None));
-        }
+        parts.extend(evidence.left(evidence.both.as_ref()).map(|left| (format!(" · {left}"), None)));
         let parts: Vec<(&str, Option<To>)> = parts.iter().map(|(label, to)| (label.as_str(), to.clone())).collect();
         blocks.push(Block::new(0..1, Kind::Aside(super::chapter::linked(&parts))));
         Some(Block::new(0..1, Kind::Evidence(blocks)))
@@ -593,7 +601,7 @@ impl Walkthrough {
         let source = rendition::write(&mut blocks, &|occurrence| self.named(occurrence));
         self.prose = Prose::compose(&Article::new(blocks, self.cut), &source, &[]);
         self.errands = errands;
-        let levels = [1, 2, 3].into_iter().find(|level| self.prose.outline(*level).count() > usize::from(self.format == Format::Markdown && *level == 1));
+        let levels = (1..=6).find(|level| self.prose.outline(*level).count() > usize::from(self.format == Format::Markdown && *level == 1));
         let sections = levels.map(|level| self.prose.outline(level).map(|(piece, title)| Section { title: title.to_owned(), piece }).collect());
         self.sections = sections.unwrap_or_default();
         self.paint();
@@ -624,12 +632,27 @@ impl Walkthrough {
         if opened {
             self.opened.insert(occurrence);
         }
+        self.last = if opened { Some(occurrence) } else { self.last.filter(|last| *last != occurrence) };
         self.compose();
         Some(opened)
     }
 
     pub(super) fn opened(&self, occurrence: usize) -> bool {
         self.opened.contains(&occurrence)
+    }
+
+    pub(super) fn piece_of(&self, occurrence: usize) -> Option<usize> {
+        self.spot_of(occurrence).map(|(unit, _)| self.prose.units[unit].piece)
+    }
+
+    pub(super) fn claim(&self) -> Option<usize> {
+        self.piece_of(self.last?)
+    }
+
+    pub(super) fn cited(&self, occurrence: usize) -> Option<(Side, RangeInclusive<u32>)> {
+        let Some(Cite::Held(at)) = self.cites.get(occurrence) else { return None };
+        let evidence = &self.evidence[*at];
+        Some((evidence.origin.side()?, evidence.lines.clone()?))
     }
 
     pub(super) fn errand(&self, at: usize) -> Option<&Errand> {

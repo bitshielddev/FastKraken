@@ -43,6 +43,7 @@ pub(super) fn scale(look: &Look, face: &Face, frame: &Frame, margin: f32) -> Sca
         zoom,
         numbers: look.numbers,
         margin: (frame.margin * zoom).round(),
+        beyond: (frame.beyond * zoom).floor(),
     }
 }
 
@@ -602,6 +603,9 @@ impl Sheet<'_> {
         let galley = &self.open.text.galley;
         let (Some(piece), Some(laid)) = (self.prose.pieces.get(index), galley.laid(index)) else { return };
         let (top, height, zoom) = (galley.top(index), laid.height, self.press.scale.zoom);
+        if self.open.cited().is_some_and(|cited| cited.meets(&piece.lines)) {
+            page.under.push(plate(laid.left - zoom * 8., top - zoom * 2., laid.room + zoom * 16., height + zoom * 4., super::sheet::tinted(None)));
+        }
         self.mark(piece, top, height, page);
         self.bars(piece, top, height, page);
         self.markers(piece, top, page, cx);
@@ -708,6 +712,7 @@ pub(super) fn body<T: Desk>(ui: &Ui, open: &Open, prose: &Prose, window: &Window
     let below = from + text.sight.height;
     let slides = slides.into_iter().filter_map(|(grid, slide)| Some(slid(grid, slide, below, text.slides.get(&grid)?))).collect::<Vec<_>>();
     let (paper, over) = paper(drawn, Some(text.origin.clone()));
+    let beyond = gpui::px(-galley.scale().beyond);
     div()
         .w_full()
         .pl(px(text.frame.gutter))
@@ -717,10 +722,10 @@ pub(super) fn body<T: Desk>(ui: &Ui, open: &Open, prose: &Prose, window: &Window
                 .relative()
                 .w_full()
                 .h(gpui::px(galley.height()))
-                .on_mouse_down(
+                .child(div().absolute().top_0().bottom_0().left(beyond).right(beyond).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|app, event: &MouseDownEvent, window, cx| press(app, event, window, cx)),
-                )
+                ))
                 .child(paper)
                 .children(over)
                 .children(slides.into_iter().flatten()),

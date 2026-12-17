@@ -1,5 +1,5 @@
 use super::article::{self, Align, Anchor, Article, Block, Cutout, Fact, Kind, Note, Passage, Setting, Style, Words};
-use crate::{file_view::Touch, syntax::Spans};
+use crate::{diff_text::WIDEST_TAB, file_view::Touch, syntax::Spans, view};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -98,6 +98,42 @@ pub(crate) struct Group {
     pub(crate) lanes: usize,
     pub(crate) depth: usize,
     pub(crate) pieces: Range<usize>,
+    pub(crate) needs: Needs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needs {
+    pub(super) digits: Option<usize>,
+    cells: [(usize, usize); WIDEST_TAB as usize],
+}
+
+impl Needs {
+    fn of(lanes: &[Vec<Block>]) -> Self {
+        let mut needs = Self::default();
+        let mut texts: Vec<&str> = Vec::new();
+        for block in lanes.iter().flatten() {
+            match &block.kind {
+                Kind::Excerpt(passage) => {
+                    needs.digits = needs.digits.max(Some(passage.digits()));
+                    texts.push(&passage.text);
+                }
+                Kind::Code { text, .. } => texts.push(text),
+                _ => {}
+            }
+        }
+        for (tab, cells) in needs.cells.iter_mut().enumerate() {
+            let lines = texts.iter().flat_map(|text| text.lines()).filter(|line| !line.trim().is_empty());
+            let mut lengths: Vec<usize> = lines.map(|line| view::diff_cells(line, tab + 1)).collect();
+            lengths.sort_unstable();
+            let most = (lengths.len() * 3).div_ceil(4).checked_sub(1).and_then(|at| lengths.get(at));
+            *cells = (most.copied().unwrap_or(0), lengths.last().copied().unwrap_or(0));
+        }
+        needs
+    }
+
+    pub(super) fn cells(&self, tab: usize) -> (usize, usize) {
+        self.cells[tab.clamp(1, self.cells.len()) - 1]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,9 +504,9 @@ impl Composer<'_> {
         }
     }
 
-    fn lanes(&mut self, spread: Spread, count: usize, mut each: impl FnMut(&mut Self, usize)) {
+    fn lanes(&mut self, spread: Spread, count: usize, needs: Needs, mut each: impl FnMut(&mut Self, usize)) {
         let (group, start, depth) = (self.prose.groups.len(), self.prose.pieces.len(), self.insets.len());
-        self.prose.groups.push(Group { spread, lanes: count, depth, pieces: start..start });
+        self.prose.groups.push(Group { spread, lanes: count, depth, pieces: start..start, needs });
         for lane in 0..count {
             self.seat = Seat::Lane { group, lane };
             each(self, lane);
@@ -489,7 +525,7 @@ impl Composer<'_> {
             composer.add((block.anchor, &(block.lines.start + at as u32..block.lines.start + at as u32 + 1)), Form::Fact, units, above);
         };
         if lone {
-            return self.lanes(Spread::Facts, facts.len(), each);
+            return self.lanes(Spread::Facts, facts.len(), Needs::default(), each);
         }
         (0..facts.len()).for_each(|at| each(self, at));
     }
@@ -497,7 +533,8 @@ impl Composer<'_> {
     fn columns(&mut self, lanes: &[Vec<Block>]) {
         let spread = if compared(lanes) { Spread::Compared } else { Spread::Columns };
         let full = std::mem::replace(&mut self.full, spread == Spread::Compared);
-        self.lanes(spread, lanes.len(), |composer, lane| {
+        let needs = if spread == Spread::Compared { Needs::of(lanes) } else { Needs::default() };
+        self.lanes(spread, lanes.len(), needs, |composer, lane| {
             composer.below = APART;
             composer.blocks(&lanes[lane], false);
         });

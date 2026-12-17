@@ -13,8 +13,9 @@ use crate::{
     notice::short,
     view::{self, Desk},
 };
-use gpui::{Context, ScrollStrategy, Window};
+use gpui::{Context, ScrollHandle, ScrollStrategy, Window};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::atomic::Ordering,
 };
@@ -28,6 +29,7 @@ pub(super) struct Chapters {
     pub(super) aim: Option<Aim>,
     pub(super) told: Option<Aim>,
     pub(super) lost: Option<String>,
+    pub(super) slides: HashMap<usize, ScrollHandle>,
     brush: Brush,
 }
 

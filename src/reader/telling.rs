@@ -2,23 +2,60 @@ use super::{
     At, View,
     article::To,
     chapters, follow,
+    places::Side,
     proposal,
     state::{List, Open, State},
     steer::{self, Landing},
     trail::{self, Aim, Kept, Left, Mode, Stop},
-    walkthrough::{Errand, Walkthrough},
+    walkthrough::{self, Errand, Walkthrough},
 };
 use crate::{
     Tab,
+    diff_doc::DiffDoc,
+    file_view::Version,
     navigate::{self, Move},
     notice::Notice,
     view::{self, Tone},
 };
-use gpui::{Context, Window};
+use gpui::{Context, ScrollStrategy, Window};
+use std::{ops::{Range, RangeInclusive}, path::PathBuf};
 
 const CHANGED: &str = "The commits changed after this was written";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Cited {
+    at: At,
+    file: PathBuf,
+    side: Side,
+    lines: RangeInclusive<u32>,
+}
+
+impl Cited {
+    pub(super) fn holds(&self, doc: &DiffDoc, row: usize) -> bool {
+        let line = match &doc.file {
+            Some(shown) => ((shown.version == Version::Before) == (self.side == Side::Old)).then_some(row as u32 + 1),
+            None => doc.lines.get(row).and_then(|line| walkthrough::number(line, self.side)),
+        };
+        line.is_some_and(|line| self.lines.contains(&line))
+    }
+
+    pub(super) fn meets(&self, lines: &Range<u32>) -> bool {
+        lines.start <= *self.lines.end() && lines.end > *self.lines.start()
+    }
+}
+
 impl Open {
+    pub(super) fn cited(&self) -> Option<&Cited> {
+        let here = |cited: &&Cited| self.mode == Mode::Files && self.guest.is_none() && self.at == cited.at && self.file.as_ref() == Some(&cited.file);
+        self.cited.as_ref().filter(here).filter(|_| !self.outdated())
+    }
+
+    pub(super) fn put_by(&mut self) {
+        if self.tells() {
+            self.chapters.slides = self.leaf_text().slides.clone();
+        }
+    }
+
     pub(super) fn tells(&self) -> bool {
         self.mode == Mode::Chapters && self.telling && self.walkthrough.is_some()
     }
@@ -69,6 +106,7 @@ impl Open {
         let count = self.walkthrough.as_ref().map_or(0, |told| told.sections.len());
         match (self.section(), count) {
             (Some(at), count) => format!("Section {} of {count}", at + 1),
+            (None, 0) => String::new(),
             (None, 1) => "1 section".to_owned(),
             (None, count) => format!("{count} sections"),
         }
@@ -79,18 +117,23 @@ pub(super) fn turn(tab: &mut Tab, aim: Aim) {
     tab.ui.reader.turned();
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     (open.mode, open.telling, open.reading, open.list) = (Mode::Chapters, true, false, List::Text);
-    open.leaf_text().renew(aim.landing);
-    open.leaf_text().link = aim.link;
+    open.cited = None;
+    let slides = open.chapters.slides.clone();
+    let text = open.leaf_text();
+    text.renew(aim.landing);
+    (text.link, text.slides) = (aim.link, slides);
 }
 
 pub(super) fn arrive(tab: &mut Tab, told: Walkthrough, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let watching = open.proposing().is_some();
     if open.tells() {
-        open.text.renew(Landing::Top);
+        open.leaf_text().renew(Landing::Top);
     }
+    open.cited = None;
     open.trail.retain(|stop| !matches!(stop, Stop::Walkthrough { .. }));
     (open.walkthrough, open.chapters.told) = (Some(Box::new(told)), None);
+    open.chapters.slides.clear();
     recolour(tab);
     if watching {
         proposal::hide(&mut tab.ui);
@@ -127,6 +170,7 @@ pub(super) fn tell(tab: &mut Tab, on: bool, window: &mut Window, cx: &mut Contex
     } else if tab.ui.reader.open.as_ref().is_some_and(Open::tells) {
         let aim = trail::aim(&tab.ui.reader);
         let Some(open) = tab.ui.reader.open.as_mut() else { return };
+        open.put_by();
         (open.chapters.told, open.telling) = (Some(aim), false);
         let first = || open.resolved.as_ref().and_then(|found| found.commits.first().cloned());
         let at = open.chapters.at.clone().filter(|oid| open.listed(&At::Commit(oid.clone()))).or_else(first);
@@ -145,27 +189,35 @@ fn toggle(tab: &mut Tab, occurrence: usize) {
     if let Some(reason) = told.mistake(occurrence) {
         return follow::say(tab, "This source is unavailable", reason);
     }
-    let landing = told.spot_of(occurrence).and_then(|(unit, _)| steer::stay(open, told.prose.units[unit].piece));
+    let landing = told.piece_of(occurrence).and_then(|piece| steer::stay(open, piece));
     let chosen = open.text.link.and_then(|(unit, link)| told.cite_at(unit, link)).or(open.text.link.map(|_| occurrence));
     let Some(told) = open.walkthrough.as_deref_mut() else { return };
     told.toggle(occurrence);
     let link = chosen.and_then(|occurrence| told.spot_of(occurrence));
+    let slides = std::mem::take(&mut open.text.slides);
     open.text.renew(landing.unwrap_or(Landing::Top));
-    open.text.link = link;
+    (open.text.link, open.text.slides) = (link, slides);
 }
 
 fn visit(tab: &mut Tab, errand: usize, cx: &mut Context<Tab>) {
     let reader = &mut tab.ui.reader;
     let Some(open) = reader.open.as_ref() else { return };
-    let Some(Errand::Read { at, file, view, place }) = open.telling().and_then(|told| told.errand(errand)).cloned() else { return };
+    let Some(told) = open.telling() else { return };
+    let Some(Errand::Read { cite, at, file, view, place }) = told.errand(errand).cloned() else { return };
     if open.outdated() || !open.listed(&at) {
         return follow::say(tab, CHANGED, "Its sources can no longer be opened from here. The excerpt still shows what was cited.");
     }
     let height = open.text.sight.height;
     let landing = place.filter(|_| file.is_some()).map_or(Landing::Top, |place| Landing::at(place, height / 3.));
-    let Some(stop) = trail::here(reader) else { return };
+    let claim = told.piece_of(cite).and_then(|piece| steer::stay(open, piece));
+    let cited = told.cited(cite).zip(file.clone()).map(|((side, lines), file)| Cited { at: at.clone(), file, side, lines });
+    let Some(mut stop) = trail::here(reader) else { return };
+    if let (Stop::Walkthrough { aim, .. }, Some(claim)) = (&mut stop, claim) {
+        aim.landing = claim;
+    }
     let Some(open) = reader.open.as_mut() else { return };
     open.push(stop);
+    open.cited = cited;
     let view = if file.is_some() { view } else { View::File };
     trail::restore(tab, Kept { at, file, guest: None, view, plain: false, aim: landing.into(), list: List::Text, returning: None }, cx);
 }
@@ -186,6 +238,7 @@ pub(super) fn turn_to(tab: &mut Tab, section: usize) {
     });
     if let Some(landing) = landing {
         open.text.aim(landing);
+        open.section_scroll.scroll_to_item(section, ScrollStrategy::Center);
     }
 }
 
