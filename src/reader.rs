@@ -41,6 +41,8 @@ mod chapter_tests;
 #[cfg(test)]
 mod document_tests;
 #[cfg(test)]
+mod request_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use about::HELP;
