@@ -3,6 +3,7 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, OffsetIter, Options, Parser, Tag, TagEnd,
 };
 use std::{iter::Peekable, ops::Range, path::Path};
+use url::Url;
 
 pub(crate) const DEPTH: usize = 12;
 pub(crate) const PIECES: usize = 30_000;
@@ -23,11 +24,41 @@ fn options() -> Options {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+}
+
+struct Events<'a> {
+    inner: OffsetIter<'a>,
+    from: usize,
+}
+
+impl<'a> Iterator for Events<'a> {
+    type Item = (Event<'a>, Range<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (event, span) = self.inner.next()?;
+        Some((event, span.start + self.from..span.end + self.from))
+    }
+}
+
+fn front_matter(source: &str) -> Option<(&str, usize)> {
+    let mut lines = source.split_inclusive('\n');
+    let start = lines.next().filter(|line| line.trim_end() == "---")?.len();
+    let mut end = start;
+    for line in lines {
+        let closes = matches!(line.trim_end(), "---" | "...");
+        if end == start && (closes || line.trim().is_empty()) {
+            return None;
+        }
+        if closes {
+            return Some((&source[start..end], end + line.len()));
+        }
+        end += line.len();
+    }
+    None
 }
 
 struct Scribe<'a> {
-    events: Peekable<OffsetIter<'a>>,
+    events: Peekable<Events<'a>>,
     source: &'a str,
     starts: Vec<usize>,
     pieces: usize,
@@ -115,10 +146,52 @@ fn named(to: &str) -> &str {
     if name.is_empty() { "Picture" } else { name }
 }
 
+fn address(text: &str) -> usize {
+    let closing = |c: char| matches!(c, '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' | '’' | '”' | '»' | '…' | '。' | '、' | '，');
+    let mut held = &text[..text.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>')).unwrap_or(text.len())];
+    let mut open = held.chars().fold(0_i32, |open, c| open + i32::from(c == '(') - i32::from(c == ')'));
+    loop {
+        held = held.trim_end_matches(closing);
+        match held.strip_suffix(')') {
+            Some(rest) if open < 0 => {
+                held = rest;
+                open += 1;
+            }
+            _ => return held.len(),
+        }
+    }
+}
+
+fn addressed(words: &mut Words) {
+    let text = words.text.clone();
+    let mut taken: Vec<Range<usize>> = words.links.iter().map(|link| link.range.clone()).collect();
+    taken.extend(words.styles.iter().filter(|(_, style)| style.code || style.raw).map(|(range, _)| range.clone()));
+    taken.sort_unstable_by_key(|range| range.start);
+    let (mut found, mut past) = (Vec::new(), 0);
+    for (at, _) in text.match_indices("http") {
+        let rest = &text[at..];
+        if at < past || !(rest.starts_with("http://") || rest.starts_with("https://")) || text[..at].ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        let next = taken.partition_point(|range| range.end <= at);
+        let room = taken.get(next).map_or(rest.len(), |range| range.start.saturating_sub(at));
+        let to = &rest[..address(&rest[..room])];
+        if Url::parse(to).is_ok_and(|url| url.has_host()) && words.links.len() + found.len() < STYLES {
+            past = at + to.len();
+            found.push(Link { range: at..past, to: to.to_owned(), picture: false });
+        }
+    }
+    if !found.is_empty() {
+        words.links.extend(found);
+        words.links.sort_unstable_by_key(|link| link.range.start);
+    }
+}
+
 impl<'a> Scribe<'a> {
-    fn new(source: &'a str) -> Self {
+    fn new(source: &'a str, from: usize) -> Self {
         let starts = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
-        let events = Parser::new_ext(source, options()).into_offset_iter().peekable();
+        let inner = Parser::new_ext(&source[from..], options()).into_offset_iter();
+        let events = Events { inner, from }.peekable();
         Self { events, source, starts, pieces: 0, cut: false, done: None }
     }
 
@@ -204,7 +277,11 @@ impl<'a> Scribe<'a> {
             }
             whole &= !draft.full();
         }
-        Written { words: draft.finish(), span, whole }
+        let mut words = draft.finish();
+        if whole {
+            addressed(&mut words);
+        }
+        Written { words, span, whole }
     }
 
     fn paragraph(&mut self, start: usize) -> Option<Block> {
@@ -267,7 +344,10 @@ impl<'a> Scribe<'a> {
                 self.pieces += 1;
                 self.as_written(&span)
             }
-            Tag::BlockQuote(note) => Kind::Quote { note: note.map(noted), blocks: self.inside(depth + 1).0 },
+            Tag::BlockQuote(note) => {
+                self.pieces += 1;
+                Kind::Quote { note: note.map(noted), blocks: self.inside(depth + 1).0 }
+            }
             Tag::List(first) => self.list(first, depth),
             Tag::CodeBlock(kind) => {
                 self.pieces += 1;
@@ -277,10 +357,6 @@ impl<'a> Scribe<'a> {
                     CodeBlockKind::Indented => None,
                 };
                 self.verbatim(language.map(str::to_owned), lines.start + u32::from(fenced))
-            }
-            Tag::MetadataBlock(_) => {
-                self.pieces += 1;
-                self.verbatim(Some("yaml".to_owned()), lines.start + 1)
             }
             Tag::Table(aligned) => self.table(aligned, &span),
             _ => {
@@ -313,6 +389,7 @@ impl<'a> Scribe<'a> {
             let (blocks, done, loose) = self.inside(depth + 1);
             spaced |= loose;
             items.push(Item { done, lines: self.lines(&span), blocks });
+            self.cut |= self.pieces > PIECES;
         }
         Kind::List { first, loose: spaced, items }
     }
@@ -363,8 +440,16 @@ fn noted(kind: BlockQuoteKind) -> Note {
 }
 
 pub(crate) fn read(source: &str) -> Article {
-    let mut scribe = Scribe::new(source.strip_prefix('\u{feff}').unwrap_or(source));
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let front = front_matter(source);
+    let mut scribe = Scribe::new(source, front.map_or(0, |(_, end)| end));
     let mut blocks = Vec::new();
+    if let Some((text, _)) = front {
+        let text = text.replace("\r\n", "\n");
+        let lines = 1..text.matches('\n').count() as u32 + 3;
+        let text = text.strip_suffix('\n').unwrap_or(&text).into();
+        blocks.push(Block::new(lines, Kind::Code { language: Some("yaml".to_owned()), from: 2, text }));
+    }
     while !scribe.cut && scribe.events.peek().is_some() {
         blocks.extend(scribe.inside(0).0);
     }

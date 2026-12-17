@@ -21,6 +21,7 @@ sha2 = "0.10"
 hex = "0.4"
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
 url = "2"
+unicode-linebreak = "0.1"
 unicode-segmentation = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 tempfile = "3"

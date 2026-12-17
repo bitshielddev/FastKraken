@@ -12,7 +12,10 @@ const PAD: f32 = 12.;
 const CELL: (f32, f32) = (12., 7.);
 const ICON: f32 = 26.;
 const SAMPLE: usize = 200;
+const WIDEST: usize = 24;
 const THINNEST: f32 = 44.;
+const READABLE: f32 = 200.;
+const LONGEST: f32 = 0.6;
 const LEAST: f32 = 120.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,7 +73,7 @@ impl Scale {
 
 pub(super) trait Setter {
     fn breaks(&self, words: &Words, role: Role, width: f32) -> Vec<usize>;
-    fn width(&self, words: &Words, role: Role) -> f32;
+    fn widths(&self, words: &Words, role: Role) -> (f32, f32);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,6 +132,7 @@ pub(super) struct Laid {
     pub(super) height: f32,
     pub(super) left: f32,
     pub(super) width: f32,
+    pub(super) room: f32,
     pub(super) columns: Vec<Column>,
 }
 
@@ -165,22 +169,65 @@ fn verbatim(words: &Words, role: Role, left: f32, scale: &Scale) -> Laid {
         start += line.len() + 1;
     }
     let column = Column { x: left + pad, y: pad, width, line: scale.line(role), cuts, firsts, align: Align::Left };
-    Laid { height: column.height() + pad * 2., left, width: width + pad * 2., columns: vec![column] }
+    let width = width + pad * 2.;
+    Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column] }
 }
 
-pub(super) fn shared(natural: &[f32], room: f32, least: f32) -> Vec<f32> {
+pub(super) fn shared(natural: &[f32], words: &[f32], room: f32, zoom: f32) -> Vec<f32> {
     if natural.iter().sum::<f32>() <= room {
         return natural.to_vec();
     }
-    let mut order: Vec<usize> = (0..natural.len()).collect();
-    order.sort_by(|a, b| natural[*a].total_cmp(&natural[*b]));
-    let (mut widths, mut left) = (vec![0.; natural.len()], room);
-    for (nth, index) in order.iter().enumerate() {
-        let fair = left / (natural.len() - nth) as f32;
-        widths[*index] = natural[*index].min(fair).max(least.min(natural[*index])).floor();
-        left = (left - widths[*index]).max(0.);
+    let held = |least: f32| move |(whole, word): (&f32, &f32)| word.min(room * LONGEST).max(least * zoom).min(*whole);
+    let least: Vec<f32> = natural.iter().zip(words).map(held(THINNEST)).collect();
+    if least.iter().sum::<f32>() > room {
+        return natural.iter().zip(words).map(held(READABLE)).collect();
     }
-    widths
+    let level = |level: f32| natural.iter().zip(&least).map(move |(whole, least)| level.clamp(*least, *whole));
+    let (mut low, mut high) = (0., room);
+    for _ in 0..32 {
+        let middle = (low + high) / 2.;
+        if level(middle).sum::<f32>() > room { high = middle } else { low = middle }
+    }
+    level(low + 0.01).zip(&least).map(|(width, least)| width.floor().max(*least)).collect()
+}
+
+fn reckoned(text: &str) -> (f32, f32) {
+    let (mut whole, mut word, mut line, mut piece) = (0_f32, 0_f32, 0_f32, 0_f32);
+    for c in text.chars() {
+        let wide = match c {
+            '\n' => {
+                (line, piece) = (0., 0.);
+                continue;
+            }
+            'i' | 'j' | 'l' | 'I' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | '(' | ')' | '[' | ']' | ' ' => 0.33,
+            'm' | 'w' | 'M' | 'W' | '@' => 0.9,
+            'A'..='Z' | '0'..='9' | '_' => 0.66,
+            '\u{1100}'.. => 1.,
+            _ => 0.56,
+        };
+        line += wide;
+        piece = if c.is_whitespace() { 0. } else { piece + wide };
+        (whole, word) = (whole.max(line), word.max(piece));
+    }
+    (whole, word)
+}
+
+fn widest(prose: &Prose, rows: Range<usize>, column: usize) -> Vec<&Words> {
+    let cells = rows.filter_map(|row| {
+        let units = &prose.pieces[row].units;
+        units.clone().nth(column).map(|unit| &prose.units[unit].words)
+    });
+    let cells: Vec<&Words> = cells.collect();
+    if cells.len() <= SAMPLE {
+        return cells;
+    }
+    let mut guessed: Vec<((f32, f32), &Words)> = cells.into_iter().map(|words| (reckoned(&words.text), words)).collect();
+    let mut found = Vec::with_capacity(WIDEST * 2);
+    guessed.sort_by(|(a, _), (b, _)| b.0.total_cmp(&a.0));
+    found.extend(guessed.iter().take(WIDEST).map(|(_, words)| *words));
+    guessed.sort_by(|(a, _), (b, _)| b.1.total_cmp(&a.1));
+    found.extend(guessed.iter().take(WIDEST).map(|(_, words)| *words));
+    found
 }
 
 impl Galley {
@@ -253,6 +300,12 @@ impl Galley {
         self.laid.get(piece)?.as_ref()
     }
 
+    pub(super) fn slid(&self, prose: &Prose, piece: usize) -> Option<(usize, f32)> {
+        let Form::Row { grid, .. } = prose.pieces.get(piece)?.form else { return None };
+        let laid = self.laid(piece)?;
+        (laid.width > laid.room + 0.5).then_some((grid, laid.room))
+    }
+
     pub(super) fn at(&self, y: f32) -> usize {
         let after = self.tops.partition_point(|&top| top <= y);
         match after.checked_sub(1) {
@@ -276,16 +329,16 @@ impl Galley {
         let units = &prose.units[piece.units.clone()];
         let width = (scale.measure - left).max(LEAST * scale.zoom).min((scale.wide - left).max(LEAST * scale.zoom));
         let laid = match (piece.form, units.first()) {
-            (Form::Rule, _) | (_, None) => Laid { height: scale.zoom, left, width, columns: Vec::new() },
+            (Form::Rule, _) | (_, None) => Laid { height: scale.zoom, left, width, room: width, columns: Vec::new() },
             (Form::Code, Some(unit)) => verbatim(&unit.words, unit.role, left, &scale),
             (Form::Text, Some(unit)) => {
                 let column = set(&unit.words, unit.role, left, 0., width, &scale, setter);
-                Laid { height: column.height(), left, width, columns: vec![column] }
+                Laid { height: column.height(), left, width, room: width, columns: vec![column] }
             }
             (Form::Picture, Some(unit)) => {
                 let (pad, icon) = (scale.pad(), ICON * scale.zoom);
                 let column = set(&unit.words, unit.role, left + pad + icon, pad, width - pad * 2. - icon, &scale, setter);
-                Laid { height: column.height() + pad * 2., left, width, columns: vec![column] }
+                Laid { height: column.height() + pad * 2., left, width, room: width, columns: vec![column] }
             }
             (Form::Row { grid, .. }, Some(_)) => self.row(prose, index, grid, left, setter),
         };
@@ -297,15 +350,19 @@ impl Galley {
         let scale = self.scale();
         let (across, down) = (CELL.0 * scale.zoom, CELL.1 * scale.zoom);
         let aligned = &prose.grids[grid].aligned;
+        let room = (scale.wide - left).max(LEAST * scale.zoom);
         let widths = self.grids[grid].get_or_insert_with(|| {
-            let mut natural = vec![0_f32; aligned.len()];
-            for piece in &prose.pieces[prose.grids[grid].pieces.clone()][..prose.grids[grid].pieces.len().min(SAMPLE)] {
-                for (width, unit) in natural.iter_mut().zip(&prose.units[piece.units.clone()]) {
-                    *width = width.max(setter.width(&unit.words, unit.role).ceil() + 1.);
-                }
-            }
-            let natural: Vec<f32> = natural.into_iter().map(|width| width + across * 2.).collect();
-            shared(&natural, (scale.wide - left).max(LEAST * scale.zoom), THINNEST * scale.zoom)
+            let rows = &prose.grids[grid].pieces;
+            let head = &prose.units[prose.pieces[rows.start].units.clone()];
+            let needs = (0..aligned.len()).map(|column| {
+                let cells = widest(prose, rows.start + 1..rows.end, column).into_iter().map(|words| (words, Role::Cell));
+                let cells = cells.chain(head.get(column).map(|unit| (&unit.words, unit.role)));
+                let measured = cells.map(|(words, role)| setter.widths(words, role));
+                let (whole, word) = measured.fold((0_f32, 0_f32), |most, held| (most.0.max(held.0), most.1.max(held.1)));
+                (whole.ceil() + 1. + across * 2., word.ceil() + 1. + across * 2.)
+            });
+            let (natural, words): (Vec<f32>, Vec<f32>) = needs.unzip();
+            shared(&natural, &words, room, scale.zoom)
         });
         let mut x = left;
         let mut columns = Vec::with_capacity(aligned.len());
@@ -315,7 +372,7 @@ impl Galley {
             x += width;
         }
         let tallest = columns.iter().map(Column::height).fold(0., f32::max);
-        Laid { height: tallest + down * 2., left, width: x - left, columns }
+        Laid { height: tallest + down * 2., left, width: x - left, room: room.min(x - left), columns }
     }
 
     fn settle(&mut self, prose: &Prose, index: usize, setter: &dyn Setter) -> f32 {

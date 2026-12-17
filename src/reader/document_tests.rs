@@ -1,6 +1,7 @@
 use super::{
     article::{self, Article, Block, Kind, Note, Style, Words},
     atlas::{Atlas, Edit, GUIDE_LABELLED, Remote},
+    breaks,
     galley::{self, Column, Galley, Scale, Setter},
     markdown::{self, COLUMNS, DEPTH, PIECES, ROWS, WORDS},
     page::{Page, UNCHANGED, View},
@@ -24,28 +25,29 @@ struct Even;
 
 impl Setter for Even {
     fn breaks(&self, words: &Words, _: Role, width: f32) -> Vec<usize> {
-        let most = ((width / CELL) as usize).max(1);
-        let (mut cuts, mut start, mut space) = (Vec::new(), 0, None);
-        for (at, c) in words.text.char_indices() {
-            if c == '\n' {
-                (start, space) = (at + 1, None);
-                cuts.push(start);
-                continue;
-            }
-            if words.text[start..at].chars().count() >= most {
-                start = space.take().unwrap_or(at);
-                cuts.push(start);
-            }
-            if c == ' ' {
-                space = Some(at + 1);
-            }
+        let (mut cuts, mut start) = (Vec::new(), 0);
+        for line in words.text.split('\n') {
+            cuts.extend((start > 0).then_some(start));
+            cuts.extend(breaks::cuts(line, &even(line), width).into_iter().map(|at| start + at));
+            start += line.len() + 1;
         }
         cuts
     }
 
-    fn width(&self, words: &Words, _: Role) -> f32 {
-        words.text.split('\n').map(|line| line.chars().count()).max().unwrap_or(0) as f32 * CELL
+    fn widths(&self, words: &Words, _: Role) -> (f32, f32) {
+        let lines = words.text.split('\n').map(|line| (line.chars().count() as f32 * CELL, breaks::longest(line, &even(line))));
+        lines.fold((0., 0.), |most, held| (most.0.max(held.0), most.1.max(held.1)))
     }
+}
+
+fn even(line: &str) -> Vec<f32> {
+    breaks::reach(line, line.char_indices().map(|(at, _)| (at, CELL)))
+}
+
+fn rows(text: &str, letters: usize) -> Vec<&str> {
+    let cuts = breaks::cuts(text, &even(text), letters as f32 * CELL);
+    let ends = cuts.iter().copied().chain([text.len()]);
+    std::iter::once(0).chain(cuts.iter().copied()).zip(ends).map(|(from, to)| &text[from..to]).collect()
 }
 
 fn scale(measure: f32) -> Scale {
@@ -197,6 +199,11 @@ fn a_hostile_document_is_bounded_in_depth_size_and_time() {
         "word ".repeat(mega / 5),
         "# ".repeat(mega / 2),
         "**a**".repeat(mega / 5),
+        "-\n".repeat(mega / 2),
+        "1. -\n".repeat(mega / 5),
+        ">\n\n".repeat(mega / 3),
+        "http://a.b ".repeat(mega / 11),
+        format!("---\n{}", "a: b\n".repeat(mega / 5)),
     ];
     for source in &sources {
         let started = Instant::now();
@@ -209,6 +216,7 @@ fn a_hostile_document_is_bounded_in_depth_size_and_time() {
         assert!(took < Duration::from_secs(6), "{about:?} took {took:?}");
         assert!(nested(&article.blocks) <= DEPTH, "{about:?} nests {}", nested(&article.blocks));
         assert!(counted(&article.blocks) <= PIECES + DEPTH * 2 + 1, "{about:?} has {} blocks", counted(&article.blocks));
+        assert!(prose.pieces.len() <= PIECES + ROWS, "{about:?} has {} pieces", prose.pieces.len());
         for piece in &prose.pieces {
             let verbatim = piece.form == Form::Code;
             assert!(verbatim || piece.units.len() <= COLUMNS, "{about:?} has a row of {} cells", piece.units.len());
@@ -354,10 +362,163 @@ fn a_line_of_the_source_is_found_again_where_it_was_drawn() {
 
 #[test]
 fn columns_share_the_room_without_starving_the_narrow_ones() {
-    assert_eq!(galley::shared(&[50., 60.], 200., 44.), [50., 60.]);
-    assert_eq!(galley::shared(&[50., 900., 60.], 400., 44.), [50., 290., 60.]);
-    assert_eq!(galley::shared(&[500., 900.], 400., 44.), [200., 200.]);
-    assert_eq!(galley::shared(&[30., 900., 900.], 60., 44.), [30., 44., 44.][..1].iter().copied().chain([44., 44.]).collect::<Vec<_>>());
+    let small = [30., 40., 35.];
+    assert_eq!(galley::shared(&[50., 60.], &small, 200., 1.), [50., 60.]);
+    assert_eq!(galley::shared(&[50., 900., 60.], &small, 400., 1.), [50., 290., 60.]);
+    assert_eq!(galley::shared(&[500., 900.], &small, 400., 1.), [200., 200.]);
+    assert_eq!(galley::shared(&[500., 900.], &[40., 230.], 400., 1.), [170., 230.]);
+    assert_eq!(galley::shared(&[30., 900., 900.], &[30., 20., 300.], 60., 1.), [30., 200., 200.]);
+}
+
+#[test]
+fn a_table_keeps_its_names_whole_or_slides() {
+    let names = ["TILE_DISK_DIRECTORY", "TILE_DRAW_TIMEOUT_MS", "what it is for, in a few more words than fit"];
+    let table = |columns: usize| {
+        let row = |cell: &dyn Fn(usize) -> &'static str| (0..columns).map(|at| format!("| {} ", cell(at))).collect::<String>() + "|\n";
+        row(&|_| "Name") + &row(&|_| "---") + &row(&|at| names[at % 3])
+    };
+    for (columns, wide, slides) in [(3, 560., false), (16, 560., true)] {
+        let source = table(columns);
+        let prose = prose(&source);
+        let mut galley = Galley::default();
+        galley.renew(&prose, 1, Scale { wide, ..scale(460.) });
+        galley.around(&prose, 0, f32::MAX, &Even);
+        assert_eq!(galley.slid(&prose, 1), slides.then_some((0, wide)), "{columns} columns");
+        for (column, unit) in galley.laid(1).unwrap().columns.iter().zip(prose.pieces[1].units.clone()) {
+            let text = prose.text(unit).unwrap();
+            let rows: Vec<&str> = (0..column.rows()).map(|row| text[column.range(text, row)].trim_end()).collect();
+            assert_eq!(rows.join(" "), text, "{columns} columns");
+        }
+    }
+}
+
+#[test]
+fn a_long_table_makes_room_for_its_widest_cell_wherever_it_is() {
+    for (row, cell) in [(1_500, "a much wider cell than any other one here"), (900, "AN_IDENTIFIER_OF_SOME_LENGTH")] {
+        let source: String = (0..1_800).map(|at| match at {
+            0 => "| A | B |\n|---|---|\n".to_owned(),
+            at if at == row => format!("| r{at} | {cell} |\n"),
+            at => format!("| r{at} | b |\n"),
+        }).collect();
+        let prose = prose(&source);
+        let mut galley = Galley::default();
+        galley.renew(&prose, 1, scale(460.));
+        galley.around(&prose, row, 600., &Even);
+        assert!(galley.laid(row).unwrap().columns.iter().all(|column| column.rows() == 1), "{cell}");
+    }
+}
+
+#[test]
+fn lines_break_where_readers_expect_them() {
+    assert_eq!(rows("one (two); three!", 8), ["one ", "(two); ", "three!"]);
+    assert_eq!(rows("so they\u{2019}re \u{201c}here\u{201d}! ok", 9), ["so ", "they\u{2019}re ", "\u{201c}here\u{201d}! ", "ok"]);
+    assert_eq!(rows("between restarts. Older", 7), ["between ", "restart", "s. ", "Older"]);
+    assert_eq!(rows("run it with --flag -x", 13), ["run it with ", "--flag -x"]);
+    assert_eq!(rows("in src/reader/state.rs", 14), ["in src/reader/", "state.rs"]);
+    assert_eq!(rows("\u{39a}\u{3b1}\u{3bb}\u{3b7}\u{3bc}\u{3ad}\u{3c1}\u{3b1} \u{3ba}\u{3cc}\u{3c3}\u{3bc}\u{3b5}", 10), ["\u{39a}\u{3b1}\u{3bb}\u{3b7}\u{3bc}\u{3ad}\u{3c1}\u{3b1} ", "\u{3ba}\u{3cc}\u{3c3}\u{3bc}\u{3b5}"]);
+    assert_eq!(rows("ti\u{1ebf}ng Vi\u{1ec7}t", 7), ["ti\u{1ebf}ng ", "Vi\u{1ec7}t"]);
+    assert_eq!(rows("\u{65e5}\u{672c}\u{306e}\u{5730}\u{56f3}\u{3002}", 5), ["\u{65e5}\u{672c}\u{306e}\u{5730}", "\u{56f3}\u{3002}"]);
+    assert_eq!(rows("e\u{301}e\u{301}e\u{301}e\u{301}", 4), ["e\u{301}e\u{301}", "e\u{301}e\u{301}"]);
+    assert_eq!((rows("a b", 0), rows("", 9), rows("   ", 1)), (vec!["a ", "b"], vec![""], vec!["   "]));
+}
+
+#[test]
+fn text_from_right_to_left_breaks_and_is_chosen_in_its_own_order() {
+    let text = "\u{5d0}\u{5d1} \u{5d2}\u{5d3} 12 \u{5d4}";
+    let widths: Vec<(usize, f32)> = text.char_indices().map(|(at, _)| (at, CELL)).collect();
+    let backwards = breaks::reach(text, widths.iter().rev().copied());
+    assert_eq!([5., 3.].map(|letters| breaks::cuts(text, &backwards, CELL * letters)), [vec![10], vec![5, 10, 13]]);
+
+    let order = [13, 12, 10, 11, 9, 7, 5, 4, 2, 0];
+    let glyphs: Vec<(usize, f32)> = order.iter().enumerate().map(|(nth, at)| (*at, nth as f32 * 10.)).collect();
+    let bent = breaks::clusters(text, 100., &glyphs).unwrap();
+    assert_eq!(breaks::spans(&bent, &(0..4)), [80.0..100.]);
+    assert_eq!(breaks::spans(&bent, &(5..11)), [20.0..30., 40.0..70.]);
+    assert_eq!(breaks::spans(&bent, &(0..text.len())), [0.0..100.]);
+    let places = [0, 5, 10, 13, text.len()].map(|at| breaks::place(&bent, at));
+    assert_eq!(places, [100., 70., 20., 10., 0.]);
+    assert_eq!([-5., 4., 22., 28., 64., 98., 200.].map(|x| breaks::nearest(&bent, x)), [15, 15, 10, 11, 7, 0, 0]);
+    assert_eq!([-5., 22., 64., 200.].map(|x| breaks::letter(&bent, x)), [13, 10, 5, 0]);
+    assert!(breaks::clusters("abc", 30., &[(0, 0.), (1, 10.), (2, 20.)]).is_none());
+}
+
+#[test]
+fn only_the_first_line_begins_front_matter() {
+    let ruled = "# Guide\n\nIntro.\n\n---\n## Install\n\nRun [it](a.md).\n\n---\n## Use\n";
+    let shown = |prose: &Prose| prose.pieces.iter().map(|piece| (piece.lines.start, piece.form)).collect::<Vec<_>>();
+    let ruled_lines = [(1, Form::Text), (3, Form::Text), (5, Form::Rule), (6, Form::Text), (8, Form::Text), (10, Form::Rule), (11, Form::Text)];
+    let plain = prose(ruled);
+    assert_eq!(shown(&plain), ruled_lines);
+    assert!(plain.named(article::print("install")).is_some() && plain.links().count() == 1);
+
+    for (ending, close) in [("\n", "---"), ("\r\n", "..."), ("\n", "---  ")] {
+        let front = format!("\u{feff}---\ntitle: Map\n\nby: Ana\n{close}\n{ruled}").replace('\n', ending);
+        let prose = prose(&front);
+        assert_eq!(texts(&prose)[0], (Role::Code, "title: Map\n\nby: Ana"));
+        assert_eq!((prose.pieces[0].lines.clone(), prose.pieces[0].from), (1..6, 2));
+        let below: Vec<_> = ruled_lines.iter().map(|(line, form)| (line + 5, *form)).collect();
+        assert_eq!(shown(&prose)[1..], below);
+    }
+    for open in ["---\n\ntitle\n\n---\n", "---\ntitle: never closed\n", "---\n---\n", "----\na\n---\n"] {
+        assert!(prose(open).pieces.iter().all(|piece| piece.form != Form::Code), "{open:?}");
+    }
+}
+
+#[test]
+fn a_place_in_a_table_or_a_list_is_found_again_after_lines_are_added() {
+    let table: String = (1..=40).map(|row| format!("| r{row} | {row} |\n")).collect();
+    let source = format!("# Map\n\n| a | b |\n|---|---|\n{table}\n- one\n-\n-\n- four\n\n> [!NOTE]\n> Mind it.\n");
+    let longer = source.replacen("\n\n", "\n\nMore.\n\nAnd more.\n\n", 1);
+    let (before, after) = (prose(&source), prose(&longer));
+    let written = |text: &str, line: u32| text.lines().nth(line as usize - 1).unwrap().to_owned();
+    for line in (1..=source.lines().count() as u32).filter(|line| !written(&source, *line).is_empty()) {
+        let (anchor, into) = before.anchor_at(line).unwrap();
+        assert_eq!(before.line_of(anchor, into), Some(line), "{}", written(&source, line));
+        assert_eq!(after.line_of(anchor, into), Some(line + if line > 1 { 4 } else { 0 }), "{}", written(&source, line));
+    }
+}
+
+#[test]
+fn a_repeated_heading_stays_with_the_one_above_it() {
+    let source = "# Calls\n\n## beta\n\n### Returns\n\nNothing.\n\n## gamma\n\n### Returns\n\nNothing.\n";
+    let grown = source.replacen("## beta", "## alpha\n\n### Returns\n\nNothing.\n\n## beta", 1);
+    let (before, after) = (prose(source), prose(&grown));
+    for piece in &before.pieces {
+        let line = after.line_of(piece.anchor, 0);
+        assert_eq!(line, Some(piece.lines.start + if piece.lines.start > 1 { 6 } else { 0 }), "line {}", piece.lines.start);
+    }
+    let renamed = prose(&source.replacen("beta", "delta", 1));
+    assert_eq!(renamed.line_of(before.pieces[4].anchor, 0), Some(9));
+    assert_eq!(renamed.line_of(before.pieces[2].anchor, 0), None);
+}
+
+#[test]
+fn a_web_address_in_the_text_is_a_link() {
+    let source = concat!(
+        "See https://a.example/b_c?d=1, (http://b.example/x_(y)) or *https://c.example*. Not `https://d.example`, xhttps://e.example, http:// or ",
+        "<b>https://f.example</b>.\n\n## https://g.example/\n\n| [https://h.example](i.md) | https://j.example |\n|---|---|\n",
+    );
+    let prose = prose(source);
+    let links: Vec<_> = prose.links().map(|(unit, link)| &prose.units[unit].words.links[link]).map(|link| link.to.as_str()).collect();
+    assert_eq!(links, [
+        "https://a.example/b_c?d=1", "http://b.example/x_(y)", "https://c.example", "https://f.example", "https://g.example/", "i.md", "https://j.example",
+    ]);
+    for (unit, link) in prose.links().filter(|(unit, link)| prose.units[*unit].words.links[*link].to != "i.md") {
+        let words = &prose.units[unit].words;
+        assert_eq!(words.text[words.links[link].range.clone()], words.links[link].to);
+    }
+}
+
+#[test]
+fn a_line_of_a_deleted_file_is_found_in_it() {
+    let (_dir, atlas, local) = atlas();
+    let gone = atlas.commit(84, &[&atlas.guide], &[Edit::remove("docs/guide.md")], "Remove the guide").unwrap();
+    let page = read(&local, &atlas.guide, &gone, "docs/guide.md", "Deleted");
+    for sheet in [&page.text, &page.diff] {
+        let doc = &sheet.as_ref().unwrap().doc;
+        let found = places::row_of(doc, places::Place::at(3, true)).unwrap();
+        assert_eq!(doc.code(&doc.lines[found]), GUIDE_LABELLED.lines().nth(2).unwrap());
+    }
 }
 
 fn section<'a>(text: &'a str, heading: &str, until: &str) -> &'a str {

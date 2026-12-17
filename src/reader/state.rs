@@ -677,8 +677,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Follow(to) => follow::follow(tab, &to, cx),
         Action::NextLink(forward) => {
-            if let Some(open) = tab.ui.reader.open.as_mut() {
+            let reader = &mut tab.ui.reader;
+            if let Some(open) = reader.open.as_mut() {
                 follow::next_link(open, forward);
+                reader.contents &= open.text.link.is_none();
             }
         }
         Action::CopySection(piece) => follow::copy_section(tab, piece, cx),

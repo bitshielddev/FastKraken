@@ -119,7 +119,7 @@ pub(crate) enum Problem {
     NoBase(String),
     Unrelated { source: String, base: String, shallow: bool },
     Missing { oid: String, partial: bool },
-    NoFile { path: PathBuf, at: String },
+    NoFile { path: PathBuf, at: String, folder: bool },
     Git(String),
 }
 
@@ -147,7 +147,8 @@ impl Problem {
             Self::Missing { oid, partial: false } => {
                 format!("{} is not in this repository, so it cannot be read.", short(oid))
             }
-            Self::NoFile { path, at } => format!("{} is not a file at {}.", path.display(), short(at)),
+            Self::NoFile { path, at, folder: true } => format!("{} is a folder at {}.", path.display(), short(at)),
+            Self::NoFile { path, at, folder: false } => format!("{} is not a file at {}.", path.display(), short(at)),
             Self::Git(error) => error.clone(),
         }
     }

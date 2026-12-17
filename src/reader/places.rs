@@ -16,6 +16,12 @@ pub(crate) struct Place {
     pub(crate) beside: u32,
 }
 
+impl Place {
+    pub(crate) fn at(line: u32, gone: bool) -> Self {
+        Self { side: if gone { Side::Old } else { Side::New }, line, beside: line }
+    }
+}
+
 fn version(doc: &DiffDoc) -> Option<Version> {
     doc.file.as_ref().map(|shown| shown.version)
 }

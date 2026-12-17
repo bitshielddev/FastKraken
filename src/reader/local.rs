@@ -270,15 +270,15 @@ impl Local {
 
     pub(crate) fn file(&self, at: &str, path: &Path) -> Result<Found, Problem> {
         validate_oid(at).and_then(|()| validate_path(path)).map_err(Problem::Git)?;
-        let nothing = || Problem::NoFile { path: path.to_path_buf(), at: at.to_owned() };
+        let nothing = |folder| Problem::NoFile { path: path.to_path_buf(), at: at.to_owned(), folder };
         let listed = checked(self.0.read_command().args(["ls-tree", "--full-tree", "-z", at, "--"]).arg(path));
         let listed = listed.map_err(|error| self.unlisted(at, error))?;
-        let (mode, id) = entry(&listed, path).ok_or_else(nothing)?;
+        let (mode, id) = entry(&listed, path).ok_or_else(|| nothing(false))?;
         if mode == b"160000" {
             return Ok(Found::Module(id));
         }
         if !matches!(mode, b"100644" | b"100755" | b"100664" | b"120000") {
-            return Err(nothing());
+            return Err(nothing(mode == b"040000"));
         }
         if self.lacks(&id) {
             return Err(self.missing(&id));

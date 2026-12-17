@@ -5,7 +5,7 @@ use super::{
     look::Look,
     page::{Page, View},
     pieces::{Prose, Role},
-    places::{self, Place, Side},
+    places::{self, Place},
     prose::{self, Press},
     state::{Open, State},
 };
@@ -20,6 +20,7 @@ use crate::{
 use gpui::{Pixels, Point, ScrollHandle, Window, point};
 use std::{
     cell::Cell,
+    collections::HashMap,
     ops::Range,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -110,6 +111,7 @@ pub(super) struct Reading {
     pub(super) galley: Galley,
     pub(super) origin: Rc<Cell<Point<Pixels>>>,
     pub(super) link: Option<(usize, usize)>,
+    pub(super) slides: HashMap<usize, ScrollHandle>,
     pace: f32,
     rows: usize,
     stacked: Option<u64>,
@@ -127,6 +129,7 @@ impl Reading {
         self.crossed = None;
         self.link = None;
         self.pan = ScrollHandle::new();
+        self.slides.clear();
         self.aim(landing);
     }
 
@@ -160,7 +163,25 @@ impl Reading {
         flow::step(&self.stops, self.change(), &self.seen(), forward)
     }
 
-    fn land(&mut self, doc: Option<&DiffDoc>, named: Option<u32>, landing: Landing) -> f32 {
+    pub(super) fn slide(&self, prose: &Prose, piece: usize) -> f32 {
+        let handle = self.galley.slid(prose, piece).and_then(|(grid, _)| self.slides.get(&grid));
+        handle.map_or(0., |handle| f32::from(handle.offset().x))
+    }
+
+    fn slide_to(&mut self, prose: &Prose, unit: usize) {
+        let Some(piece) = prose.units.get(unit).map(|unit| unit.piece) else { return };
+        let Some(((grid, room), laid)) = self.galley.slid(prose, piece).zip(self.galley.laid(piece)) else { return };
+        let Some(column) = laid.columns.get(unit - prose.pieces[piece].units.start) else { return };
+        let handle = self.slides.entry(grid).or_default();
+        let (start, end) = (column.x - laid.left, column.x - laid.left + column.width);
+        let seen = -f32::from(handle.offset().x);
+        if start < seen || end > seen + room {
+            let wanted = (start - (room - column.width).max(0.) / 2.).clamp(0., laid.width - room);
+            handle.set_offset(point(Pixels::from(-wanted), Pixels::ZERO));
+        }
+    }
+
+    fn land(&mut self, doc: Option<&DiffDoc>, named: Option<Place>, landing: Landing) -> f32 {
         let sight = self.sight;
         let placed = |visual: Option<usize>, y: f32| visual.map_or(0., |visual| sight.placed(visual, y));
         match landing {
@@ -183,8 +204,7 @@ impl Reading {
                 placed(row.and_then(|row| self.flow.first(row)), y)
             }
             Landing::Heading(_) => {
-                let place = named.map(|line| Place { side: Side::New, line, beside: line });
-                let row = doc.zip(place).and_then(|(doc, place)| places::row_of(doc, place));
+                let row = doc.zip(named).and_then(|(doc, place)| places::row_of(doc, place));
                 placed(row.and_then(|row| self.flow.first(row)), under_bar())
             }
         }
@@ -214,8 +234,7 @@ impl Reading {
             }
             Landing::Place { place, y } => reach(line_of(place)).map_or(0., |line| sight.placed(line, y)),
             Landing::Block { anchor, into, place, y } => {
-                let held = prose.anchored(anchor).map(|piece| prose.pieces[piece].lines.start + into);
-                reach(held.or_else(|| line_of(place))).map_or(0., |line| sight.placed(line, y))
+                reach(prose.line_of(anchor, into).or_else(|| line_of(place))).map_or(0., |line| sight.placed(line, y))
             }
             Landing::Heading(print) => {
                 let line = prose.named(print).map(|piece| prose.pieces[piece].lines.start);
@@ -225,6 +244,7 @@ impl Reading {
                 self.jumped = None;
                 let Some(unit) = prose.units.get(row) else { return 0. };
                 self.galley.around(prose, unit.piece, sight.height, &cast.press);
+                self.slide_to(prose, row);
                 self.galley.place(prose, row, at).map_or(0., |(y, _)| sight.centred(y as usize))
             }
         }
@@ -266,6 +286,12 @@ impl Reading {
             self.stacked = Some(self.galley.turns());
         }
         self.rows = self.galley.height() as usize;
+        let seen = now - sight.head;
+        for piece in self.galley.within(seen - prose::SPARE, seen + sight.height + prose::SPARE) {
+            if let Some((grid, _)) = self.galley.slid(cast.prose, piece) {
+                self.slides.entry(grid).or_default();
+            }
+        }
         now
     }
 }
@@ -276,6 +302,11 @@ struct Cast<'a> {
     doc: &'a DiffDoc,
     changes: &'a [Place],
     after: f32,
+}
+
+fn headed(page: &Page, print: u64) -> Option<Place> {
+    let prose = page.prose.as_ref()?;
+    Some(Place::at(prose.pieces[prose.named(print)?].lines.start, page.file.status == "Deleted"))
 }
 
 fn under_bar() -> f32 {
@@ -396,11 +427,7 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
         top = match (&cast, landing) {
             (Some((cast, _)), landing) => text.alight(cast, landing),
             (None, landing) => {
-                let named = |print| {
-                    let prose = page.as_ref()?.prose.as_ref()?;
-                    Some(prose.pieces[prose.named(print)?].lines.start)
-                };
-                let named = if let Landing::Heading(print) = landing { named(print) } else { None };
+                let named = if let Landing::Heading(print) = landing { page.as_ref().and_then(|page| headed(page, print)) } else { None };
                 text.land(doc, named, landing)
             }
         };
@@ -439,9 +466,7 @@ pub(super) fn spot(reader: &State) -> Option<Spot> {
     match text.landing {
         Some(Landing::Place { place, y } | Landing::Block { place, y, .. }) => return Some((place, y)),
         Some(Landing::Heading(print)) => {
-            let piece = open.page.as_ref()?.prose.as_ref()?.named(print)?;
-            let line = open.page.as_ref()?.prose.as_ref()?.pieces[piece].lines.start;
-            return Some((Place { side: Side::New, line, beside: line }, under_bar()));
+            return Some((headed(open.page.as_ref()?, print)?, under_bar()));
         }
         Some(Landing::Row { row, .. }) if prose.is_some() => {
             return Some((places::place_of(doc, start(prose?.units.get(row)?.piece)?)?, text.sight.height / 2.));
@@ -483,8 +508,8 @@ fn passage(open: &Open, prose: &Prose, doc: &DiffDoc, seen: &Range<usize>, sight
 fn anchored(open: &Open, spot: Spot) -> Option<Landing> {
     let (prose, (place, y)) = (open.prose()?, spot);
     let line = places::row_of(&open.page.as_ref()?.text.as_ref().ok()?.doc, place)? as u32 + 1;
-    let piece = &prose.pieces[prose.piece_at(line)?];
-    Some(Landing::Block { anchor: piece.anchor, into: line.saturating_sub(piece.lines.start), place, y })
+    let (anchor, into) = prose.anchor_at(line)?;
+    Some(Landing::Block { anchor, into, place, y })
 }
 
 pub(super) fn kept(reader: &State) -> Landing {
@@ -650,6 +675,14 @@ pub(crate) fn from_view(ui: &Ui, row: usize, at: usize) -> bool {
     text.flow.visual(row, at).is_some_and(|visual| visual >= text.seen().start)
 }
 
+pub(super) fn uncover(open: &mut Open, unit: usize) {
+    let shown = open.shown();
+    let Open { page, text, .. } = open;
+    if let Some(prose) = page.as_ref().and_then(|page| page.prose(shown)) {
+        text.slide_to(prose, unit);
+    }
+}
+
 pub(crate) fn reveal(ui: &mut Ui, row: usize, range: Range<usize>) {
     let within = in_view(ui, row, range.start);
     let tab = face(ui).tab.max(1);
@@ -657,6 +690,7 @@ pub(crate) fn reveal(ui: &mut Ui, row: usize, range: Range<usize>) {
     if !within || open.text.landing.is_some() {
         open.text.aim(Landing::Row { row, at: range.start });
     }
+    uncover(open, row);
     if open.text.frame.cells.is_some() {
         return;
     }

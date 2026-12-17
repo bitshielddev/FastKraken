@@ -716,7 +716,7 @@ fn renames_and_deletions_are_read_from_the_revision_that_holds_them() {
     let text = patch(&sheet, &net(&read).change, Some(&files[0]));
     assert_eq!(text, git_patch(&sheet, &atlas.lines, &renamed, &[]));
     assert!(text.contains("rename from docs/guide.md") && text.contains("+Fold the sheet") && !text.contains("-# Reading"));
-    let gone = Problem::NoFile { path: "docs/guide.md".into(), at: renamed.clone() };
+    let gone = Problem::NoFile { path: "docs/guide.md".into(), at: renamed.clone(), folder: false };
     assert_eq!(sheet.local.file(&renamed, Path::new("docs/guide.md")), Err(gone));
 
     let deleted = atlas.deleted().unwrap();
@@ -762,7 +762,7 @@ fn files_come_from_their_commit_and_never_from_the_disk() {
         assert!(sheet.local.file(&link, Path::new(outside)).is_err(), "{outside}");
     }
     for absent in ["docs", "docs/latest/guide.md", "docs/*.md", "nothing.txt"] {
-        assert!(matches!(sheet.local.file(&link, Path::new(absent)), Err(Problem::NoFile { .. })), "{absent}");
+        assert!(matches!(sheet.local.file(&link, Path::new(absent)), Err(Problem::NoFile { folder, .. }) if folder == (absent == "docs")), "{absent}");
     }
 
     let odd = OsStr::from_bytes(b"maps/\xff\xfe [1]*.txt");

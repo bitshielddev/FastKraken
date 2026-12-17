@@ -1,7 +1,7 @@
 use super::{
     Local, Problem, article,
     page::{UNCHANGED, View},
-    places::{Place, Side},
+    places::Place,
     state::{self, List, Open, State},
     steer::{self, Landing},
     target::{self, Target},
@@ -42,13 +42,11 @@ fn say(tab: &mut Tab, title: impl Into<String>, detail: impl Into<String>) {
     tab.ui.notices.show(Notice::new(Tone::Info, title, detail).lasting(KEPT));
 }
 
-fn landing(spot: &target::Spot, height: f32) -> Landing {
+fn landing(spot: &target::Spot, height: f32, gone: bool) -> Landing {
     match spot {
         target::Spot::Start => Landing::Top,
         target::Spot::Heading(name) => Landing::Heading(article::print(&article::slug(name))),
-        target::Spot::Line(line) => {
-            Landing::Place { place: Place { side: Side::New, line: *line, beside: *line }, y: height / 3. }
-        }
+        target::Spot::Line(line) => Landing::Place { place: Place::at(*line, gone), y: height / 3. },
     }
 }
 
@@ -69,7 +67,8 @@ pub(super) fn follow(tab: &mut Tab, to: &str, cx: &mut Context<Tab>) {
         Target::Here(spot) => (page.file.path.clone(), spot),
         Target::File { path, spot } => (path, spot),
     };
-    let aim = landing(&spot, height);
+    let before = page.file.status == "Deleted";
+    let aim = landing(&spot, height, before);
     if path == page.file.path {
         if unnamed(open, aim) {
             return say(tab, "This heading is not in this file", brief(to));
@@ -77,7 +76,6 @@ pub(super) fn follow(tab: &mut Tab, to: &str, cx: &mut Context<Tab>) {
         open.text.aim(aim);
         return;
     }
-    let before = page.file.status == "Deleted";
     let revision = if before { page.change.from.clone() } else { page.change.to.clone() };
     let held = open.files().iter().position(|file| file.path == path || (before && file.from.as_ref() == Some(&path)));
     match held.map(|index| (index, open.files()[index].clone())) {
@@ -87,13 +85,14 @@ pub(super) fn follow(tab: &mut Tab, to: &str, cx: &mut Context<Tab>) {
             tab.ui.notices.show(gone.lasting(KEPT).offer("Read it as it was", offer));
         }
         Some((index, file)) => {
+            let aim = landing(&spot, height, file.status == "Deleted");
             open.pick(Some(file.path));
             open.rest();
             open.list = List::Text;
             open.file_scroll.scroll_to_item(index, ScrollStrategy::Center);
             state::read(tab, aim, cx);
         }
-        None => visit(tab, revision, path, aim, cx),
+        None => visit(tab, revision, path, landing(&spot, height, false), cx),
     }
 }
 
@@ -129,6 +128,9 @@ fn visit(tab: &mut Tab, revision: String, path: PathBuf, landing: Landing, cx: &
                     open.rest();
                     state::read(tab, landing, cx);
                 }
+                Err((path, Problem::NoFile { folder: true, .. })) => {
+                    say(tab, "This link leads to a folder", format!("{} · Reader opens files only.", brief(&path.display().to_string())));
+                }
                 Err((path, Problem::NoFile { .. })) => {
                     say(tab, "The file this link leads to is not in this revision", brief(&path.display().to_string()));
                 }
@@ -163,9 +165,11 @@ pub(super) fn next_link(open: &mut Open, forward: bool) {
     let (unit, link) = links[next];
     let start = prose.units[unit].words.links[link].range.start;
     open.text.link = Some((unit, link));
+    open.list = List::Text;
     if !steer::seen_at(open, unit, start) {
         open.text.aim(Landing::Row { row: unit, at: start });
     }
+    steer::uncover(open, unit);
 }
 
 pub(super) fn chosen_link(open: &Open) -> Option<String> {

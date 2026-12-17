@@ -285,7 +285,22 @@ impl Prose {
     }
 
     pub(crate) fn anchored(&self, anchor: Anchor) -> Option<usize> {
-        self.pieces.iter().position(|piece| piece.anchor == anchor)
+        let exact = self.pieces.iter().position(|piece| piece.anchor == anchor);
+        exact.or_else(|| {
+            let mut alike = self.pieces.iter().enumerate().filter(|(_, piece)| piece.anchor.print == anchor.print);
+            let (first, piece) = alike.next()?;
+            alike.all(|(_, other)| other.anchor == piece.anchor).then_some(first)
+        })
+    }
+
+    pub(crate) fn anchor_at(&self, line: u32) -> Option<(Anchor, u32)> {
+        let anchor = self.pieces[self.piece_at(line)?].anchor;
+        let first = &self.pieces[self.anchored(anchor)?];
+        Some((anchor, line.saturating_sub(first.lines.start)))
+    }
+
+    pub(crate) fn line_of(&self, anchor: Anchor, into: u32) -> Option<u32> {
+        Some(self.pieces[self.anchored(anchor)?].lines.start + into)
     }
 
     pub(crate) fn piece_at(&self, line: u32) -> Option<usize> {

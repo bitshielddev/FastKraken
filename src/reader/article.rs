@@ -2,9 +2,12 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Anchor {
-    print: u64,
+    pub(super) print: u64,
+    under: u64,
     nth: u32,
 }
+
+type Seen = HashMap<(u64, u64), u32>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Style {
@@ -123,9 +126,9 @@ impl Block {
         Self { anchor: Anchor::default(), lines, kind }
     }
 
-    fn settle(&mut self, seen: &mut HashMap<u64, u32>) -> u64 {
-        let within = |print: u64, blocks: &mut [Block], seen: &mut HashMap<u64, u32>| {
-            blocks.iter_mut().fold(print, |print, block| mixed(print, &block.settle(seen).to_le_bytes()))
+    fn settle(&mut self, under: u64, seen: &mut Seen) -> u64 {
+        let within = |print: u64, blocks: &mut [Block], seen: &mut Seen| {
+            blocks.iter_mut().fold(print, |print, block| mixed(print, &block.settle(under, seen).to_le_bytes()))
         };
         let print = match &mut self.kind {
             Kind::Heading { level, words } => mixed(mixed(SEED, &[1, *level]), words.text.as_bytes()),
@@ -141,8 +144,8 @@ impl Block {
             Kind::Source(text) => mixed(mixed(SEED, &[8]), text.as_bytes()),
             Kind::Rule => mixed(SEED, &[9]),
         };
-        let nth = seen.entry(print).or_default();
-        self.anchor = Anchor { print, nth: *nth };
+        let nth = seen.entry((print, under)).or_default();
+        self.anchor = Anchor { print, under, nth: *nth };
         *nth += 1;
         print
     }
@@ -150,9 +153,14 @@ impl Block {
 
 impl Article {
     pub(crate) fn new(mut blocks: Vec<Block>, cut: bool) -> Self {
-        let mut seen = HashMap::new();
+        let mut seen = Seen::new();
+        let mut over: Vec<(u8, u64)> = Vec::new();
         for block in &mut blocks {
-            block.settle(&mut seen);
+            let heading = if let Kind::Heading { level, .. } = block.kind { Some(level) } else { None };
+            over.truncate(heading.map_or(over.len(), |level| over.partition_point(|(above, _)| *above < level)));
+            let under = over.last().map_or(0, |(_, print)| *print);
+            let print = block.settle(under, &mut seen);
+            over.extend(heading.map(|level| (level, mixed(under, &print.to_le_bytes()))));
         }
         Self { blocks, cut }
     }

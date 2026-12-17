@@ -1645,6 +1645,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "tokio",
+ "unicode-linebreak",
  "unicode-segmentation",
  "ureq",
  "url",
