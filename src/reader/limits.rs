@@ -12,7 +12,7 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const LIMITS: Limits =
-    Limits { commits: 200, files: 300, request: 250_000, listed: 2_000_000, input: 100_000, article: 200_000, words: 700..=1_800 };
+    Limits { commits: 200, files: 300, request: 250_000, listed: 2_000_000, input: 100_000, article: 80_000, words: 600..=1_400 };
 
 const BYTES_PER_TOKEN: usize = 3;
 
@@ -41,6 +41,7 @@ mod tests {
     fn the_limits_leave_room_for_the_article() {
         let words = *LIMITS.words.end();
         assert!(words * 12 < LIMITS.article, "the longest article asked for fits well inside what is accepted");
+        assert!(LIMITS.article / BYTES_PER_TOKEN * 3 < LIMITS.input, "and leaves most of a model's room to the material");
         assert!(LIMITS.request / BYTES_PER_TOKEN < LIMITS.input, "plain text meets the byte limit before the model limit");
         assert!(LIMITS.listed >= LIMITS.request * 4, "there is plenty to choose from");
         assert!(LIMITS.request < 1024 * 1024, "a patch Git cut short is over the limit by itself");
