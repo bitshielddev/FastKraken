@@ -1,0 +1,14 @@
+The ChatGPT logo in FastKraken
+
+chatgpt-logo-black.svg and chatgpt-logo-white.svg belong to OpenAI. They are
+OpenAI's trademarks and copyrighted work, and are not covered by FastKraken's
+licence. FastKraken shows them, unchanged, only on the button that signs in with
+ChatGPT, as OpenAI's guidelines for that button ask.
+
+FastKraken is an independent project. OpenAI neither makes nor endorses it.
+
+Where the files come from
+https://developers.openai.com/siwc/website
+
+Terms for using them
+https://openai.com/brand/

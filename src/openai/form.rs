@@ -12,12 +12,14 @@ use crate::{
     theme::{px, *},
     view::{self, Desk, Ui},
 };
-use gpui::{AnyElement, App, Context, Div, FontWeight, KeyDownEvent, SharedString, Window, div, prelude::*, rgb};
+use gpui::{AnyElement, App, Context, Div, FontWeight, KeyDownEvent, SharedString, Window, div, prelude::*, rgb, svg};
 use std::path::Path;
 
 const WIDTH: f32 = 540.;
+const WIDER: f32 = 584.;
+const SIGN_IN: &str = "Continue with ChatGPT";
 const ROW: f32 = 57.;
-const AROUND: f32 = 386.;
+const AROUND: f32 = 403.;
 const NOTE: f32 = 64.;
 const USES: &str = "When you generate a walkthrough, it uses your ChatGPT plan, or your ChatGPT credits if you allow that. In ChatGPT you can see what is used, set a limit for FastKraken and choose whether it may use credits.";
 const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough, and only what is ticked there.";
@@ -138,7 +140,39 @@ fn saved_rows<T: Desk>(connections: &[Connection], choice: &Choice, state: &Stat
     rows.collect()
 }
 
-fn way<T: Desk>(title: &'static str, about: &'static str, button: &'static str, id: &'static str, action: Action, cx: &Context<T>) -> Div {
+fn sign_in<T: Desk>(cx: &Context<T>) -> gpui::Stateful<Div> {
+    let (ground, ink, mark) = match shade().is_light() {
+        true => (0x000000, 0xffffff, "openai/chatgpt-logo-white.svg"),
+        false => (0xffffff, 0x000000, "openai/chatgpt-logo-black.svg"),
+    };
+    let button = div()
+        .id("openai-plan")
+        .w(px(242.))
+        .max_w_full()
+        .h(px(45.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(ground))
+        .bg(rgb(ground))
+        .text_color(rgb(ink))
+        .text_size(px(15.))
+        .line_height(px(18.))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(svg().path(mark).size(px(21.)).flex_shrink_0().text_color(rgb(ink)))
+        .child(SIGN_IN)
+        .focusable()
+        .focus(kit::ring);
+    kit::pressable(button, act(Action::SignIn(Who::New { client: None })), cx)
+}
+
+fn way(title: &'static str, about: &'static str, button: gpui::Stateful<Div>) -> Div {
     div()
         .flex_1()
         .min_w(px(220.))
@@ -153,7 +187,7 @@ fn way<T: Desk>(title: &'static str, about: &'static str, button: &'static str, 
         .child(div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child(title))
         .child(kit::muted(about).line_height(px(17.)))
         .child(kit::grow())
-        .child(kit::btn(id, button).wide().on(act(action), cx))
+        .child(button)
 }
 
 fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
@@ -185,8 +219,9 @@ fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
     let short = div()
         .flex()
         .flex_wrap()
+        .items_center()
         .gap_2()
-        .child(kit::btn("openai-plan", "Continue with ChatGPT").on(act(Action::SignIn(Who::New { client: None })), cx))
+        .child(sign_in(cx))
         .child(kit::btn("openai-key", "Set up API key").on(act(Action::SetUpKey(None)), cx));
     let ways = div()
         .flex()
@@ -195,20 +230,14 @@ fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
         .child(way(
             "ChatGPT plan",
             "For ChatGPT Plus and Pro. Sign in with your browser. Walkthroughs use your plan's limits, or your ChatGPT credits if you allow that, and are not billed as API usage. FastKraken cannot see your conversations.",
-            "Continue with ChatGPT",
-            "openai-plan",
-            Action::SignIn(Who::New { client: None }),
-            cx,
+            sign_in(cx),
         ))
         .child(way(
             "OpenAI API key",
             "Paste a key from platform.openai.com. OpenAI bills the organization that owns it for every token. A ChatGPT plan does not cover it.",
-            "Set up API key",
-            "openai-key",
-            Action::SetUpKey(None),
-            cx,
+            kit::btn("openai-key", "Set up API key").wide().on(act(Action::SetUpKey(None)), cx),
         ));
-    kit::dialog("Connect OpenAI", WIDTH)
+    kit::dialog("Connect OpenAI", WIDER)
         .child(words(intro))
         .children(state.told.clone().map(alert))
         .children(standing.map(alert))
@@ -248,7 +277,7 @@ fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
 
 fn waiting<T: Desk>(opened: bool, cx: &Context<T>) -> Div {
     let text = if opened { "Finish signing in on OpenAI's page in your browser. FastKraken continues by itself when you are done." } else { "Opening OpenAI's page in your browser…" };
-    kit::dialog("Continue with ChatGPT", WIDTH)
+    kit::dialog(SIGN_IN, WIDTH)
         .child(div().flex().items_start().gap_2().child(div().pt(px(2.)).child(kit::spinner("openai-waiting"))).child(strong(text).flex_1().min_w_0()))
         .child(words("OpenAI asks whether FastKraken may know who you are and use your ChatGPT plan. FastKraken needs both. It never sees your password or your ChatGPT conversations."))
         .child(words("If the page shows an error, FastKraken is not told about it. Take a picture of the page, then choose Cancel."))
@@ -262,7 +291,7 @@ fn waiting<T: Desk>(opened: bool, cx: &Context<T>) -> Div {
 }
 
 fn finishing<T: Desk>(cx: &Context<T>) -> Div {
-    kit::dialog("Continue with ChatGPT", WIDTH)
+    kit::dialog(SIGN_IN, WIDTH)
         .child(div().flex().items_center().gap_2().child(kit::spinner("openai-finishing")).child(strong("Checking the sign-in with OpenAI…")))
         .child(foot().child(kit::btn("openai-cancel", "Cancel").on(act(Action::Close), cx)))
 }

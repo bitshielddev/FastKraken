@@ -65,6 +65,11 @@ icons!(
     "x",
 );
 
+const MARKS: &[(&str, &[u8])] = &[
+    ("openai/chatgpt-logo-black.svg", include_bytes!("../assets/openai/chatgpt-logo-black.svg")),
+    ("openai/chatgpt-logo-white.svg", include_bytes!("../assets/openai/chatgpt-logo-white.svg")),
+];
+
 pub struct Assets;
 
 fn lent() -> std::sync::MutexGuard<'static, HashMap<String, Vec<u8>>> {
@@ -86,6 +91,7 @@ impl AssetSource for Assets {
         }
         Ok(ICONS
             .iter()
+            .chain(MARKS)
             .find(|(name, _)| *name == path)
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
@@ -93,8 +99,22 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(ICONS
             .iter()
+            .chain(MARKS)
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_s_logo_is_at_hand_in_black_and_in_white() {
+        for color in ["black", "white"] {
+            let logo = Assets.load(&format!("openai/chatgpt-logo-{color}.svg")).unwrap().expect("the logo");
+            assert!(String::from_utf8_lossy(&logo).contains(&format!("fill=\"{color}\"")));
+        }
     }
 }

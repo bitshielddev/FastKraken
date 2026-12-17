@@ -13,6 +13,8 @@ licence = Path(__file__).resolve().parent.parent / "LICENSE"
 bundled_licence = source / "Contents/Resources/Licenses/FastKraken-LICENSE"
 if not bundled_licence.is_file() or bundled_licence.read_bytes() != licence.read_bytes():
     raise SystemExit(f"Missing FastKraken's licence at {bundled_licence}")
+if not (source / "Contents/Resources/Licenses/openai-notices.txt").is_file():
+    raise SystemExit("Missing the notice for OpenAI's logo")
 
 with tempfile.TemporaryDirectory(prefix="fastkraken-package-") as temp_dir:
     root = Path(temp_dir)

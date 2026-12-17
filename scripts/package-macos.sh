@@ -114,6 +114,7 @@ tar -xOzf "$cache/$git_source" "git-$git_rev/COPYING" > "$licenses/Git-COPYING"
 tar -xOzf "$cache/$build_source" "dugite-native-$toolchain_rev/LICENSE.md" > "$licenses/dugite-native-LICENSE"
 cp packaging/macos/git-notices.txt "$licenses/"
 cp LICENSE "$licenses/FastKraken-LICENSE"
+cp assets/openai/openai-notices.txt "$licenses/"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 

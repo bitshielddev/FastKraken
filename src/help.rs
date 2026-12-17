@@ -270,6 +270,8 @@ pub(crate) const COPYRIGHT: &str = "Copyright © 2026 Dan Ballance";
 pub(crate) const LICENCE: &str =
     "FastKraken is free software under the GNU General Public License, version 3 or later. It comes with no warranty.";
 
+pub(crate) const MARKS: &str = "The ChatGPT logo belongs to OpenAI, which neither makes nor endorses FastKraken.";
+
 fn about<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
     let git = match &ui.help.git {
         None => "Bundled Git: reading its version…".to_owned(),
@@ -303,7 +305,8 @@ fn about<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> gpui::Div {
                 .text_size(px(TEXT_SMALL))
                 .text_color(rgb(palette().text_2))
                 .child(COPYRIGHT)
-                .child(LICENCE),
+                .child(LICENCE)
+                .child(MARKS),
         )
         .child(
             div()
