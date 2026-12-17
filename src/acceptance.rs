@@ -11,6 +11,7 @@ mod gap10;
 mod gap11;
 mod gap12;
 mod gap13;
+mod chapters;
 mod collections;
 mod documents;
 mod hosting_mock;

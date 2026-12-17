@@ -62,40 +62,40 @@ fn gates() -> String {
 }
 
 impl Replay<'_> {
-    fn view_read(&mut self) -> Result<Option<View>> {
+    pub(super) fn view_read(&mut self) -> Result<Option<View>> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.view())?)
     }
 
-    fn guest(&mut self) -> Result<Option<PathBuf>> {
+    pub(super) fn guest(&mut self) -> Result<Option<PathBuf>> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.guest().cloned())?)
     }
 
-    fn unit(&mut self, text: &str) -> Result<usize> {
+    pub(super) fn unit(&mut self, text: &str) -> Result<usize> {
         let found = self.tab.read_with(self.cx, |tab, _| {
             (0..crate::reader::units(&tab.ui)).find(|&unit| crate::reader::code_at(&tab.ui, unit).is_some_and(|held| held.contains(text)))
         })?;
         found.ok_or_else(|| format!("No text in the preview holds {text:?}").into())
     }
 
-    fn point(&mut self, unit: usize, at: usize) -> Result<Point<Pixels>> {
+    pub(super) fn point(&mut self, unit: usize, at: usize) -> Result<Point<Pixels>> {
         self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
         let point = self.tab.update(self.cx, |tab, window, _| crate::reader::point_of(&tab.ui, window, unit, at))?;
         point.ok_or_else(|| format!("Letter {at} of text {unit} is not laid out").into())
     }
 
-    fn press_prose(&mut self, at: Point<Pixels>, clicks: usize) -> Result<()> {
+    pub(super) fn press_prose(&mut self, at: Point<Pixels>, clicks: usize) -> Result<()> {
         let press = MouseDownEvent { button: MouseButton::Left, position: at, modifiers: gpui::Modifiers::default(), click_count: clicks, first_mouse: false };
         self.tab.update(self.cx, |tab, window, cx| crate::reader::press(tab, &press, window, cx))?;
         Ok(())
     }
 
-    fn drag(&mut self, to: Point<Pixels>) -> Result<()> {
+    pub(super) fn drag(&mut self, to: Point<Pixels>) -> Result<()> {
         let moved = MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), modifiers: gpui::Modifiers::default() };
         self.tab.update(self.cx, |tab, window, cx| diff_select::moved(tab, &moved, window, cx))?;
         Ok(())
     }
 
-    async fn copied_by(&mut self, what: &str, keys: &str) -> Result<String> {
+    pub(super) async fn copied_by(&mut self, what: &str, keys: &str) -> Result<String> {
         let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
         self.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("nothing copied".into())))?;
         self.key(keys)?;
@@ -150,6 +150,7 @@ impl Replay<'_> {
         same("The repository after reading a document", &kept(&atlas)?, &before)?;
         self.keep_the_passage(&atlas, &tip, &edited).await?;
         self.read_closed().await?;
+        self.read_chapters(&atlas).await?;
         self.pass();
         Ok(())
     }
@@ -423,6 +424,17 @@ impl Replay<'_> {
         self.press_prose(at, 2)?;
         self.action(Action::Text(diff_select::Action::Release))?;
         same("A name in the last column", &self.copied_by("a name in the last column", "cmd-c").await?, &"TILE_SETTING_14".to_owned())?;
+        let last = self.point(unit, 0)?.x;
+        self.key("shift-left")?;
+        self.landed("the wide table slid left").await?;
+        let slid = self.point(unit, 0)?.x;
+        if f32::from(slid - last) < 100. {
+            return Err(format!("Shift Left moved the last column from {last} to {slid}").into());
+        }
+        self.key("shift-right")?;
+        self.key("shift-right")?;
+        self.landed("the wide table slid right").await?;
+        same("The last column after Shift Right", &self.point(unit, 0)?.x, &last)?;
 
         self.read_action(Read::Follow("#L250".into()))?;
         self.landed("a row of a long table").await?;

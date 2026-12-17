@@ -621,6 +621,10 @@ impl Replay<'_> {
         self.nothing_sent_since(mark, pages)?;
         same("The repository after reading", &kept(&atlas)?, &before)?;
 
+        self.chapters_of_every_kind(&atlas, &[&atlas.start, &merge, &quiet, &renamed, &deleted, &assets]).await?;
+        self.nothing_sent_since(mark, pages)?;
+        same("The repository after reading chapters", &kept(&atlas)?, &before)?;
+
         let shading = atlas.id(&format!("{added}:src/shading.rs"))?;
         self.select_commit(&atlas.lines).await?;
         atlas.lose(&shading)?;
@@ -708,6 +712,10 @@ impl Replay<'_> {
             notice::short(&tree)
         );
         self.read_action(Read::Open(branch))?;
+        self.seen("the commit read last, now without its tree").await?;
+        let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        same("The commit a branch is opened at again", &at, &Some(At::Commit(atlas.labels.clone())))?;
+        self.read_action(Read::Together)?;
         let together = self.seen("a branch that lost the tree of one commit").await?;
         self.landed("the changes of that branch").await?;
         if self.steps()?.1 == 0 {
@@ -724,6 +732,7 @@ impl Replay<'_> {
         self.read_action(Read::Together)?;
         let seen = self.seen("the branch after the lost tree").await?;
         same("The branch after a lost tree", &(seen.files, seen.problem), &(together.files, None))?;
+        self.chapter_without_its_files(atlas, &tree).await?;
         self.read_action(Read::Open(Scope::Commit(atlas.labels.clone())))?;
         let seen = self.seen("the same commit alone").await?;
         same("A commit read alone without its files", &(seen.words, seen.problem), &(words, Some(missing)))?;
@@ -812,6 +821,8 @@ impl Replay<'_> {
         same("The tabs after Command W", &self.tab.tabs(self.cx)?, &tabs)?;
         self.commands_leave_or_refuse(&atlas).await?;
         self.read_in_comfort(&atlas).await?;
+        self.carry_on_after_a_relaunch(&atlas).await?;
+        self.read_the_atlas_through(&atlas).await?;
         self.pass();
         Ok(())
     }
@@ -836,7 +847,7 @@ impl Replay<'_> {
         Ok(())
     }
 
-    fn ordinary(&mut self) -> Result<(bool, bool, u32, bool, bool, bool, f32)> {
+    pub(super) fn ordinary(&mut self) -> Result<(bool, bool, u32, bool, bool, bool, f32)> {
         Ok(self.tab.read_with(self.cx, |tab, _| {
             let (options, face) = (&tab.ui.diff_options, &tab.ui.diff_text.face);
             let panels = (tab.ui.sidebar_hidden, tab.ui.panel_hidden);
@@ -937,6 +948,18 @@ impl Replay<'_> {
         self.landed("the net result again").await?;
         let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
         same("The net result after the revisions", &(at, self.line_read()?, self.top()?), &(Some(At::Together), net[1], before))?;
+        self.tab.update(self.cx, |tab, window, _| crate::view::focus(&tab.ui, window))?;
+        let (toolbar, fold) = (7, 1);
+        for _ in 0..toolbar + fold + 1 {
+            self.key("tab")?;
+        }
+        self.key("enter")?;
+        self.landed("the earlier commit chosen with Tab").await?;
+        let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
+        same("The earlier commit chosen with Tab", &at, &touches.last().cloned().map(At::Commit))?;
+        self.key("a")?;
+        self.landed("the net result after Tab").await?;
+        same("The net result after Tab", &(self.line_read()?, self.top()?), &(net[1], before))?;
 
         self.look_at_another_commit(&source, net[1]).await?;
         self.cross_twice_before_a_frame(net[1]).await?;
@@ -1526,6 +1549,7 @@ impl Replay<'_> {
             same("The staged file", &atlas.git(&["show", ":src/tiles.rs"])?, &STAGED.to_owned())?;
             same("The unstaged file", &fs::read_to_string(atlas.root.join("docs/guide.md"))?, &UNSTAGED.to_owned())?;
         }
+        self.read_chapters_while_the_branch_moves(dir).await?;
         self.pass();
         Ok(())
     }
