@@ -335,12 +335,12 @@ impl Replay<'_> {
         let small = |request| Limits { request, ..LIMITS };
         self.choose(&local(FEATURE), "branch.read")?;
         self.seen("the branch to ask too much of").await?;
-        self.rehearse(courier, small(5_000))?;
+        self.rehearse(courier, small(5_500))?;
         self.ask(Step::Open)?;
         self.previewed("a preview that is too large").await?;
         let refusal = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview()?.refusal().cloned())?;
-        let told = refusal.as_ref().map(|refusal| refusal.text(&small(5_000))).unwrap_or_default();
-        if !matches!(refusal, Some(Refusal::Large { .. })) || !told.contains("5.0 KB at most") || !told.contains("src/contours.rs") {
+        let told = refusal.as_ref().map(|refusal| refusal.text(&small(5_500))).unwrap_or_default();
+        if !matches!(refusal, Some(Refusal::Large { .. })) || !told.contains("5.5 KB at most") || !told.contains("src/contours.rs") {
             return Err(format!("A request that is too large is explained by {told:?}").into());
         }
         self.ask(Step::Generate)?;

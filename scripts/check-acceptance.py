@@ -33,7 +33,7 @@ def waves():
 
 
 def limit(wave):
-    return 300 if wave in ("overview", "reader") else 120
+    return {"overview": 300, "reader": 480}.get(wave, 120)
 
 
 def check(output):

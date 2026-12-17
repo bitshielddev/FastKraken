@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     diff_select,
-    reader::{Action as Read, At, Format, LIMITS, Means, Mode, Origin, Rehearsal, Request, Scope, Side, Step, To, View, atlas::{Atlas, Edit, FEATURE, Remote}},
+    reader::{Action as Read, At, Format, LIMITS, Means, Mode, Origin, Rehearsal, Request, Scope, Sending, Side, Step, To, View, atlas::{Atlas, Edit, FEATURE, Remote}},
 };
 use gpui::{Pixels, Point};
 use std::sync::Arc;
@@ -36,6 +36,22 @@ fn heights_told(request: &Request) -> String {
 fn named(request: &Request, path: &str) -> String {
     let held = request.manifest.sources().iter().find(|source| source.origin.path() == Some(Path::new(path)) && matches!(&source.origin, Origin::File { .. }));
     held.map_or_else(String::new, |source| source.id.clone())
+}
+
+fn short(request: &Request) -> String {
+    format!("<h1>A shorter story</h1><p>One claim.<cite source=\"{}#L4\"></cite></p>", named(request, "src/contours.rs"))
+}
+
+fn side_by_side(request: &Request) -> String {
+    let id = named(request, "src/contours.rs");
+    let lane = |name: &str, last: &str| format!("<div>{}<p>{last}</p></div>", (1..=9).map(|nth| format!("<p>{name} paragraph {nth} says a little about the contours, and then it says a little more.</p>")).collect::<String>());
+    let claim = format!("The right column ends with a claim.<cite source=\"{id}#L4\"></cite>");
+    let heads: String = (1..=8).map(|nth| format!("<th>Heading number {nth}</th>")).collect();
+    let cells: String = (1..=7).map(|nth| format!("<td>The words of cell {nth}</td>")).collect();
+    format!(
+        "<h1>Side by side</h1><h2>Columns</h2><div class=\"columns\">{}{}</div><h2>Cells</h2><table><tr>{heads}</tr><tr>{cells}<td>The last cell has a source.<cite source=\"{id}#L3\"></cite></td></tr></table><p>The end.</p>",
+        lane("Left", "The left column ends."), lane("Right", &claim)
+    )
 }
 
 fn hostile(request: &Request) -> String {
@@ -135,6 +151,8 @@ impl Replay<'_> {
         self.read_action(Read::Follow(source))?;
         self.landed("what a citation leads to").await?;
         same(&format!("Where the citation of {claim:?} leads"), &self.there()?, &there)?;
+        let cited = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.cited())?;
+        same(&format!("The lines marked for {claim:?}"), &cited.map(|(side, lines)| (side, *lines.start())), &Some((if old { Side::Old } else { Side::New }, line)))?;
         if there.view != Some(View::Preview) {
             same(&format!("The line cited by {claim:?} in view"), &self.line_in_view(line, old)?, &true)?;
         }
@@ -143,6 +161,7 @@ impl Replay<'_> {
         self.key("escape")?;
         self.landed("the walkthrough after Escape").await?;
         same(&format!("The paragraph {claim:?} after Escape"), &(self.telling()?, self.height_of(claim)?), &(true, before))?;
+        same("The lines marked after Escape", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.cited())?, &None)?;
         self.read_action(Read::Follow(cite))?;
         self.landed("a closed citation").await?;
         same(&format!("The walkthrough after closing the citation of {claim:?}"), &(self.written_there()?.len(), self.height_of(claim)?), &(count, before))
@@ -172,6 +191,10 @@ impl Replay<'_> {
         self.beside_the_commits(&atlas).await?;
         self.columns_make_way().await?;
         self.read_it_comfortably().await?;
+        self.sources_by_keyboard(&atlas).await?;
+        self.told_again_behind_the_exact_text(&courier).await?;
+        self.claims_at_the_side(&courier).await?;
+        courier.answer(crate::reader::atlas_article);
 
         self.written_as(Format::Markdown, "the plain walkthrough").await?;
         self.sections_in_turn().await?;
@@ -303,6 +326,90 @@ impl Replay<'_> {
         same("Words chosen in a cutout", &self.copied_by("words of a cutout", "cmd-c").await?, &"The rule".to_owned())?;
         self.key("escape")?;
         self.until("the selection cleared", |tab| diff_select::current(&tab.ui).is_none() && tab.ui.reader.open()).await
+    }
+
+    async fn sources_by_keyboard(&mut self, atlas: &Atlas) -> Result<()> {
+        self.key("home")?;
+        self.landed("the top before the keys").await?;
+        let before = self.written_there()?;
+        self.key("n")?;
+        self.landed("the first source by key").await?;
+        self.key("enter")?;
+        self.landed("a source opened by key").await?;
+        let opened = self.written_there()?;
+        same("What Return opens", &(opened.len() > before.len(), opened.iter().any(|text| text.contains("any of them is. Every fifth line now carries its height."))), &(true, true))?;
+        self.key("n")?;
+        self.landed("the way to the source by key").await?;
+        self.key("enter")?;
+        self.landed("the source by key").await?;
+        same("What Return follows", &(self.telling()?, self.there()?.at), &(false, Some(At::Commit(atlas.labels.clone()))))?;
+        self.key("escape")?;
+        self.landed("the walkthrough after a source by key").await?;
+        self.key("shift-n")?;
+        self.landed("the source before by key").await?;
+        self.key("enter")?;
+        self.landed("a source closed by key").await?;
+        same("The walkthrough after its sources by key", &(self.telling()?, self.written_there()?), &(true, before))
+    }
+
+    async fn told_again_behind_the_exact_text(&mut self, courier: &Arc<Rehearsal>) -> Result<()> {
+        let articles: [(fn(&Request) -> String, &str); 2] = [(short, "A shorter story"), (crate::reader::atlas_article, "read the guide itself")];
+        for (article, said) in articles {
+            courier.answer(article);
+            self.ask(Step::Open)?;
+            self.previewed("the preview of another telling").await?;
+            courier.hold(true);
+            self.ask(Step::Generate)?;
+            self.ask(Step::Exact(true))?;
+            self.until("the exact text while an answer is written", |tab| tab.ui.reader.preview().is_some_and(|preview| preview.exact().is_some() && preview.sending() == Sending::Going)).await?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            courier.hold(false);
+            self.until("an answer behind the exact text", |tab| tab.ui.reader.telling() && !tab.ui.reader.proposing()).await?;
+            self.landed("an answer behind the exact text").await?;
+            self.key("end")?;
+            self.landed("the end of another telling").await?;
+            let unit = self.unit(said)?;
+            let seen = self.tab.read_with(self.cx, |tab, _| crate::reader::in_view(&tab.ui, unit, 0))?;
+            same(&format!("The end of the telling that says {said:?}"), &seen, &true)?;
+        }
+        Ok(())
+    }
+
+    async fn claims_at_the_side(&mut self, courier: &Arc<Rehearsal>) -> Result<()> {
+        courier.answer(side_by_side);
+        self.written_as(Format::Html, "the walkthrough with much at its side").await?;
+        self.source_and_back("The right column ends with a claim", Some(500.)).await?;
+        self.resized(700., 760., "the walkthrough with a wide table").await?;
+        self.source_and_back("The last cell has a source", None).await?;
+        self.resized(1180., 760., "the walkthrough in a wide window again").await
+    }
+
+    async fn source_and_back(&mut self, claim: &str, narrower: Option<f32>) -> Result<()> {
+        let unit = self.in_sight(claim).await?;
+        let before = self.point(unit, 0)?;
+        let cite = self.link_in(unit, "[")?;
+        self.read_action(Read::Follow(cite.clone()))?;
+        self.landed("a source at the side").await?;
+        let unit = self.unit(claim)?;
+        same(&format!("Where {claim:?} is once its source is open"), &self.point(unit, 0)?, &before)?;
+        let offered = self.unit("Read the file")?;
+        let source = self.link_in(offered, "Read the file")?;
+        self.read_action(Read::Follow(source))?;
+        self.landed("the file of a claim at the side").await?;
+        same("What is read for a claim at the side", &self.telling()?, &false)?;
+        if let Some(width) = narrower {
+            self.resized(width, 760., "a narrower window away from the walkthrough").await?;
+        }
+        self.key("escape")?;
+        self.landed("a claim at the side after Escape").await?;
+        let unit = self.unit(claim)?;
+        let seen = self.tab.read_with(self.cx, |tab, _| crate::reader::in_view(&tab.ui, unit, 0))?;
+        same(&format!("{claim:?} in view after Escape"), &(self.telling()?, seen), &(true, true))?;
+        if narrower.is_none() {
+            same(&format!("Where {claim:?} is after Escape"), &self.point(unit, 0)?, &before)?;
+        }
+        self.read_action(Read::Follow(cite))?;
+        self.landed("a closed source at the side").await
     }
 
     async fn lines_far_down(&mut self, atlas: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {

@@ -276,6 +276,10 @@ impl State {
         self.open.as_ref()?.section()
     }
 
+    pub(crate) fn cited(&self) -> Option<(Side, RangeInclusive<u32>)> {
+        self.open.as_ref()?.cited().map(|cited| (cited.side, cited.lines.clone()))
+    }
+
     pub(crate) fn outdated(&self) -> bool {
         self.open.as_ref().is_some_and(Open::outdated)
     }
