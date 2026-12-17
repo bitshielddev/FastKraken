@@ -223,11 +223,7 @@ impl Requests {
             Err(_) => return Err(unknown()),
         };
         private_file(&lock)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(busy()),
-            Err(std::fs::TryLockError::Error(_)) => return Err(unknown()),
-        }
+        let _held = Held::take(lock)?;
         // Creation of the private lock marks this grant as initialized. If a
         // previously used journal disappears, do not rerun any unseen intent.
         let mut records = read(dir, &name, created)?;
@@ -280,6 +276,24 @@ impl Requests {
             *keep = true;
         }
         result
+    }
+}
+
+struct Held(File);
+
+impl Held {
+    fn take(file: File) -> Result<Self> {
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy()),
+            Err(std::fs::TryLockError::Error(_)) => Err(unknown()),
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -380,6 +394,18 @@ mod tests {
             ),
             Ok(json!({"other":true}))
         );
+    }
+
+    #[test]
+    fn a_released_lock_is_free_even_while_a_starting_process_shares_its_file() {
+        let dir = private_dir();
+        let path = dir.path().join("guard");
+        let held = Held::take(File::create(&path).unwrap()).unwrap();
+        let shared = held.0.try_clone().unwrap();
+        assert_eq!(Held::take(File::open(&path).unwrap()).err().unwrap().code, "busy");
+        drop(held);
+        assert!(Held::take(File::open(&path).unwrap()).is_ok());
+        drop(shared);
     }
 
     #[test]
