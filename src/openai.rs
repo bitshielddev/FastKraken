@@ -104,6 +104,7 @@ pub(crate) struct Ask {
     users: usize,
     signed_in: bool,
     remove: bool,
+    host: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +130,7 @@ pub(crate) struct State {
     home: Option<PathBuf>,
     pub(crate) name: Entity<CommitInput>,
     pub(crate) key: Entity<CommitInput>,
+    pub(crate) endpoint: Entity<CommitInput>,
     attempt: Option<Attempt>,
     ticket: u64,
     told: Option<String>,
@@ -145,8 +147,10 @@ impl State {
     pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
         let name = cx.new(|cx| CommitInput::with_placeholder(cx, "Work"));
         let key = cx.new(|cx| CommitInput::secret(cx, "sk-…"));
-        cx.observe(&name, |_, _, cx| cx.notify()).detach();
-        cx.observe(&key, |_, _, cx| cx.notify()).detach();
+        let endpoint = cx.new(|cx| CommitInput::with_placeholder(cx, wire::API));
+        for field in [&name, &key, &endpoint] {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
         let heard = cx.observe_global::<Shared>(|tab, cx| {
             attach(tab, cx);
             let rows = shared(cx).map_or(0, |office| office.connections().len());
@@ -161,6 +165,7 @@ impl State {
             home: None,
             name,
             key,
+            endpoint,
             attempt: None,
             ticket: 0,
             told: None,
@@ -200,7 +205,7 @@ impl State {
     fn turn(&mut self, page: Page, cx: &mut Context<Tab>) {
         self.ticket += 1;
         (self.page, self.attempt, self.told) = (page, None, None);
-        for field in [&self.name, &self.key] {
+        for field in [&self.name, &self.key, &self.endpoint] {
             field.update(cx, |field, cx| field.clear(cx));
         }
     }
@@ -208,7 +213,7 @@ impl State {
 
 pub(crate) fn field_focused(ui: &Ui, window: &Window, cx: &App) -> bool {
     let shown = matches!(ui.openai.page, Page::Key { .. });
-    !shown && [&ui.openai.name, &ui.openai.key].iter().any(|field| field.focus_handle(cx).is_focused(window))
+    !shown && [&ui.openai.name, &ui.openai.key, &ui.openai.endpoint].iter().any(|field| field.focus_handle(cx).is_focused(window))
 }
 
 pub(crate) fn attach(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -310,7 +315,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         }
         Action::SetUpKey(replaced) => {
-            let name = replaced.as_ref().and_then(|id| office.find(id)).map(|connection| connection.name);
+            let before = replaced.as_ref().and_then(|id| office.find(id));
+            let (name, endpoint) = (before.as_ref().map(|connection| connection.name.clone()), before.and_then(|connection| connection.endpoint));
             if !tab.ui.openai.open() {
                 tab.ui.openai.directory = None;
             }
@@ -318,6 +324,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let field = if name.is_some() { &tab.ui.openai.key } else { &tab.ui.openai.name };
             window.focus(&field.focus_handle(cx));
             tab.ui.openai.name.update(cx, |field, cx| field.set_text(&name.unwrap_or_default(), cx));
+            tab.ui.openai.endpoint.update(cx, |field, cx| field.set_text(&endpoint.unwrap_or_default(), cx));
         }
         Action::SaveKey => save_key(tab, office, cx),
         Action::Check(id) => check(tab, office, id, cx),
@@ -439,6 +446,7 @@ fn doubled(connection: &Connection, twin: &Connection) -> Notice {
 fn save_key(tab: &mut Tab, office: Arc<Office>, cx: &mut Context<Tab>) {
     let typed = tab.ui.openai.key.read(cx).text().trim().to_owned();
     let name = tab.ui.openai.name.read(cx).text().trim().to_owned();
+    let endpoint = wire::endpoint(tab.ui.openai.endpoint.read(cx).text());
     let Page::Key { replaced, saving, told } = &mut tab.ui.openai.page else { return };
     if *saving {
         return;
@@ -447,12 +455,20 @@ fn save_key(tab: &mut Tab, office: Arc<Office>, cx: &mut Context<Tab>) {
         *told = Some(Trouble::new(Kind::KeyRefused, problem, ""));
         return;
     }
+    let endpoint = match endpoint {
+        Ok(endpoint) => endpoint,
+        Err(problem) => {
+            *told = Some(Trouble::new(Kind::Unsafe, problem, ""));
+            return;
+        }
+    };
+    let reached = endpoint.clone();
     (*saving, *told) = (true, None);
     let (ticket, replaced, new) = (tab.ui.openai.ticket, replaced.clone(), replaced.is_none());
     let asked = office.clone();
     Tab::work(
         cx,
-        move || (asked.try_key(&typed), typed),
+        move || (asked.try_key(&typed, reached.as_deref()), typed),
         move |tab, (tried, typed), cx| {
             if tab.ui.openai.ticket != ticket {
                 return;
@@ -464,7 +480,7 @@ fn save_key(tab: &mut Tab, office: Arc<Office>, cx: &mut Context<Tab>) {
             let keeping = office.clone();
             Tab::work(
                 cx,
-                move || keeping.keep_key(replaced.as_deref(), &name, &typed),
+                move || keeping.keep_key(replaced.as_deref(), &name, &typed, endpoint.as_deref()),
                 move |tab, kept, cx| {
                     altered(cx);
                     if tab.ui.openai.ticket != ticket {
@@ -505,9 +521,10 @@ fn check(tab: &mut Tab, office: Arc<Office>, id: String, cx: &mut Context<Tab>) 
             tab.ui.openai.busy.remove(&id);
             let notice = match checked {
                 Ok((count, connection)) => {
+                    let service = connection.as_ref().map_or_else(|| "OpenAI".to_owned(), Connection::service);
                     let title = connection.map_or_else(|| "The connection works".to_owned(), |connection| format!("{} works", connection.title()));
                     let models = if count == 1 { "1 model".to_owned() } else { format!("{count} models") };
-                    Notice::new(Tone::Success, title, format!("OpenAI offers it {models}. Nothing from your repositories was sent."))
+                    Notice::new(Tone::Success, title, format!("{service} offers it {models}. Nothing from your repositories was sent."))
                 }
                 Err(trouble) => troubled("The connection could not be used", &trouble),
             };
@@ -527,7 +544,7 @@ fn ask(tab: &mut Tab, office: &Office, id: String, remove: bool, cx: &mut Contex
     let Some(connection) = office.find(&id) else { return };
     let users = office.users(&id).len();
     let signed_in = matches!(connection.health, Health::Ready | Health::NoPlan | Health::Barred | Health::Leaving);
-    let asked = Ask { id, title: connection.title(), means: connection.means, users, signed_in, remove };
+    let asked = Ask { id, title: connection.title(), means: connection.means, users, signed_in, remove, host: connection.host() };
     prompt::ask(&mut tab.ui, prompt::Kind::OpenAi(asked), cx);
 }
 
@@ -549,7 +566,10 @@ pub(crate) fn describe(ask: &Ask) -> Spec {
             Spec::new(format!("Remove {title}?"), "Remove").line(first).line(used).danger()
         }
         (Means::Key, _) => Spec::new(format!("Remove the API key {title}?"), "Remove")
-            .line(format!("FastKraken deletes it from {kept}. The key itself still works. To turn it off, delete it at platform.openai.com."))
+            .line(match &ask.host {
+                Some(host) => format!("FastKraken deletes it from {kept}. The key itself still works. To turn it off, ask whoever runs {host}."),
+                None => format!("FastKraken deletes it from {kept}. The key itself still works. To turn it off, delete it at platform.openai.com."),
+            })
             .line(used)
             .danger(),
     }

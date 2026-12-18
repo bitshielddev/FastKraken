@@ -120,7 +120,7 @@ pub(super) fn facts(proposal: &Proposal, material: &Material) -> Vec<(&'static s
     }));
     facts.extend(account.map(|account| ("Paid by", vec![account.charge.clone()])));
     facts.push(("Left out", vec![leaves(proposal, material), NEVER.to_owned()]));
-    facts.extend(account.map(|account| ("Settings", vec![if account.means == Means::Key { CAPPED } else { SETTINGS }.to_owned()])));
+    facts.extend(account.map(|account| ("Settings", vec![settings(account)])));
     if !material.notes.is_empty() {
         facts.push(("Note", material.notes.clone()));
     }
@@ -173,6 +173,14 @@ pub(super) fn standing(proposal: &Proposal, limits: &Limits) -> String {
             }
         }
         _ => String::new(),
+    }
+}
+
+fn settings(account: &Account) -> String {
+    match (account.means, account.service.as_str()) {
+        (Means::Key, "OpenAI") => CAPPED.to_owned(),
+        (Means::Key, service) => format!("With it go the model's name and three settings: {service} is asked to send the answer as it is written, not to store it for later retrieval, and to stop at a set length."),
+        _ => SETTINGS.to_owned(),
     }
 }
 

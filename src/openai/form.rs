@@ -4,6 +4,7 @@ use super::{
     office::{Choice, Connection, Health, key_problem, store},
     shared,
     trouble::Kind,
+    wire::{endpoint, named},
 };
 use crate::{
     kit,
@@ -23,6 +24,11 @@ const AROUND: f32 = 403.;
 const NOTE: f32 = 64.;
 const USES: &str = "When you generate a walkthrough, it uses your ChatGPT plan, or your ChatGPT credits if you allow that. In ChatGPT you can see what is used, set a limit for FastKraken and choose whether it may use credits.";
 const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough: what is ticked there, the names of the compared branches, and a few counts and notes. The exact text can be read first.";
+const ELSEWHERE: &str = "Optional. Fill it in only if your organization reaches OpenAI's models through another service. That service then gets the key and the text of each walkthrough.";
+
+fn not_yet(who: &str) -> String {
+    NOT_YET.replace("to OpenAI only", &format!("to {who} only"))
+}
 
 fn act(action: Action) -> view::Action {
     view::Action::OpenAi(action)
@@ -66,10 +72,11 @@ pub(super) fn folder(directory: &Path) -> String {
     named.file_name().map_or_else(|| named.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
-fn pays(means: Means) -> &'static str {
-    match means {
-        Means::Plan => "Uses this account's ChatGPT plan, or its credits if allowed in ChatGPT",
-        Means::Key => "Billed to the OpenAI organization that owns the key",
+fn pays(connection: &Connection) -> String {
+    match (connection.means, connection.host()) {
+        (Means::Plan, _) => "Uses this account's ChatGPT plan, or its credits if allowed in ChatGPT".to_owned(),
+        (Means::Key, None) => "Billed to the OpenAI organization that owns the key".to_owned(),
+        (Means::Key, Some(host)) => format!("Sent through {host}, and billed to the account that owns the key there"),
     }
 }
 
@@ -126,7 +133,7 @@ fn saved_rows<T: Desk>(connections: &[Connection], choice: &Choice, state: &Stat
     let rows = connections.iter().enumerate().map(|(index, connection)| {
         let chosen = matches!(choice, Choice::One(current) if current.id == connection.id);
         let usable = connection.health == Health::Ready;
-        let about = connection.lacking().unwrap_or_else(|| pays(connection.means).to_owned());
+        let about = connection.lacking().unwrap_or_else(|| pays(connection));
         let choose = (usable && !chosen).then(|| Action::Choose(Some(connection.id.clone())));
         let stop = |control: gpui::Stateful<Div>, beside: usize| control.when_some(state.stops.get(index), |control, stops| control.track_focus(&stops[beside]));
         let waits = choose.is_some();
@@ -359,7 +366,18 @@ fn failed<T: Desk>(trouble: &Trouble, again: &Who, cx: &Context<T>) -> Div {
 
 fn entering<T: Desk>(state: &State, saving: bool, told: Option<&Trouble>, replaced: Option<&str>, cx: &mut Context<T>) -> Div {
     let typed = !state.key.read(cx).text().trim().is_empty();
-    let ready = key_problem(state.key.read(cx).text()).is_none();
+    let reached = endpoint(state.endpoint.read(cx).text());
+    let ready = key_problem(state.key.read(cx).text()).is_none() && reached.is_ok();
+    let host = reached.as_ref().ok().cloned().flatten().map(|base| named(&base));
+    let (intro, who) = match &host {
+        Some(host) => (format!("Paste a key that {host} accepts. The account that owns it there is billed for every token, separately from any ChatGPT plan."), host.clone()),
+        None => ("Make a key at platform.openai.com and paste it here. OpenAI bills the organization that owns it for every token, separately from any ChatGPT plan.".to_owned(), "OpenAI".to_owned()),
+    };
+    let through = match (&reached, &host) {
+        (Err(problem), _) => (*problem).to_owned(),
+        (Ok(_), Some(host)) => format!("The key and each walkthrough go to {host} instead of OpenAI."),
+        (Ok(_), None) => ELSEWHERE.to_owned(),
+    };
     let submit = cx.listener(|app: &mut T, event: &KeyDownEvent, window: &mut Window, cx| {
         if event.keystroke.key == "enter" && event.keystroke.modifiers == Default::default() {
             app.dispatch(act(Action::SaveKey), window, cx);
@@ -369,7 +387,7 @@ fn entering<T: Desk>(state: &State, saving: bool, told: Option<&Trouble>, replac
     let odd = (typed && !ready).then(|| key_problem(state.key.read(cx).text()).unwrap_or_default().into());
     let title = if replaced.is_some() { "Replace the API key" } else { "Set up API key" };
     kit::dialog(title, WIDTH)
-        .child(words("Make a key at platform.openai.com and paste it here. OpenAI bills the organization that owns it for every token, separately from any ChatGPT plan."))
+        .child(words(intro))
         .child(
             div()
                 .on_key_down(submit)
@@ -377,10 +395,11 @@ fn entering<T: Desk>(state: &State, saving: bool, told: Option<&Trouble>, replac
                 .flex_col()
                 .gap_3()
                 .child(kit::field("Name", state.name.clone(), Some("Only to tell your keys apart.".into())))
-                .child(kit::field("API key", state.key.clone(), odd)),
+                .child(kit::field("API key", state.key.clone(), odd))
+                .child(kit::field("Endpoint", state.endpoint.clone(), Some(through.into()))),
         )
         .children(told.map(|told| alert(told.text())))
-        .child(kit::muted(format!("The key is kept in {} {}. FastKraken checks it by asking OpenAI for its list of models. {NOT_YET}", store(), here())).line_height(px(17.)))
+        .child(kit::muted(format!("The key is kept in {} {}. FastKraken checks it by asking {who} for its list of models. {}", store(), here(), not_yet(&who))).line_height(px(17.)))
         .child(
             foot()
                 .when(saving, |d| d.child(kit::spinner("openai-saving")).child(kit::muted("Checking the key…")).child(kit::grow()))
@@ -417,7 +436,7 @@ fn used(count: usize) -> String {
 fn managed<T: Desk>(index: usize, connection: &Connection, users: usize, busy: bool, cx: &Context<T>) -> Div {
     let about = match connection.lacking() {
         Some(lacking) => format!("{lacking} {}.", used(users)),
-        None => format!("{}. {}.", pays(connection.means), used(users)),
+        None => format!("{}. {}.", pays(connection), used(users)),
     };
     let id = || connection.id.clone();
     let mut controls = div().flex().items_center().gap_2().when(busy, |d| d.child(kit::spinner(("openai-managed-busy", index))));
@@ -446,7 +465,7 @@ fn managed<T: Desk>(index: usize, connection: &Connection, users: usize, busy: b
 fn chosen_here(cx: &App, directory: &Path) -> (String, String) {
     match super::uses(cx, directory) {
         Choice::One(connection) if connection.health == Health::Ready => {
-            (account(&connection, None).shown(), format!("{}.", pays(connection.means)))
+            (account(&connection, None).shown(), format!("{}.", pays(&connection)))
         }
         choice => ("No connection".to_owned(), lacking(&choice).unwrap_or_default()),
     }

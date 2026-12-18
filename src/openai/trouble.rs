@@ -51,10 +51,14 @@ impl Trouble {
         self
     }
 
-    pub(super) fn traced(mut self, request: Option<&str>) -> Self {
+    pub(super) fn traced(self, request: Option<&str>) -> Self {
+        self.traced_at(None, request)
+    }
+
+    pub(super) fn traced_at(mut self, own: Option<&str>, request: Option<&str>) -> Self {
         let request = request.and_then(code).filter(|request| self.kind != Kind::Cancelled && !self.text().contains(request));
         if let Some(request) = request {
-            let parts = [self.answer.take(), Some(traced(&request))];
+            let parts = [self.answer.take(), Some(traced(own, &request))];
             self.answer = Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" "));
         }
         self
@@ -66,8 +70,11 @@ impl Trouble {
     }
 }
 
-pub(super) fn traced(request: &str) -> String {
-    format!("OpenAI's ID for the request is {request}.")
+pub(super) fn traced(own: Option<&str>, request: &str) -> String {
+    match own {
+        Some(own) => format!("{own} gave the request the ID {request}."),
+        None => format!("OpenAI's ID for the request is {request}."),
+    }
 }
 
 pub(super) fn stored(error: String) -> Trouble {
@@ -166,6 +173,7 @@ pub(crate) struct Said {
     pub(crate) message: Option<String>,
     pub(crate) param: Option<String>,
     pub(crate) request: Option<String>,
+    pub(crate) who: Option<String>,
 }
 
 impl Said {
@@ -179,11 +187,22 @@ impl Said {
             message: told.iter().find_map(|value| value.as_str()).map(|text| clean(text, secrets)).filter(|text| !text.is_empty()),
             param: [&error["param"], &body["param"]].iter().find_map(|value| code(value.as_str()?)),
             request: request.as_deref().and_then(code),
+            who: None,
         }
     }
 
+    pub(super) fn by(mut self, own: Option<&str>) -> Self {
+        self.who = own.map(str::to_owned);
+        self
+    }
+
+    pub(super) fn own(&self) -> Option<&str> {
+        self.who.as_deref()
+    }
+
     pub(crate) fn text(&self) -> String {
-        let mut text = if self.status == 0 { "OpenAI stopped".to_owned() } else { format!("OpenAI answered {}", self.status) };
+        let who = self.who.as_deref().unwrap_or("OpenAI");
+        let mut text = if self.status == 0 { format!("{who} stopped") } else { format!("{who} answered {}", self.status) };
         match (&self.code, &self.message) {
             (Some(code), Some(message)) => text.push_str(&format!(", {code}: “{message}”")),
             (Some(code), None) => text.push_str(&format!(", {code}")),

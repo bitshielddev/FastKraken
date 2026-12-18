@@ -5,7 +5,11 @@ use super::{
 pub(crate) use crate::reader::Model;
 use crate::reader::Means;
 use serde_json::{Value, json};
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 use ureq::{
     Agent, Body,
     config::ConfigBuilder,
@@ -16,7 +20,7 @@ use ureq::{
 use url::Url;
 
 pub(super) const SIGN_IN: &str = "https://auth.openai.com";
-pub(super) const API: &str = "https://api.openai.com";
+pub(super) const API: &str = "https://api.openai.com/v1";
 pub(super) const ISSUER: &str = "https://auth.openai.com";
 pub(super) const RESOURCE: &str = "https://api.openai.com/v1";
 pub(crate) const FIRST_CLIENT: &str = "dynamic_agent_client";
@@ -25,7 +29,12 @@ pub(super) const AUTHORIZE: &str = "/api/accounts/authorize";
 pub(super) const TOKEN: &str = "/api/accounts/oauth/token";
 pub(super) const KEYS: &str = "/.well-known/jwks.json";
 pub(super) const DISCOVERY: &str = "/.well-known/openid-configuration";
-pub(super) const MODELS: &str = "/v1/models";
+pub(super) const MODELS: &str = "/models";
+const NAME: &str = "OpenAI";
+const ENDPOINT: usize = 300;
+const TAILS: [&str; 3] = ["/chat/completions", "/responses", "/models"];
+const UNREAD: &str = "This does not look like an endpoint. Paste its whole address, such as https://example.com/v1.";
+const PLAIN: &str = "Use an endpoint that starts with https://, so that the key and the changes travel safely.";
 const CONNECT: Duration = Duration::from_secs(10);
 const OVERALL: Duration = Duration::from_secs(30);
 const PAUSES: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
@@ -74,15 +83,16 @@ struct Reply {
     status: u16,
     body: Value,
     request: Option<String>,
+    own: Option<String>,
 }
 
 impl Reply {
     fn said(&self, secrets: &[&str]) -> Said {
-        Said::read(self.status, &self.body, self.request.clone(), secrets)
+        Said::read(self.status, &self.body, self.request.clone(), secrets).by(self.own.as_deref())
     }
 
     fn traced(&self, trouble: Trouble) -> Trouble {
-        trouble.traced(self.request.as_deref())
+        trouble.traced_at(self.own.as_deref(), self.request.as_deref())
     }
 }
 
@@ -91,11 +101,53 @@ pub(super) enum Renewed {
     Over(Said),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Responses,
+    Chat,
+}
+
 #[derive(Clone)]
 pub(crate) struct Service {
     http: Agent,
     sign_in: String,
     pub(super) api: String,
+    pub(super) own: Option<String>,
+    routes: Arc<Mutex<BTreeMap<String, Route>>>,
+}
+
+pub(crate) fn endpoint(typed: &str) -> Result<Option<String>, &'static str> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Ok(None);
+    }
+    if typed.chars().any(char::is_whitespace) || typed.len() > ENDPOINT {
+        return Err(UNREAD);
+    }
+    let full = if typed.contains("://") { typed.to_owned() } else { format!("https://{typed}") };
+    let url = Url::parse(&full).map_err(|_| UNREAD)?;
+    let near = url.host_str() == Some("127.0.0.1") && (cfg!(test) || crate::acceptance::replaying());
+    if url.scheme() != "https" && !(url.scheme() == "http" && near) {
+        return Err(PLAIN);
+    }
+    if url.host_str().is_none_or(str::is_empty) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err(UNREAD);
+    }
+    let mut base = url.as_str().trim_end_matches('/').to_owned();
+    if let Some(cut) = TAILS.iter().find_map(|tail| base.strip_suffix(tail)) {
+        base = cut.to_owned();
+    }
+    Ok((base != API).then_some(base))
+}
+
+pub(crate) fn named(base: &str) -> String {
+    let url = Url::parse(base).ok();
+    let host = url.as_ref().and_then(|url| Some((url.host_str()?.to_owned(), url.port())));
+    match host {
+        Some((host, Some(port))) => format!("{host}:{port}"),
+        Some((host, None)) => host,
+        None => base.to_owned(),
+    }
 }
 
 pub(super) fn safe(loopback: bool) -> ConfigBuilder<AgentScope> {
@@ -115,15 +167,39 @@ fn agent(loopback: bool) -> Agent {
 impl Service {
     pub(crate) fn current() -> Self {
         match REPLAYED.get().filter(|_| crate::acceptance::replaying()) {
-            Some(origin) => Self { http: agent(true), sign_in: origin.clone(), api: origin.clone() },
-            None => Self { http: agent(false), sign_in: SIGN_IN.into(), api: API.into() },
+            Some(origin) => Self::at(agent(true), origin.clone()),
+            None => Self { http: agent(false), sign_in: SIGN_IN.into(), api: API.into(), own: None, routes: Arc::default() },
         }
+    }
+
+    fn at(http: Agent, origin: String) -> Self {
+        Self { http, api: format!("{origin}/v1"), sign_in: origin, own: None, routes: Arc::default() }
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(base: &str) -> Self {
-        let origin = loopback(base).expect("a loopback address");
-        Self { http: agent(true), sign_in: origin.clone(), api: origin }
+        Self::at(agent(true), loopback(base).expect("a loopback address"))
+    }
+
+    pub(super) fn through(&self, endpoint: Option<&str>) -> Result<Self, Trouble> {
+        let Some(endpoint) = endpoint else { return Ok(Self { own: None, ..self.clone() }) };
+        match self::endpoint(endpoint) {
+            Ok(Some(base)) if base == endpoint => Ok(Self { own: Some(named(&base)), api: base, ..self.clone() }),
+            _ => Err(Trouble::new(Kind::Unsafe, "The endpoint saved for this API key cannot be used, so nothing was sent.", "Choose Replace key in Preferences, under OpenAI, and give the endpoint again.")),
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        self.own.as_deref().unwrap_or(NAME)
+    }
+
+    pub(super) fn route(&self) -> Option<Route> {
+        self.own.as_ref()?;
+        self.routes.lock().unwrap_or_else(|held| held.into_inner()).get(&self.api).copied()
+    }
+
+    pub(super) fn found(&self, route: Route) {
+        self.routes.lock().unwrap_or_else(|held| held.into_inner()).insert(self.api.clone(), route);
     }
 
     pub(super) fn local(&self) -> bool {
@@ -170,7 +246,9 @@ impl Service {
     }
 
     fn read(&self, raw: Result<Response<Body>, ureq::Error>, place: &str) -> Result<Reply, Trouble> {
-        let lost = |why: String| Trouble::new(Kind::Unreachable, format!("FastKraken could not reach OpenAI at {}. {why}", host(place)), "Check your internet connection, then try again.");
+        let whom = self.own.clone().unwrap_or_else(|| format!("OpenAI at {}", host(place)));
+        let next = if self.own.is_some() { "Check your internet connection and the endpoint, then try again." } else { "Check your internet connection, then try again." };
+        let lost = |why: String| Trouble::new(Kind::Unreachable, format!("FastKraken could not reach {whom}. {why}"), next);
         let mut response = raw.map_err(|error| lost(reason(&error)))?;
         let status = response.status().as_u16();
         let request = response.headers().get("x-request-id").and_then(|id| id.to_str().ok()).map(str::to_owned);
@@ -181,15 +259,26 @@ impl Service {
             Err(_) if bytes.is_empty() => Value::Null,
             Err(_) if !(200..300).contains(&status) => json!({"detail": format!("a page ({kind}) instead of data")}),
             Err(_) => {
-                return Err(Trouble::new(Kind::Refused, format!("OpenAI answered {status} at {}, but not with the data FastKraken expects.", host(place)), LATER).traced(request.as_deref()));
+                let what = match &self.own {
+                    Some(own) => format!("{own} answered {status}, but not with the data FastKraken expects."),
+                    None => format!("OpenAI answered {status} at {}, but not with the data FastKraken expects.", host(place)),
+                };
+                return Err(Trouble::new(Kind::Refused, what, LATER).traced_at(self.own.as_deref(), request.as_deref()));
             }
         };
-        Ok(Reply { status, body, request })
+        Ok(Reply { status, body, request, own: self.own.clone() })
     }
 
     fn form(&self, place: &str, fields: &[(&str, &str)]) -> Result<Reply, Trouble> {
         self.allowed()?;
         self.read(self.http.post(place).header("Accept", "application/json").send_form(fields.iter().copied()), place)
+    }
+
+    pub(super) fn probe(&self, place: &str, bearer: &str) -> Result<(u16, Said), Trouble> {
+        self.allowed()?;
+        let request = self.http.post(place).header("Authorization", format!("Bearer {bearer}")).header("Content-Type", "application/json").header("Accept", "application/json");
+        let reply = self.read(request.send("{}"), place)?;
+        Ok((reply.status, reply.said(&[bearer])))
     }
 
     fn get(&self, place: &str, bearer: Option<&str>) -> Result<Reply, Trouble> {
@@ -300,7 +389,8 @@ impl Service {
             Means::Key => ("data", "id", "id"),
         };
         let listed = reply.body[list].as_array().ok_or_else(|| {
-            Trouble::new(Kind::Refused, "OpenAI's list of models was not in the form FastKraken expects.", LATER).answered(held(&reply.body)).traced(reply.request.as_deref())
+            let what = format!("{}'s list of models was not in the form FastKraken expects.", self.name());
+            reply.traced(Trouble::new(Kind::Refused, what, LATER).answered(held(&reply.body)))
         })?;
         let shown = listed.iter().filter(|model| means == Means::Key || model["visibility"] == "list");
         let word = |value: &Value| value.as_str().map(|text| clean(text, &[])).filter(|text| !text.is_empty());
@@ -347,6 +437,9 @@ fn refused(said: &Said, what: &str, next: &str) -> Trouble {
 }
 
 pub(crate) fn denied(means: Means, said: &Said) -> Trouble {
+    if let (Means::Key, Some(own)) = (means, said.own()) {
+        return denied_elsewhere(own, said);
+    }
     let (kind, what, next) = match (means, said.status) {
         (Means::Plan, _) if said.coded(&["subscription_sharing_user_not_eligible"]) => {
             (Kind::NotEligible, "OpenAI says that this ChatGPT account cannot use its plan in other apps.", "Signing in again will not change that. Use another ChatGPT account, or an OpenAI API key.")
@@ -369,6 +462,22 @@ pub(crate) fn denied(means: Means, said: &Said) -> Trouble {
         (_, 429) => (Kind::Busy, "OpenAI is limiting requests for now.", "Wait a while, then try again."),
         (_, 500..) => (Kind::Busy, "OpenAI could not answer just now.", "Nothing is lost here. Try again in a while."),
         _ => (Kind::Refused, "OpenAI did not give its list of models.", LATER),
+    };
+    Trouble::new(kind, what, next).answered(said.text())
+}
+
+fn denied_elsewhere(own: &str, said: &Said) -> Trouble {
+    let (kind, what, next) = match said.status {
+        401 if said.coded(&["invalid_api_key"]) => (Kind::KeyRefused, format!("{own} did not accept this API key."), format!("Copy the key again, or ask whoever runs {own} for a new one.")),
+        401 | 403 => (
+            Kind::Refused,
+            format!("{own} did not let this key list its models. A key with few permissions can still be a good one."),
+            format!("If a walkthrough fails later, ask whoever runs {own} what the key may do."),
+        ),
+        404 | 405 => (Kind::Refused, format!("{own} has no list of models at this endpoint."), "Check the endpoint. It is usually the address that ends in /v1.".to_owned()),
+        429 => (Kind::Busy, format!("{own} is limiting requests for now."), "Wait a while, then try again.".to_owned()),
+        500.. => (Kind::Busy, format!("{own} could not answer just now."), "Nothing is lost here. Try again in a while.".to_owned()),
+        _ => (Kind::Refused, format!("{own} did not give its list of models."), "Try again in a while. If it keeps happening, check the endpoint.".to_owned()),
     };
     Trouble::new(kind, what, next).answered(said.text())
 }

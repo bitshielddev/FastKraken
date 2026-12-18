@@ -90,6 +90,8 @@ pub(super) struct Writing<'a> {
     words: usize,
     apart: bool,
     begun: bool,
+    chat: bool,
+    reason: Option<String>,
     secrets: &'a [&'a str],
 }
 
@@ -105,7 +107,15 @@ fn spoken(output: &Value, kind: &str, field: &str) -> Vec<String> {
 
 impl<'a> Writing<'a> {
     pub(super) fn new(longest: usize, secrets: &'a [&'a str]) -> Self {
-        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, begun: false, secrets }
+        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, begun: false, chat: false, reason: None, secrets }
+    }
+
+    pub(super) fn chatting(self) -> Self {
+        Self { chat: true, ..self }
+    }
+
+    pub(super) fn closed(&mut self) -> Option<End> {
+        (self.chat && self.reason.is_some()).then(|| self.finished())
     }
 
     pub(super) fn words(&self) -> usize {
@@ -129,6 +139,9 @@ impl<'a> Writing<'a> {
     }
 
     pub(super) fn hear(&mut self, name: &str, data: &str) -> Option<End> {
+        if self.chat {
+            return self.chunk(data);
+        }
         if data.trim() == "[DONE]" {
             return None;
         }
@@ -161,6 +174,48 @@ impl<'a> Writing<'a> {
             _ => {}
         }
         None
+    }
+
+    fn chunk(&mut self, data: &str) -> Option<End> {
+        if data.trim() == "[DONE]" {
+            return Some(self.finished());
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else { return Some(End::Garbled) };
+        if !chunk["error"].is_null() {
+            return Some(self.failed(&chunk));
+        }
+        let Some(choices) = chunk["choices"].as_array() else { return Some(End::Garbled) };
+        self.begun = true;
+        for choice in choices.iter().filter(|choice| choice["index"].as_u64().unwrap_or(0) == 0) {
+            let delta = &choice["delta"];
+            if let Some(text) = delta["content"].as_str() {
+                self.parts.entry((0, 0)).or_default().push_str(text);
+                self.count(text);
+            }
+            if let Some(text) = delta["refusal"].as_str() {
+                self.declined.push_str(text);
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                self.reason = Some(reason.to_owned());
+            }
+        }
+        self.long().then_some(End::Long)
+    }
+
+    fn finished(&mut self) -> End {
+        match self.reason.as_deref() {
+            None | Some("stop") => {}
+            Some("length") => return End::Short("max_output_tokens".to_owned()),
+            Some(other) => return End::Short(other.to_owned()),
+        }
+        let text: String = std::mem::take(&mut self.parts).into_values().collect();
+        if text.len() > self.longest {
+            End::Long
+        } else if text.trim().is_empty() && !self.declined.trim().is_empty() {
+            End::Declined(std::mem::take(&mut self.declined))
+        } else {
+            End::Whole(text)
+        }
     }
 
     fn failed(&self, body: &Value) -> End {

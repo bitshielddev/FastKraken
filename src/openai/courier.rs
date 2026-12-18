@@ -41,16 +41,23 @@ pub(super) fn told(trouble: &Trouble) -> Told {
     Told { text: trouble.text(), help: help(trouble.kind), answer: None }
 }
 
+fn told_for(connection: &Connection, trouble: &Trouble) -> Told {
+    let told = told(trouble);
+    let elsewhere = connection.host().is_some() && matches!(told.help, Some(Help::Billing | Help::Limits));
+    if elsewhere { Told { help: None, ..told } } else { told }
+}
+
 fn ending(told: Told, refused: bool) -> Told {
     told.and(if refused { REFUSED } else { UNSENT })
 }
 
 pub(super) fn account(connection: &Connection, model: Option<Model>) -> Account {
-    let charge = match connection.means {
-        Means::Plan => PLAN_CHARGE,
-        Means::Key => KEY_CHARGE,
+    let charge = match (connection.means, connection.host()) {
+        (Means::Plan, _) => PLAN_CHARGE.to_owned(),
+        (Means::Key, None) => KEY_CHARGE.to_owned(),
+        (Means::Key, Some(host)) => format!("The account that owns this key at {host}, for every token sent and received. This is separate from any ChatGPT plan."),
     };
-    Account { id: connection.id.clone(), service: "OpenAI".to_owned(), name: connection.title(), means: connection.means, charge: charge.to_owned(), model }
+    Account { id: connection.id.clone(), service: connection.service(), name: connection.title(), means: connection.means, charge, model }
 }
 
 impl Connected {
@@ -94,7 +101,7 @@ impl Connected {
                 return Err(told(&cancelled()));
             }
             let asked = Asked { means: loan.means, bearer: loan.bearer(), model, instruction: &request.instruction, input: &request.input, longest: request.longest };
-            let trouble = match self.office.service.generate(&asked, &patience(), flight) {
+            let trouble = match loan.service.generate(&asked, &patience(), flight) {
                 Ok(text) => {
                     flight.whole();
                     return Ok(text);
@@ -110,7 +117,7 @@ impl Connected {
             if trouble.kind != Kind::Cancelled {
                 self.office.refused(&approved.id, trouble.kind);
             }
-            return Err(told(&trouble));
+            return Err(told_for(&loan.connection, &trouble));
         }
     }
 }
@@ -135,8 +142,8 @@ impl Courier for Connected {
     fn find_models(&self) -> Result<(), Told> {
         let Some(connection) = self.chosen() else { return Ok(()) };
         self.office.find_models(&connection.id).map_err(|trouble| {
-            let help = help(trouble.kind).unwrap_or(Help::Again);
-            Told::helped(format!("FastKraken asked OpenAI which models this connection offers. {}", trouble.text()), help)
+            let help = told_for(&connection, &trouble).help.unwrap_or(Help::Again);
+            Told::helped(format!("FastKraken asked {} which models this connection offers. {}", connection.service(), trouble.text()), help)
         })
     }
 

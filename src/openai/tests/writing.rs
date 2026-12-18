@@ -453,7 +453,7 @@ fn a_model_is_suggested_remembered_for_each_connection_and_asked_for_again_when_
     let reopened = line.desk.reopened();
     assert_eq!(reopened.find(&line.connection.id).unwrap().model.unwrap().slug, "gpt-api-small");
     assert_eq!(reopened.find(&other.id).unwrap().model, None);
-    line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
+    line.desk.office.keep_key(Some(&line.connection.id), "", KEY, None).unwrap();
     assert!(line.courier().offer().stale, "a new key may offer other models");
     assert_eq!(slug(&line).as_deref(), Some("gpt-api-small"), "the choice outlives a new key");
 
@@ -469,7 +469,7 @@ fn a_model_is_suggested_remembered_for_each_connection_and_asked_for_again_when_
 #[test]
 fn a_key_that_may_not_list_models_is_still_offered_some() {
     let line = Line::new(Means::Key);
-    line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
+    line.desk.office.keep_key(Some(&line.connection.id), "", KEY, None).unwrap();
     line.desk.fake.set(|stage| stage.models = Some((403, json!({"error": {"code": "missing_scope", "message": "No models here"}}))));
     line.courier().find_models().unwrap();
     let offer = line.courier().offer();
@@ -477,7 +477,7 @@ fn a_key_that_may_not_list_models_is_still_offered_some() {
     assert_eq!((offer.models[0].slug.as_str(), line.account().model.unwrap().slug.as_str()), ("gpt-6.2-sol", "gpt-6.2-sol"));
     assert_eq!(line.desk.office.find(&line.connection.id).unwrap().health, Health::Ready, "a list that is refused does not condemn the key");
     line.desk.fake.set(|stage| stage.models = Some((503, Value::Null)));
-    line.desk.office.keep_key(Some(&line.connection.id), "", KEY).unwrap();
+    line.desk.office.keep_key(Some(&line.connection.id), "", KEY, None).unwrap();
     let told = line.courier().find_models().unwrap_err();
     assert!(told.help == Some(Help::Again) && told.text.contains("which models"), "{}", told.text);
 }

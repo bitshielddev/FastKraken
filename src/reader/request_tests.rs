@@ -458,7 +458,7 @@ fn the_page_says_what_goes_where_who_pays_and_what_stays() {
             assert_eq!(facts[0].1.iter().any(|text| text.contains("commits you skipped are not")), picked);
             assert_eq!((facts[1].1.as_slice(), facts[3].1.as_slice()), ([account.shown()].as_slice(), [account.charge.clone()].as_slice()));
             assert_eq!((facts[4].1[0].as_str(), facts[2].1[0].as_str()), (leaves, "Rehearsal Large, suggested by FastKraken."));
-            assert!(facts[5].1[0].contains("does not store it"));
+            assert!(facts[5].1[0].contains("store it for later retrieval"), "{:?}", facts[5]);
             assert!(facts[4].1[1].contains("no authors, dates, commit IDs or uncommitted changes") && facts[4].1[1].contains("can still name people and commits"));
             let standing = proposal_page::standing(&proposal, &LIMITS);
             assert!(standing.starts_with("Sends ") && standing.ends_with(&format!("to {}, for Rehearsal Large.", account.shown())), "{standing}");

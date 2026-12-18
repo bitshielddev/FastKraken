@@ -1,3 +1,4 @@
+mod endpoint;
 mod writing;
 
 use super::{
@@ -602,22 +603,23 @@ fn a_second_workspace_of_the_same_person_is_a_connection_of_its_own() {
 
 #[test]
 fn every_fixed_address_and_code_is_the_one_openai_publishes() {
-    let fixed = [wire::SIGN_IN, wire::API, wire::ISSUER, wire::RESOURCE, wire::AUTHORIZE, wire::TOKEN, wire::KEYS, wire::DISCOVERY, wire::MODELS, wire::FIRST_CLIENT, super::SETTINGS, super::BILLING, super::LIMITS, super::generate::RESPONSES, SCOPE];
+    let fixed = [wire::SIGN_IN, wire::API, wire::ISSUER, wire::RESOURCE, wire::AUTHORIZE, wire::TOKEN, wire::KEYS, wire::DISCOVERY, wire::MODELS, wire::FIRST_CLIENT, super::SETTINGS, super::BILLING, super::LIMITS, super::generate::RESPONSES, super::generate::CHAT, SCOPE];
     let published = [
         "https://auth.openai.com",
-        "https://api.openai.com",
+        "https://api.openai.com/v1",
         "https://auth.openai.com",
         "https://api.openai.com/v1",
         "/api/accounts/authorize",
         "/api/accounts/oauth/token",
         "/.well-known/jwks.json",
         "/.well-known/openid-configuration",
-        "/v1/models",
+        "/models",
         "dynamic_agent_client",
         "https://chatgpt.com/settings/usage",
         "https://platform.openai.com/settings/organization/billing",
         "https://platform.openai.com/settings/organization/limits",
-        "/v1/responses",
+        "/responses",
+        "/chat/completions",
         "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
     ];
     assert_eq!(fixed, published);
@@ -738,14 +740,14 @@ fn an_approval_for_one_key_never_sends_another() {
     let send = |courier: &Connected, request| courier.send(request, &Flight::new()).unwrap_err().text;
     courier.find_models().unwrap();
     let request = request_for(&courier.account().unwrap());
-    desk.office.keep_key(Some(&work.id), "", OTHER_KEY).unwrap();
+    desk.office.keep_key(Some(&work.id), "", OTHER_KEY, None).unwrap();
     let told = send(&courier, &request);
     assert!(told.contains("changed") && told.contains("Nothing was sent."), "{told}");
     let elsewhere = desk.reopened();
     let courier = Connected { office: elsewhere.clone(), directory: atlas };
     desk.fake.set(|stage| stage.keys.insert(OTHER_KEY.to_owned()));
     courier.find_models().unwrap();
-    desk.office.keep_key(Some(&work.id), "", KEY).unwrap();
+    desk.office.keep_key(Some(&work.id), "", KEY, None).unwrap();
     let request = request_for(&courier.account().unwrap());
     assert_eq!(elsewhere.find(&work.id).unwrap().ending.as_deref(), Some("9f1a"));
     assert!(send(&courier, &request).contains("changed"), "the key read while lending is compared too");
@@ -911,14 +913,14 @@ fn a_renewal_that_comes_back_after_a_sign_out_is_not_used() {
 
 fn with_key(desk: &Desk, name: &str, key: &str) -> Connection {
     desk.fake.set(|stage| stage.keys.insert(key.to_owned()));
-    assert_eq!(desk.office.try_key(key).unwrap(), None);
-    desk.office.keep_key(None, name, key).unwrap()
+    assert_eq!(desk.office.try_key(key, None).unwrap(), None);
+    desk.office.keep_key(None, name, key, None).unwrap()
 }
 
 #[test]
 fn a_key_is_checked_kept_apart_replaced_and_removed() {
     let desk = Desk::new();
-    let refused = desk.office.try_key(KEY).unwrap_err();
+    let refused = desk.office.try_key(KEY, None).unwrap_err();
     assert!(refused.kind == Kind::KeyRefused && refused.text().contains("invalid_api_key") && !refused.text().contains(KEY), "{}", refused.text());
     let work = with_key(&desk, "Work", KEY);
     assert_eq!((work.title().as_str(), work.means), ("Work, ending 4c7e", Means::Key));
@@ -926,18 +928,18 @@ fn a_key_is_checked_kept_apart_replaced_and_removed() {
     let loan = desk.office.lend(&work.id).map_err(|trouble| trouble.text()).unwrap();
     assert_eq!((loan.means, loan.bearer()), (Means::Key, KEY));
     assert_eq!(desk.office.models(&work.id).unwrap().len(), 2);
-    assert_eq!(desk.office.keep_key(None, "Work", OTHER_KEY).unwrap().name, "Work (2)");
-    let replaced = desk.office.keep_key(Some(&work.id), "", OTHER_KEY).unwrap();
+    assert_eq!(desk.office.keep_key(None, "Work", OTHER_KEY, None).unwrap().name, "Work (2)");
+    let replaced = desk.office.keep_key(Some(&work.id), "", OTHER_KEY, None).unwrap();
     assert_eq!((replaced.id.as_str(), replaced.title().as_str()), (work.id.as_str(), "Work, ending 9f1a"));
     assert_eq!(kept(&work).as_deref(), Some(OTHER_KEY.as_bytes()));
     assert_eq!(desk.office.remove(&work.id).unwrap(), None);
     assert_eq!((kept(&work), desk.office.connections().len()), (None, 1));
     assert_eq!(desk.fake.asked("/revoke") + desk.fake.asked("/token"), 0, "a key never signs in or out");
     desk.fake.set(|stage| stage.models = Some((403, json!({"error": {"code": "missing_scope", "message": "No models here"}}))));
-    assert!(desk.office.try_key(KEY).unwrap().unwrap().text().contains("can still be a good one"));
+    assert!(desk.office.try_key(KEY, None).unwrap().unwrap().text().contains("can still be a good one"));
     for typed in ["", "short", "two words in here are not a key", "sk-ключ0123456789abcdefgh", &"k".repeat(600)] {
         assert!(key_problem(typed).is_some(), "{typed}");
-        assert!(desk.office.keep_key(None, "x", typed).is_err());
+        assert!(desk.office.keep_key(None, "x", typed, None).is_err());
     }
 }
 

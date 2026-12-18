@@ -15,11 +15,11 @@ use std::{path::PathBuf, sync::Arc};
 
 fn made(id: &str, means: Means, name: &str, health: Health) -> Connection {
     let ending = (means == Means::Key).then(|| "4c7e".to_owned());
-    Connection { id: id.to_owned(), means, name: name.to_owned(), health, client: None, subject: None, email: None, ending, model: None }
+    Connection { id: id.to_owned(), means, name: name.to_owned(), health, client: None, subject: None, email: None, ending, model: None, endpoint: None }
 }
 
 fn said(status: u16, code: &str, message: &str) -> Said {
-    Said { status, code: Some(code.to_owned()), message: Some(message.to_owned()), param: None, request: Some("req_4f19c2".to_owned()) }
+    Said { status, code: Some(code.to_owned()), message: Some(message.to_owned()), param: None, request: Some("req_4f19c2".to_owned()), who: None }
 }
 
 pub(crate) fn posed_refusal(what: &str) -> Option<Told> {
@@ -32,7 +32,7 @@ pub(crate) fn posed_refusal(what: &str) -> Option<Told> {
         "large" => (400, "context_length_exceeded", "Your input exceeds the context window of this model."),
         "ended" => (401, "invalid_token", "The token is not valid."),
         "denied" => (403, "insufficient_permissions", "You have insufficient permissions for this operation."),
-        "cut" => return Some(told(&interrupted("The connection ended early."))),
+        "cut" => return Some(told(&interrupted("The connection ended early.", "OpenAI"))),
         _ => return None,
     };
     let means = if matches!(what, "funds" | "spend" | "denied") { Means::Key } else { Means::Plan };
@@ -69,7 +69,7 @@ pub(crate) fn pose(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
         "first" | "choose" | "many" | "ended" | "leaving" => Page::Choose,
         "waiting" => Page::Waiting("https://auth.openai.com/".to_owned()),
         "welcome" => Page::Welcome,
-        "keyform" => Page::Key { replaced: None, saving: false, told: None },
+        "keyform" | "keyelsewhere" => Page::Key { replaced: None, saving: false, told: None },
         "declined" => {
             let what = "The sign-in was turned down on OpenAI's page, so FastKraken is not connected.";
             Page::Failed(Trouble::new(Kind::Declined, what, "If that was not what you meant, try again and allow FastKraken to use your plan. An OpenAI API key works too.").answered("OpenAI's page answered access_denied."), new)
@@ -86,5 +86,9 @@ pub(crate) fn pose(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
     };
     tab.ui.openai.directory = Some(directory);
     tab.ui.openai.page = page;
+    if what == "keyelsewhere" {
+        tab.ui.openai.name.update(cx, |field, cx| field.set_text("Work", cx));
+        tab.ui.openai.endpoint.update(cx, |field, cx| field.set_text("https://models.example.com/v1", cx));
+    }
     cx.update_global::<Shared, _>(|_, _| {});
 }

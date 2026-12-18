@@ -3,7 +3,7 @@ use super::{
     identity::Identity,
     models::{documented, offered, suggested},
     trouble::{Kind, Trouble, local, stored},
-    wire::{Model, Renewed, Service, UNCONFIRMED},
+    wire::{self, Model, Renewed, Service, UNCONFIRMED},
 };
 use crate::{
     auth::secret,
@@ -62,6 +62,8 @@ pub(crate) struct Connection {
     pub(super) ending: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<Model>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) endpoint: Option<String>,
 }
 
 impl Health {
@@ -76,6 +78,14 @@ impl Connection {
             Some(ending) => format!("{}, ending {ending}", self.name),
             None => self.name.clone(),
         }
+    }
+
+    pub(crate) fn host(&self) -> Option<String> {
+        self.endpoint.as_deref().filter(|_| self.means == Means::Key).map(wire::named)
+    }
+
+    pub(crate) fn service(&self) -> String {
+        self.host().unwrap_or_else(|| "OpenAI".to_owned())
     }
 
     pub(super) fn kept(&self) -> (&'static str, &'static str) {
@@ -150,6 +160,7 @@ pub(crate) enum Choice {
 pub(crate) struct Loan {
     pub(crate) means: Means,
     pub(super) connection: Connection,
+    pub(super) service: Service,
     bearer: String,
 }
 
@@ -361,7 +372,13 @@ impl Office {
         let key = self.find(id).is_some_and(|connection| connection.means == Means::Key);
         match self.models(id) {
             Ok(_) if guard(&self.offers).contains_key(id) => Ok(()),
-            Ok(_) => Err(Trouble::new(Kind::Other, WORDLESS, "Check at platform.openai.com which models the key's project may use, then ask again, or change the connection.")),
+            Ok(_) => {
+                let next = match self.find(id).and_then(|connection| connection.host()) {
+                    Some(host) => format!("Ask whoever runs {host} which models the key may use, then ask again, or change the connection."),
+                    None => "Check at platform.openai.com which models the key's project may use, then ask again, or change the connection.".to_owned(),
+                };
+                Err(Trouble::new(Kind::Other, WORDLESS, next))
+            }
             Err(trouble) if key && trouble.kind == Kind::Refused => {
                 self.learn(id, documented(), Some(UNLISTED));
                 Ok(())
@@ -474,6 +491,7 @@ impl Office {
             email: who.email.clone().or_else(|| before.as_ref().and_then(|before| before.email.clone())),
             ending: None,
             model: before.as_ref().and_then(|before| before.model.clone()),
+            endpoint: None,
         };
         self.keep_grant(&connection, grant)?;
         let written = self.change(|saved| match saved.connections.iter_mut().find(|kept| kept.id == id) {
@@ -494,21 +512,22 @@ impl Office {
         written
     }
 
-    pub(super) fn try_key(&self, key: &str) -> Result<Option<Trouble>, Trouble> {
+    pub(super) fn try_key(&self, key: &str, endpoint: Option<&str>) -> Result<Option<Trouble>, Trouble> {
         if let Some(problem) = key_problem(key) {
             return Err(Trouble::new(Kind::KeyRefused, problem, ""));
         }
-        match self.service.models(Means::Key, key.trim()) {
+        match self.service.through(endpoint)?.models(Means::Key, key.trim()) {
             Err(trouble) if trouble.kind == Kind::KeyRefused => Err(trouble),
             told => Ok(told.err()),
         }
     }
 
-    pub(super) fn keep_key(&self, replaced: Option<&str>, name: &str, key: &str) -> Result<Connection, Trouble> {
+    pub(super) fn keep_key(&self, replaced: Option<&str>, name: &str, key: &str, endpoint: Option<&str>) -> Result<Connection, Trouble> {
         let key = key.trim();
         if let Some(problem) = key_problem(key) {
             return Err(Trouble::new(Kind::KeyRefused, problem, ""));
         }
+        self.service.through(endpoint)?;
         self.look_again();
         let before = replaced.map(|id| self.find(id).filter(|before| before.means == Means::Key).ok_or_else(gone)).transpose()?;
         let id = before.as_ref().map_or_else(|| random::<16>().map(|bytes| hex(&bytes)), |before| Ok(before.id.clone()))?;
@@ -524,7 +543,8 @@ impl Office {
             subject: None,
             email: None,
             ending: Some(key[key.len() - TAIL..].to_owned()),
-            model: before.as_ref().and_then(|before| before.model.clone()),
+            model: before.as_ref().filter(|before| before.endpoint.as_deref() == endpoint).and_then(|before| before.model.clone()),
+            endpoint: endpoint.map(str::to_owned),
         };
         guard(&self.offers).remove(&id);
         self.keep(&connection, key.as_bytes())?;
@@ -559,10 +579,13 @@ impl Office {
             return Err(unusable(&connection));
         }
         match connection.means {
-            Means::Key => match self.read(&connection)?.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|key| key_problem(key).is_none()) {
-                Some(bearer) => Ok(Loan { means: Means::Key, connection, bearer }),
-                None => Err(self.ended(id, Health::Missing)),
-            },
+            Means::Key => {
+                let service = self.service.through(connection.endpoint.as_deref())?;
+                match self.read(&connection)?.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|key| key_problem(key).is_none()) {
+                    Some(bearer) => Ok(Loan { means: Means::Key, connection, service, bearer }),
+                    None => Err(self.ended(id, Health::Missing)),
+                }
+            }
             Means::Plan => self.lend_plan(&connection, refused),
         }
     }
@@ -574,7 +597,7 @@ impl Office {
     fn lend_plan(&self, connection: &Connection, refused: Option<&str>) -> Result<Loan, Trouble> {
         let id = &connection.id;
         let (Some(grant), Some(client)) = (self.grant(connection)?, &connection.client) else { return Err(self.ended(id, Health::Missing)) };
-        let lent = |grant: &Grant| Loan { means: Means::Plan, connection: connection.clone(), bearer: grant.access.clone() };
+        let lent = |grant: &Grant| Loan { means: Means::Plan, connection: connection.clone(), service: self.service.clone(), bearer: grant.access.clone() };
         if !grant.plan() {
             return Err(self.ended(id, Health::NoPlan).answered(grant.allowed()));
         }
@@ -608,10 +631,10 @@ impl Office {
 
     pub(crate) fn models(&self, id: &str) -> Result<Vec<Model>, Trouble> {
         let loan = self.lend(id)?;
-        let mut found = self.service.models(loan.means, loan.bearer());
+        let mut found = loan.service.models(loan.means, loan.bearer());
         if found.as_ref().is_err_and(|trouble| trouble.kind == Kind::Doubted) {
             let renewed = self.lend_anew(&loan)?;
-            found = self.service.models(renewed.means, renewed.bearer());
+            found = renewed.service.models(renewed.means, renewed.bearer());
         }
         if let Ok(models) = &found {
             let models = offered(loan.means, models);

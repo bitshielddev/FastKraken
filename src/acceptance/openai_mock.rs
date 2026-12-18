@@ -128,6 +128,22 @@ impl Script {
         acts.push(Act::Say(event(&json!({"type": "response.completed", "response": {"status": "completed", "output": []}}))));
         Self::streamed(acts)
     }
+
+    pub(crate) fn chat(text: &str) -> Self {
+        let mut bytes = chunk(&json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}));
+        let letters: Vec<char> = text.chars().collect();
+        for part in letters.chunks(37) {
+            let part: String = part.iter().collect();
+            bytes.extend(chunk(&json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": null}]})));
+        }
+        bytes.extend(chunk(&json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})));
+        bytes.extend(b"data: [DONE]\n\n");
+        Self::streamed(bytes.chunks(1_301).map(|part| Act::Say(part.to_vec())).collect())
+    }
+}
+
+pub(crate) fn chunk(body: &Value) -> Vec<u8> {
+    format!("data: {body}\n\n").into_bytes()
 }
 
 pub(crate) fn event(body: &Value) -> Vec<u8> {
@@ -183,6 +199,7 @@ pub(crate) struct Stage {
     pub(crate) scripts: VecDeque<Script>,
     pub(crate) article: String,
     pub(crate) generations: Vec<Generation>,
+    pub(crate) chat_only: bool,
     clients: BTreeMap<String, String>,
     codes: BTreeMap<String, Pending>,
     refresh: BTreeMap<String, Session>,
@@ -286,6 +303,7 @@ impl Stage {
             scripts: VecDeque::new(),
             article: String::new(),
             generations: Vec::new(),
+            chat_only: false,
             clients: BTreeMap::new(),
             codes: BTreeMap::new(),
             refresh: BTreeMap::new(),
@@ -430,6 +448,31 @@ impl Stage {
             _ => (401, json!({"error": {"code": "subscription_sharing_invalid_user", "message": "The user could not be found."}})),
         }
     }
+
+    fn probed(&self, bearer: Bearer, token: Option<&str>) -> (u16, Value) {
+        let known = self.offered(bearer, token);
+        if known.0 == 401 {
+            return known;
+        }
+        (400, json!({"error": {"code": "missing_required_parameter", "type": "invalid_request_error", "param": "model", "message": "Missing required parameter: 'model'."}}))
+    }
+}
+
+fn unchatty(body: &Value) -> Option<(u16, Value)> {
+    let wrong = |param: &str| Some((400, json!({"error": {"code": "invalid_value", "type": "invalid_request_error", "param": param, "message": format!("Unsupported parameter: {param}")}})));
+    let Some(fields) = body.as_object() else { return wrong("body") };
+    let known = ["max_completion_tokens", "messages", "model", "store", "stream"];
+    if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
+        return wrong(name);
+    }
+    let said = |at: usize, role: &str| body["messages"][at]["role"] == role && body["messages"][at]["content"].as_str().is_some_and(|text| !text.is_empty());
+    let checks = [
+        ("messages", body["messages"].as_array().is_some_and(|messages| messages.len() == 2) && said(0, "system") && said(1, "user")),
+        ("store", body["store"] == false),
+        ("stream", body["stream"] == true),
+        ("max_completion_tokens", body["max_completion_tokens"].as_u64().is_some_and(|most| most >= 1_000)),
+    ];
+    checks.iter().find(|(_, right)| !right).and_then(|(name, _)| wrong(name))
 }
 
 fn malformed(body: &Value, plan: bool) -> Option<(u16, Value)> {
@@ -489,7 +532,7 @@ fn attend(stream: &mut TcpStream, time: Duration, over: impl Fn() -> bool) -> io
     Ok(())
 }
 
-fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &AtomicBool) -> io::Result<()> {
+fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &AtomicBool, chat: bool) -> io::Result<()> {
     let body: Value = serde_json::from_str(&asked.body).unwrap_or(Value::Null);
     let (script, at) = {
         let mut stage = lock(stage);
@@ -500,6 +543,7 @@ fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &A
         let refusal = match bearer {
             Bearer::Plan => malformed(&body, true),
             Bearer::Key if known.0 == 401 => Some(known.clone()),
+            Bearer::Key if chat => unchatty(&body),
             Bearer::Key => malformed(&body, false),
             _ => Some((401, json!({"detail": "The access token is not valid."}))),
         };
@@ -507,7 +551,7 @@ fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &A
         let refusal = refusal.or_else(|| (known.0 == 200 && !listed("models", "slug") && !listed("data", "id")).then(missing));
         let script = match refusal {
             Some((status, told)) => Script::refused(status, &told),
-            None => stage.scripts.pop_front().unwrap_or_else(|| Script::article(&stage.article)),
+            None => stage.scripts.pop_front().unwrap_or_else(|| if chat { Script::chat(&stage.article) } else { Script::article(&stage.article) }),
         };
         stage.generations.push(Generation { bearer, body, status: script.status, hung_up: false });
         (script, stage.generations.len() - 1)
@@ -564,8 +608,13 @@ fn handle(mut stream: TcpStream, stage: &Mutex<Stage>, stop: &AtomicBool) -> io:
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let asked = heard(&mut stream)?;
     let url = Url::parse(&format!("http://{}{}", stream.local_addr()?, asked.target)).map_err(io::Error::other)?;
-    if (asked.method.as_str(), url.path()) == ("POST", "/v1/responses") {
-        return generate(stream, &asked, stage, stop);
+    let gateway = url.path().strip_prefix("/gateway");
+    let path = gateway.unwrap_or(url.path()).to_owned();
+    let (probe, chat_only) = (asked.body.trim() == "{}", gateway.is_some() && lock(stage).chat_only);
+    match (asked.method.as_str(), path.as_str()) {
+        ("POST", "/v1/responses") if !probe && !chat_only => return generate(stream, &asked, stage, stop, false),
+        ("POST", "/v1/chat/completions") if gateway.is_some() => return generate(stream, &asked, stage, stop, true),
+        _ => {}
     }
     let mut fields: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
     fields.extend(url::form_urlencoded::parse(asked.body.as_bytes()).into_owned());
@@ -578,7 +627,7 @@ fn handle(mut stream: TcpStream, stage: &Mutex<Stage>, stop: &AtomicBool) -> io:
     let mut stage = lock(stage);
     let bearer = stage.carried(asked.authorization.as_deref());
     let mut place = None;
-    let (status, body) = match (asked.method.as_str(), url.path()) {
+    let (status, body) = match (asked.method.as_str(), path.as_str()) {
         ("GET", "/api/accounts/authorize") => match stage.authorize(&fields) {
             Ok(back) => {
                 place = Some(back);
@@ -602,6 +651,7 @@ fn handle(mut stream: TcpStream, stage: &Mutex<Stage>, stop: &AtomicBool) -> io:
             }
         },
         ("GET", "/v1/models") => stage.offered(bearer, asked.authorization.as_deref()),
+        ("POST", "/v1/responses") if !chat_only => stage.probed(bearer, asked.authorization.as_deref()),
         _ => (404, json!({"error": {"message": "There is nothing here"}})),
     };
     stage.seen.push(Seen { method: asked.method, path: url.path().to_owned(), bearer, fields, status });

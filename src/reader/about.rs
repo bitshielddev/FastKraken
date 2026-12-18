@@ -33,7 +33,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Two ways to connect",
-        "Continue with ChatGPT signs you in with your browser and uses your ChatGPT plan. Set up API key uses a key from platform.openai.com. Choose one for each repository. FastKraken never switches to the other by itself. Choose the model under Model in the preview. Each connection remembers its own.",
+        "Continue with ChatGPT signs you in with your browser and uses your ChatGPT plan. Set up API key uses a key from platform.openai.com, or from a service that offers OpenAI's models at its own endpoint. Choose one for each repository. FastKraken never switches to the other by itself. Choose the model under Model in the preview. Each connection remembers its own.",
     ),
     (
         "Who pays, and limits",
