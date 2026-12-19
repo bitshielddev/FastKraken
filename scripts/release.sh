@@ -42,7 +42,12 @@ out=$(mktemp -d "$project/dist/.release.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 app_zip="FastKraken-$version-macos-arm64.zip"
 sources_zip="FastKraken-$version-Git-sources.zip"
-ditto -c -k --keepParent "$app" "$out/$app_zip"
+# Some extractors leave AppleDouble files beside Git's symlinks, breaking the app signature.
+ditto -c -k --norsrc --keepParent "$app" "$out/$app_zip"
+zipinfo -1 "$out/$app_zip" > "$out/app-entries"
+if grep -Eq '(^|/)\._' "$out/app-entries"; then
+    fail "The app ZIP contains AppleDouble (._) files."
+fi
 ditto -c -k --keepParent dist/Git-sources "$out/$sources_zip"
 mkdir "$out/unpacked"
 ditto -x -k "$out/$app_zip" "$out/unpacked"
