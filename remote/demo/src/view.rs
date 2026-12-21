@@ -69,6 +69,8 @@ struct Demo {
 
 impl Demo {
     fn rows(&mut self, range: Range<usize>, _: &mut Window, _: &mut Context<Self>) -> Vec<Div> {
+        self.seen.scrolled = -f32::from(self.rows.0.borrow().base_handle.offset().y);
+        self.watch.lock().scrolled = self.seen.scrolled;
         range
             .map(|row| {
                 let shade = if row % 2 == 0 { 0x222227 } else { 0x2a2a30 };
@@ -83,7 +85,6 @@ impl Render for Demo {
         let field = self.field.read(cx);
         self.seen.text = field.content.to_string();
         self.seen.enters = field.enters;
-        self.seen.scrolled = -f32::from(self.rows.0.borrow().base_handle.offset().y);
         self.watch.lock().clone_from(&self.seen);
         let seen = &self.seen;
         div()

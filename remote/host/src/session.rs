@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fk_remote_protocol::{ClientMessage, FrameHeader, HostMessage, PROTOCOL};
-use gpui::{ClipboardItem, CursorStyle, Scene, px, size};
+use gpui::{Bounds, ClipboardItem, CursorStyle, Scene, point, px, size};
 
 use crate::encode::{encode_frame, sizes};
 use crate::guard::is_web_link;
@@ -228,12 +228,12 @@ impl Session {
         if let Some(link) = &mut *self.link.borrow_mut() {
             link.pacing.settle();
         }
-        self.report_text_input(&window);
+        self.report_text_input(&window, true);
     }
 
     pub fn catch_up(&self, now: Instant) {
         let Some(window) = self.window() else { return };
-        self.report_text_input(&window);
+        self.report_text_input(&window, false);
         let is_due = self.asked_at.get().is_none_or(|asked| now.saturating_duration_since(asked) >= TICK);
         if is_due && self.is_attended() {
             self.tick(now);
@@ -271,32 +271,37 @@ impl Session {
         self.text_input_may_have_changed.set(true);
     }
 
-    fn report_text_input(&self, window: &Shared) {
+    fn report_text_input(&self, window: &Shared, is_drawn: bool) {
         if !self.is_attended() || !self.text_input_may_have_changed.replace(false) {
             return;
         }
-        let caret = window.with_input_handler(|handler| {
-            handler.query_accepts_focused_text_input().then(|| handler.ime_candidate_bounds())
-        });
-        let mut link = self.link.borrow_mut();
-        let Some(link) = link.as_mut() else { return };
-        let message = match caret.flatten() {
-            None => HostMessage::TextInput { active: false, x: 0., y: 0., width: 0., height: 0. },
-            Some(Some(caret)) => HostMessage::TextInput {
-                active: true,
-                x: caret.origin.x.into(),
-                y: caret.origin.y.into(),
-                width: caret.size.width.into(),
-                height: caret.size.height.into(),
-            },
-            Some(None) => match link.text_input {
-                Some(HostMessage::TextInput { x, y, width, height, .. }) => {
-                    HostMessage::TextInput { active: true, x, y, width, height }
-                }
-                _ => HostMessage::TextInput { active: true, x: 0., y: 0., width: 0., height: 0. },
-            },
+        let known = match self.link.borrow().as_ref().and_then(|link| link.text_input.as_ref()) {
+            Some(&HostMessage::TextInput { active: true, x, y, width, height }) if !is_drawn => {
+                Some(Bounds::new(point(px(x), px(y)), size(px(width), px(height))))
+            }
+            _ => None,
         };
-        if link.text_input.as_ref() != Some(&message) {
+        let caret = window.with_input_handler(|handler| {
+            if !handler.query_accepts_focused_text_input() {
+                return None;
+            }
+            let caret = handler.ime_candidate_bounds();
+            if caret.is_none() && known.is_some() {
+                self.text_input_may_have_changed.set(true);
+            }
+            Some(caret.or(known).or_else(|| handler.element_bounds()).unwrap_or_default())
+        });
+        let caret = caret.flatten();
+        let Bounds { origin, size } = caret.unwrap_or_default();
+        let message = HostMessage::TextInput {
+            active: caret.is_some(),
+            x: origin.x.into(),
+            y: origin.y.into(),
+            width: size.width.into(),
+            height: size.height.into(),
+        };
+        let mut link = self.link.borrow_mut();
+        if let Some(link) = link.as_mut().filter(|link| link.text_input.as_ref() != Some(&message)) {
             link.send(message.clone());
             link.text_input = Some(message);
         }

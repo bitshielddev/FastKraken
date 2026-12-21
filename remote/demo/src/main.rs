@@ -1,5 +1,7 @@
+mod browser;
 mod field;
 mod options;
+mod probe;
 mod self_test;
 mod view;
 
@@ -101,6 +103,6 @@ fn main() {
                 cx.activate(true);
             }),
         Mode::Serve => serve(options.port, options.client.unwrap_or_default(), std::env::var_os(SHOTS_VARIABLE)),
-        Mode::Probe => std::process::exit(1),
+        Mode::Probe => probe::run(options.port, options.client),
     }
 }

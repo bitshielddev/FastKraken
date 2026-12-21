@@ -171,7 +171,7 @@ fn check_frame(frame: &Frame, before: usize, live: &HashMap<u32, TextureKind>) -
     Ok(())
 }
 
-fn check_batch(batch: &Batch, live: &HashMap<u32, TextureKind>) -> Result<(), String> {
+pub fn check_batch(batch: &Batch, live: &HashMap<u32, TextureKind>) -> Result<(), String> {
     let (size, sprite) = match batch.kind {
         BatchKind::Shadow => (size_of::<Shadow>(), None),
         BatchKind::Quad => (size_of::<Quad>(), None),
