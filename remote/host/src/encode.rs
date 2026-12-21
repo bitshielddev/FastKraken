@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::mem::size_of;
 
-use fk_remote_protocol::{BatchKind, FrameEncoder, FrameHeader, SIZES, Sizes};
+use fk_remote_protocol::{BatchKind, FrameEncoder, FrameHeader, SIZES, Sizes, append_path};
 use gpui::{
-    MonochromeSprite, PathCurve, PathPaint, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Underline,
+    MonochromeSprite, PaintedPath, PathCurve, PathPaint, PolychromeSprite, PrimitiveBatch, Quad,
+    Scene, Shadow, Underline,
 };
 
 const _: () = {
@@ -38,6 +39,18 @@ fn bytes_of<T: Copy>(items: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(items.as_ptr() as *const u8, std::mem::size_of_val(items)) }
 }
 
+fn path_parts(path: &PaintedPath) -> (PathPaint, Vec<PathCurve>) {
+    let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
+    path.append_to(&mut paints, &mut curves, &mut tiles);
+    let mut seen = HashSet::new();
+    curves.retain(|curve| {
+        seen.insert([
+            curve.p0.x, curve.p0.y, curve.p1.x, curve.p1.y, curve.a.x, curve.a.y, curve.b.x, curve.b.y, curve.sign,
+        ].map(f32::to_bits))
+    });
+    (paints[0], curves)
+}
+
 pub fn encode_frame(scene: &Scene, header: FrameHeader) -> Encoded {
     let mut frame = FrameEncoder::new(header);
     let mut skipped = Vec::new();
@@ -60,7 +73,15 @@ pub fn encode_frame(scene: &Scene, header: FrameHeader) -> Encoded {
                 let sprites = &scene.polychrome_sprites[range];
                 frame.batch(BatchKind::PolychromeSprite, sprites.len(), bytes_of(sprites));
             }
-            PrimitiveBatch::Paths(range) => skipped.push(("path", range.len())),
+            PrimitiveBatch::Paths(range) => {
+                let mut payload = Vec::new();
+                let count = range.len();
+                for path in &scene.paths[range] {
+                    let (paint, curves) = path_parts(path);
+                    append_path(&mut payload, bytes_of(&[paint]), bytes_of(&curves));
+                }
+                frame.batch(BatchKind::Path, count, &payload);
+            }
             PrimitiveBatch::SubpixelSprites { range, .. } => skipped.push(("subpixel sprite", range.len())),
             PrimitiveBatch::Surfaces(range) => skipped.push(("surface", range.len())),
             PrimitiveBatch::NativeViews(range) => skipped.push(("native view", range.len())),

@@ -1,3 +1,6 @@
+pub mod bytes;
+pub mod path;
+
 use std::mem::{align_of, offset_of, size_of};
 
 use fk_remote_protocol::SIZES;

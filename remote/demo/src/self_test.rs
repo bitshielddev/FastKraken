@@ -151,6 +151,7 @@ fn check_frame(frame: &Frame, before: usize, live: &HashMap<u32, TextureKind>) -
     for kind in [
         BatchKind::Shadow,
         BatchKind::Quad,
+        BatchKind::Path,
         BatchKind::Underline,
         BatchKind::MonochromeSprite,
         BatchKind::PolychromeSprite,
@@ -175,7 +176,11 @@ fn check_batch(batch: &Batch, live: &HashMap<u32, TextureKind>) -> Result<(), St
             size_of::<PolychromeSprite>(),
             Some((offset_of!(PolychromeSprite, tile), TextureKind::Polychrome)),
         ),
-        BatchKind::Path => return Ok(()),
+        BatchKind::Path => {
+            let paths = batch.paths().map_err(|error| error.to_string())?;
+            let empty = paths.iter().any(|path| path.curve_count == 0);
+            return if empty { Err("a path has no curves".into()) } else { Ok(()) };
+        }
     };
     if batch.payload.len() != batch.count as usize * size {
         return Err(format!("{} {:?} in {} bytes", batch.count, batch.kind, batch.payload.len()));
@@ -203,7 +208,9 @@ fn count(frame: &Frame) -> HashMap<BatchKind, u32> {
 
 #[cfg(test)]
 mod tests {
-    use fk_remote_protocol::{FrameEncoder, FrameHeader, Tile, encode_remove_tile, encode_tile};
+    use fk_remote_protocol::{
+        FrameEncoder, FrameHeader, SIZES, Tile, append_path, encode_remove_tile, encode_tile,
+    };
 
     use super::*;
 
@@ -221,11 +228,18 @@ mod tests {
     }
 
     fn frame(number: u32, mono: &[u32], poly: u32) -> Vec<u8> {
+        frame_with_path(number, mono, poly, 3)
+    }
+
+    fn frame_with_path(number: u32, mono: &[u32], poly: u32, curves: usize) -> Vec<u8> {
         let (width, height, scale) = if number <= 3 { FIRST_SIZE } else { SECOND_SIZE };
         let mut frame = FrameEncoder::new(FrameHeader { number, seq: 0, width, height, scale });
         frame.batch(BatchKind::Shadow, 1, &[0; size_of::<Shadow>()]);
         frame.batch(BatchKind::Quad, 1, &[0; size_of::<Quad>()]);
         frame.batch(BatchKind::Underline, 1, &[0; size_of::<Underline>()]);
+        let mut path = Vec::new();
+        append_path(&mut path, &[0; SIZES.path_paint as usize], &vec![0; SIZES.path_curve as usize * curves]);
+        frame.batch(BatchKind::Path, 1, &path);
         let bytes = sprites(size_of::<MonochromeSprite>(), offset_of!(MonochromeSprite, tile), mono);
         frame.batch(BatchKind::MonochromeSprite, mono.len(), &bytes);
         let bytes = sprites(size_of::<PolychromeSprite>(), offset_of!(PolychromeSprite, tile), &[poly]);
@@ -269,6 +283,7 @@ mod tests {
         failing(&|messages| drop(messages.remove(3)), "frame 3 came after 1 frames");
         failing(&|messages| drop(messages.pop()), "4 frames instead of 5");
         failing(&|messages| messages[4] = frame(3, &[1], 2), "the typed letter is missing");
+        failing(&|messages| messages[8] = frame_with_path(5, &[3, 3], 2, 0), "a path has no curves");
         failing(&|messages| messages[2].truncate(60), "message 2");
     }
 }
