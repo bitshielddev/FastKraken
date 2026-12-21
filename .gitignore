@@ -8,3 +8,7 @@
 *.[mM][aA][rR][kK][dD][oO][wW][nN]
 !/README.md
 __pycache__/
+/remote/target/
+/remote/client/target/
+/remote/client/dist/
+/remote/client/tools/
