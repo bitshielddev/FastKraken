@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::browser::{Browser, COMMAND, PAGE, PATIENCE, PLAIN, Page, ask};
 use crate::view::{
-    self, FIELD_PLACE, HOVER_COLOR, LINK, LINK_PLACE, LIST_PLACE, ROW_HEIGHT, Seen, TARGET_PLACE, TITLE, Watch,
+    self, FIELD_PLACE, GOODBYE, HOVER_COLOR, LINK, LINK_PLACE, LIST_PLACE, ROW_HEIGHT, Seen, TARGET_PLACE, TITLE, Watch,
 };
 
 type Outcome = Result<String, String>;
@@ -169,6 +169,19 @@ async fn written_token(log: &Path) -> Result<String, String> {
     Err("it did not start".into())
 }
 
+async fn ending(process: &mut Child) -> Result<ExitStatus, String> {
+    let waited = Instant::now();
+    while waited.elapsed() < PATIENCE {
+        if let Some(status) = process.try_wait().map_err(anyhow_text)? {
+            return Ok(status);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    process.kill().ok();
+    process.wait().ok();
+    Err("it did not stop when asked to".into())
+}
+
 impl Probe {
     fn report(&mut self, name: &str, outcome: Outcome) {
         match outcome {
@@ -224,7 +237,9 @@ impl Probe {
             "a new connection replaces the old one" => replacement,
             "ten connections each get a whole picture" => ten_connections,
             "a lost connection releases what was held" => released_input,
+            "the window is active while a browser is connected" => activity,
             "another start has another token and keeps secrets out of its output" => second_process,
+            "the application's own quit finishes its work" => own_quit,
         }
     }
 
@@ -457,7 +472,10 @@ impl Probe {
         browser.wait("the hover colour", |browser| browser.picture().is_some_and(|picture| picture.shows_hover)).await?;
         browser.move_to(EMPTY_PLACE, None).await;
         browser.wait("the plain colour", |browser| browser.picture().is_some_and(|picture| !picture.shows_hover)).await?;
+        browser.move_to(TARGET_PLACE.center(), None).await;
+        self.until(&mut browser, "the pointer again", |seen| seen.hovered).await?;
         browser.leave().await;
+        self.until(&mut browser, "the end of hovering", |seen| !seen.hovered).await?;
         ensure!(self.seen().clicks == before + 1, "{} clicks", self.seen().clicks - before);
         Ok(format!("{} frames, background #{HOVER_COLOR:06x} under the pointer", browser.pictures.len()))
     }
@@ -894,39 +912,66 @@ impl Probe {
         Ok(String::new())
     }
 
-    async fn second_process(&mut self) -> Outcome {
-        let port = self.port + 1;
-        let log = self.shots.join("second-process.txt");
-        let output = std::fs::File::create(&log).map_err(anyhow_text)?;
+    async fn activity(&mut self) -> Outcome {
+        for _ in 0..2 {
+            let mut browser = self.open().await?;
+            self.until(&mut browser, "an active window", |seen| seen.active).await?;
+            browser.close().await;
+            let closed = Instant::now();
+            while self.seen().active {
+                ensure!(closed.elapsed() < PATIENCE, "the window stays active without a browser");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        Ok(String::new())
+    }
+
+    fn start_second(&self, log: &Path) -> Result<Child, String> {
+        let output = std::fs::File::create(log).map_err(anyhow_text)?;
         let program = std::env::current_exe().map_err(anyhow_text)?;
-        let mut process = Command::new(program)
-            .args(["--serve", "--port", &port.to_string(), "--client"])
+        Command::new(program)
+            .args(["--serve", "--port", &(self.port + 1).to_string(), "--client"])
             .arg(&self.dist)
             .env_remove(SHOTS_VARIABLE)
             .stdin(Stdio::null())
             .stdout(output.try_clone().map_err(anyhow_text)?)
             .stderr(output)
             .spawn()
-            .map_err(anyhow_text)?;
-        let used = self.use_second_process(port, &log).await;
-        let asked = Command::new("/bin/kill").args(["-TERM", &process.id().to_string()]).status();
-        let waited = Instant::now();
-        let status = loop {
-            match process.try_wait().map_err(anyhow_text)? {
-                Some(status) => break status,
-                None if waited.elapsed() < PATIENCE => sleep(Duration::from_millis(20)).await,
-                None => {
-                    process.kill().ok();
-                    return Err("it did not stop when asked to".into());
-                }
-            }
+            .map_err(anyhow_text)
+    }
+
+    async fn own_quit(&mut self) -> Outcome {
+        let log = self.shots.join("own-quit.txt");
+        let mut process = self.start_second(&log)?;
+        let used = async {
+            let token = written_token(&log).await?;
+            let mut browser = Browser::open(self.port + 1, &token, PAGE).await?;
+            browser.key("q", None, COMMAND).await;
+            browser.wait("the end", |browser| browser.closed).await?;
+            browser.farewell().map(str::to_owned).ok_or("the browser got no bye".to_owned())
         };
+        let used = used.await;
+        let status = ending(&mut process).await?;
+        let reason = used?;
+        ensure!(status.success(), "it ended with {status}");
+        let written = std::fs::read_to_string(&log).map_err(anyhow_text)?;
+        ensure!(written.matches(GOODBYE).count() == 1, "its quit handlers did not run once");
+        Ok(format!("it ended with {reason:?}"))
+    }
+
+    async fn second_process(&mut self) -> Outcome {
+        let log = self.shots.join("second-process.txt");
+        let mut process = self.start_second(&log)?;
+        let used = self.use_second_process(self.port + 1, &log).await;
+        let asked = Command::new("/bin/kill").args(["-TERM", &process.id().to_string()]).status();
+        let status = ending(&mut process).await?;
         let (mut browser, token) = used?;
         browser.wait("the end", |browser| browser.closed).await?;
         let reason = browser.farewell().ok_or("the browser got no bye")?;
         ensure!(asked.is_ok_and(|status| status.success()), "it could not be asked to stop");
         ensure!(status.success(), "it ended with {status}");
         let written = std::fs::read_to_string(&log).map_err(anyhow_text)?;
+        ensure!(written.matches(GOODBYE).count() == 1, "its quit handlers did not run once");
         ensure!(written.matches(&token).count() == 1, "the token was written more than once");
         ensure!(token != self.token, "the two starts have the same token");
         for mark in [TYPED_MARK, PASTED_MARK, REFUSED_MARK] {

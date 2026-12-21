@@ -28,6 +28,7 @@ pub struct State {
     pub mouse_position: Point<Pixels>,
     pub modifiers: Modifiers,
     pub input_handler: Option<PlatformInputHandler>,
+    pub active: bool,
 }
 
 pub struct Shared {
@@ -96,6 +97,12 @@ impl Shared {
         self.with_callback(|callbacks| &mut callbacks.resize, |callback| callback(size, scale_factor));
     }
 
+    pub fn set_active(&self, active: bool) {
+        if std::mem::replace(&mut self.state.borrow_mut().active, active) != active {
+            self.with_callback(|callbacks| &mut callbacks.active, |callback| callback(active));
+        }
+    }
+
     pub fn request_frame(&self, force: bool) {
         self.with_callback(
             |callbacks| &mut callbacks.request_frame,
@@ -124,6 +131,7 @@ impl RemoteWindow {
                 mouse_position: Point::default(),
                 modifiers: Modifiers::default(),
                 input_handler: None,
+                active: false,
             }),
             callbacks: RefCell::new(Callbacks::default()),
             atlas: Arc::new(RemoteAtlas::default()),
@@ -193,7 +201,7 @@ impl PlatformWindow for RemoteWindow {
     }
     fn activate(&self) {}
     fn is_active(&self) -> bool {
-        true
+        self.0.state.borrow().active
     }
     fn visibility(&self) -> WindowVisibility {
         WindowVisibility::Visible

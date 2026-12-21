@@ -256,6 +256,66 @@ mod tests {
     }
 
     #[test]
+    fn every_input_keeps_its_details() {
+        let mut held = Held::default();
+        let mut translate = |json: &str| {
+            let mods = r#""mods":{"control":false,"alt":true,"shift":false,"platform":true}"#;
+            let message = ClientMessage::from_json(&json.replace("MODS", mods)).unwrap();
+            held.translate(message)
+        };
+        let (at, mods) = (point(px(3.), px(4.)), Modifiers { alt: true, platform: true, ..Default::default() });
+        assert!(matches!(
+            translate(r#"{"type":"mouse_move","seq":1,"x":3,"y":4,"pressed":"middle",MODS}"#),
+            Some(PlatformInput::MouseMove(event))
+                if event.position == at && event.pressed_button == Some(MouseButton::Middle) && event.modifiers == mods
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"mouse_down","seq":1,"x":3,"y":4,"button":"right","clicks":2,MODS}"#),
+            Some(PlatformInput::MouseDown(event))
+                if event.position == at && event.button == MouseButton::Right && event.click_count == 2 && event.modifiers == mods
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"mouse_leave","seq":1}"#),
+            Some(PlatformInput::MouseExited(event))
+                if event.position == at && event.pressed_button == Some(MouseButton::Right)
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"mouse_up","seq":1,"x":3,"y":4,"button":"right","clicks":3,MODS}"#),
+            Some(PlatformInput::MouseUp(event))
+                if event.position == at && event.button == MouseButton::Right && event.click_count == 3 && event.modifiers == mods
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"scroll","seq":1,"x":3,"y":4,"dx":1,"dy":-2,"lines":false,MODS}"#),
+            Some(PlatformInput::Scroll(ScrollEvent { position, delta: ScrollDelta::Pixels(delta), modifiers, .. }))
+                if position == at && delta == point(px(1.), px(-2.)) && modifiers == mods
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"scroll","seq":1,"x":3,"y":4,"dx":1,"dy":-2,"lines":true,MODS}"#),
+            Some(PlatformInput::Scroll(ScrollEvent { delta: ScrollDelta::Lines(delta), .. })) if delta == point(1., -2.)
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"key_down","seq":1,"key":"left","key_char":null,"held":true,MODS}"#),
+            Some(PlatformInput::KeyDown(event))
+                if event.is_held && event.keystroke == Keystroke { modifiers: mods, key: "left".into(), key_char: None }
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"key_up","seq":1,"key":"left",MODS}"#),
+            Some(PlatformInput::KeyUp(event)) if event.keystroke.key == "left" && event.keystroke.modifiers == mods
+        ));
+        assert!(matches!(
+            translate(r#"{"type":"modifiers","seq":1,MODS}"#),
+            Some(PlatformInput::ModifiersChanged(event)) if event.modifiers == mods
+        ));
+        for json in [
+            r#"{"type":"text","seq":1,"text":"a"}"#,
+            r#"{"type":"paste","seq":1,"text":"a"}"#,
+            r#"{"type":"ack","frame":1}"#,
+        ] {
+            assert!(translate(json).is_none(), "{json}");
+        }
+    }
+
+    #[test]
     fn a_held_button_is_released_outside_the_window() {
         let mut held = Held::default();
         held.translate(ClientMessage::MouseDown {

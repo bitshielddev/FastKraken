@@ -98,6 +98,9 @@ impl Session {
         if self.is_current(id) {
             self.link.take();
             self.release_input();
+            if let Some(window) = self.window() {
+                window.set_active(false);
+            }
         }
     }
 
@@ -145,6 +148,9 @@ impl Session {
                     link.text_input = None;
                 }
                 self.fit(name, width, height, scale);
+                if let Some(window) = self.window() {
+                    window.set_active(true);
+                }
                 self.text_input_may_have_changed.set(true);
                 if let Some(style) = self.cursor.get() {
                     self.send(HostMessage::Cursor { style: style.into() });

@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use gpui::{
     App, AppContext, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, PathBuilder, Render,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, ParentElement, PathBuilder, Render,
     StatefulInteractiveElement, Styled, Task, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBounds, WindowOptions, canvas, div, point, px, rgb, size, uniform_list,
+    WindowBounds, WindowOptions, actions, canvas, div, point, px, rgb, size, uniform_list,
 };
 use parking_lot::Mutex;
 
@@ -19,7 +19,11 @@ pub const ROWS: usize = 200;
 pub const ROW_HEIGHT: f32 = 28.;
 pub const HOVER_COLOR: u32 = 0x2f6f4f;
 
+pub const GOODBYE: &str = "The demo has finished its work.";
+
 const TARGET_COLOR: u32 = 0x33333b;
+
+actions!(demo, [Quit]);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
@@ -54,6 +58,7 @@ pub struct Seen {
     pub keys: String,
     pub text: String,
     pub hovered: bool,
+    pub active: bool,
     pub scrolled: f32,
 }
 
@@ -193,6 +198,9 @@ impl Render for Demo {
 
 pub fn open(cx: &mut App, watch: Watch) -> Task<()> {
     field::bind_keys(cx);
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_app_quit(|_| async { eprintln!("{GOODBYE}") }).detach();
     let bounds = Bounds::new(point(px(0.), px(0.)), size(px(WIDTH), px(HEIGHT)));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -205,6 +213,12 @@ pub fn open(cx: &mut App, watch: Watch) -> Task<()> {
         cx.new(|cx| {
             let field = cx.new(Field::new);
             cx.observe(&field, |_, _, cx| cx.notify()).detach();
+            cx.observe_window_activation(window, |this: &mut Demo, window, cx| {
+                this.seen.active = window.is_window_active();
+                this.watch.lock().active = this.seen.active;
+                cx.notify();
+            })
+            .detach();
             Demo { focus, field, rows: UniformListScrollHandle::new(), seen: Seen::default(), watch }
         })
     });
