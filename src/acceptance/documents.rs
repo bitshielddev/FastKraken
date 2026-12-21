@@ -78,7 +78,7 @@ impl Replay<'_> {
     }
 
     pub(super) fn point(&mut self, unit: usize, at: usize) -> Result<Point<Pixels>> {
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let point = self.tab.update(self.cx, |tab, window, _| crate::reader::point_of(&tab.ui, window, unit, at))?;
         point.ok_or_else(|| format!("Letter {at} of text {unit} is not laid out").into())
     }
@@ -96,12 +96,12 @@ impl Replay<'_> {
     }
 
     pub(super) async fn copied_by(&mut self, what: &str, keys: &str) -> Result<String> {
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
-        self.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("nothing copied".into())))?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
+        self.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("nothing copied".into())));
         self.key(keys)?;
         self.seen(what).await?;
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))));
         copied.ok_or_else(|| format!("Nothing was copied for {what}").into())
     }
 
@@ -394,7 +394,7 @@ impl Replay<'_> {
     }
 
     fn overrun(&mut self) -> Result<Option<String>> {
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         Ok(self.tab.update(self.cx, |tab, window, _| crate::reader::overrun(&tab.ui, window))?)
     }
 

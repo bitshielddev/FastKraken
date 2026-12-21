@@ -93,7 +93,7 @@ impl State {
     }
 
     pub(crate) fn place(&self) -> (f32, f32) {
-        (-f32::from(self.page.offset().y), f32::from(self.page.max_offset().height))
+        (-f32::from(self.page.offset().y), f32::from(self.page.max_offset().y))
     }
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     match action {
         Action::About => {
             tab.ui.help.sheet = Some(Sheet::About);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             if tab.ui.help.git.is_none() {
                 Tab::work(cx, crate::repository::bundled_version, |tab, version, cx| {
                     tab.ui.help.git = Some(version);
@@ -109,17 +109,17 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 });
             }
         }
-        Action::Shortcuts if tab.ui.help.sheet == Some(Sheet::Shortcuts) => close(tab, window),
+        Action::Shortcuts if tab.ui.help.sheet == Some(Sheet::Shortcuts) => close(tab, window, cx),
         Action::Shortcuts => {
             tab.ui.help.sheet = Some(Sheet::Shortcuts);
             tab.ui.help.filter.update(cx, |input, cx| input.clear(cx));
-            window.focus(&tab.ui.help.filter.focus_handle(cx));
+            window.focus(&tab.ui.help.filter.focus_handle(cx), cx);
         }
         Action::Reader => {
             tab.ui.help.sheet = Some(Sheet::Reader);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
-        Action::Close => close(tab, window),
+        Action::Close => close(tab, window, cx),
         Action::RevealLicence => reveal(tab, licence(), "Licence not found", cx),
         Action::RevealNotices => reveal(tab, notices(), "Git notices not found", cx),
     }
@@ -136,9 +136,9 @@ fn reveal(tab: &mut Tab, path: Option<PathBuf>, missing: &'static str, cx: &mut 
     }
 }
 
-fn close(tab: &mut Tab, window: &mut Window) {
+fn close(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     tab.ui.help.sheet = None;
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 fn notices() -> Option<PathBuf> {
@@ -367,7 +367,7 @@ pub(crate) fn key(tab: &mut Tab, action: Key, cx: &mut Context<Tab>) {
         return;
     }
     let page = &tab.ui.help.page;
-    let (offset, most) = (page.offset(), page.max_offset().height);
+    let (offset, most) = (page.offset(), page.max_offset().y);
     let screen = page.bounds().size.height - px(READER_STEP);
     let y = match action {
         Key::Step(by) => offset.y - px(READER_STEP) * by as f32,
@@ -510,7 +510,7 @@ pub(crate) fn shortcut_list<T: Desk>(
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(scroll.clone())
+        .track_scroll(&scroll)
         .flex_1()
         .min_h_0(),
     )

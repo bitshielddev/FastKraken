@@ -47,7 +47,7 @@ use crate::{
     view::{self, Action, Desk, Selection},
 };
 use gpui::{
-    App, AppContext, Application, AsyncApp, Bounds, EntityInputHandler, Keystroke, WindowBounds,
+    App, AppContext, AsyncApp, Bounds, EntityInputHandler, Keystroke, WindowBounds,
     WindowOptions, px, size,
 };
 use serde_json::json;
@@ -280,7 +280,7 @@ impl Replay<'_> {
         let start = Instant::now();
         loop {
             self.cx
-                .update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+                .update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             if self
                 .tab
                 .read_with(self.cx, |tab, _| tab.settled() && predicate(tab))?
@@ -307,7 +307,7 @@ impl Replay<'_> {
         let start = Instant::now();
         loop {
             self.cx
-                .update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+                .update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             if self.tab.read_with(self.cx, |tab, _| predicate(tab))? {
                 return Ok(());
             }
@@ -323,9 +323,9 @@ impl Replay<'_> {
     }
 
     fn key(&mut self, key: &str) -> Result<()> {
-        let stroke = Keystroke::parse(key)?;
+        let stroke = Keystroke::parse_with_os(key, self.cx.update(|cx| cx.platform_info().os))?;
         self.cx.update_window(self.tab.into(), |_, window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             window.dispatch_keystroke(stroke, cx);
         })?;
         Ok(())
@@ -933,17 +933,18 @@ pub fn run(wave: Wave) {
     };
     fs::create_dir_all(sandbox.join("Applications/Terminal.app")).unwrap_or_else(|e| fail(e));
     crate::diagnostics::install(crate::diagnostics::folder_for(Some(&state), None));
-    Application::new().with_assets(crate::assets::Assets).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(crate::assets::Assets).run(move |cx: &mut App| {
         view::bindings(cx);
         settings::load(Some(state.clone()), cx);
-        let handle = cx
-            .open_window(hidden(cx), |window, cx| cx.new(|cx| crate::tabs::Workspace::new(window, cx, None)))
-            .unwrap_or_else(|err| fail(err));
-        if matches!(wave, Wave::Mcp) {
-            crate::agent_ui::start_fixture(&state, crate::tabs::Front(handle), cx, &sandbox).unwrap_or_else(|err| fail(err));
-            crate::instance::serve_app(&state, cx).unwrap_or_else(|err| fail(err));
-        }
+        let opening = cx.open_window(hidden(cx), |window, cx| cx.new(|cx| crate::tabs::Workspace::new(window, cx, None)));
         cx.spawn(async move |cx| {
+            let handle = opening.await.unwrap_or_else(|err| fail(err));
+            if matches!(wave, Wave::Mcp) {
+                cx.update(|cx| {
+                    crate::agent_ui::start_fixture(&state, crate::tabs::Front(handle), cx, &sandbox).unwrap_or_else(|err| fail(err));
+                    crate::instance::serve_app(&state, cx).unwrap_or_else(|err| fail(err));
+                });
+            }
             let mut replay = Replay { tab: crate::tabs::Front(handle), cx, active: "setup", passed: Vec::new() };
             let scenarios = wave.scenarios();
             let result: Result<()> = async {
@@ -976,7 +977,7 @@ pub fn run(wave: Wave) {
             }
             if replay.passed.as_slice() != scenarios { fail("Incomplete scenario replay"); }
             println!("{}", json!({"result":"complete", "passed":replay.passed.len(), "driver":"offscreen_gpui_actions"}));
-            replay.cx.update(|cx| cx.quit()).unwrap_or_else(|err| fail(err));
+            replay.cx.update(|cx| cx.quit());
         }).detach();
     });
 }

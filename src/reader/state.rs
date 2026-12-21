@@ -667,7 +667,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::ToggleBases => {
             if tab.ui.reader.picker.open() {
                 tab.ui.reader.picker.close();
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             } else if matches!(tab.ui.reader.scope(), Some(Scope::Branch { .. })) {
                 tab.ui.reader.looking = false;
                 tab.ui.reader.picker.start(window, cx);
@@ -675,7 +675,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Base(chosen) => {
             tab.ui.reader.picker.close();
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             let Some(Scope::Branch { base, .. }) = tab.ui.reader.scope() else { return };
             if *base != chosen {
                 proposal::abandon(tab, REBASED);
@@ -834,11 +834,11 @@ fn beside_proposal(action: &Action) -> bool {
 fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     if tab.ui.reader.picker.open() || tab.ui.reader.looking {
         dismiss(&mut tab.ui);
-        view::focus(&tab.ui, window);
+        view::focus(&tab.ui, window, cx);
     } else if crate::find::shown(&tab.ui).is_some() {
         crate::find::dispatch(tab, crate::find::Action::Close, window, cx);
     } else if tab.ui.reader.message.focused(window, cx) {
-        view::focus(&tab.ui, window);
+        view::focus(&tab.ui, window, cx);
     } else if tab.ui.reader.contents {
         tab.ui.reader.contents = false;
         if let Some(open) = tab.ui.reader.open.as_mut() {
@@ -847,8 +847,8 @@ fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     } else if diff_select::current(&tab.ui).is_some() {
         diff_select::dispatch(tab, diff_select::Action::Clear, window, cx);
     } else if tab.ui.reader.open.as_mut().is_some_and(|open| open.prose().is_some() && open.text.link.take().is_some()) {
-        view::focus(&tab.ui, window);
-    } else if proposal::back(tab, window) {
+        view::focus(&tab.ui, window, cx);
+    } else if proposal::back(tab, window, cx) {
     } else if tab.ui.reader.open.as_ref().is_some_and(|open| !open.trail.is_empty()) {
         trail::back(tab, window, cx);
     } else if tab.ui.reader.quiet {
@@ -955,15 +955,15 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
     restyle(&mut tab.ui.reader, look, cx);
     tab.ui.reader.open = Some(Open::new(scope, hidden, focus, under));
     progress::resume(tab, cx);
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     load(tab, cx);
 }
 
-fn close(tab: &mut Tab, window: &mut Window, _: &mut Context<Tab>) {
+fn close(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     let Some(mut open) = shut(&mut tab.ui, CLOSED) else { return };
     match open.focus.take() {
-        Some(focus) => window.focus(&focus),
-        None => view::focus(&tab.ui, window),
+        Some(focus) => window.focus(&focus, cx),
+        None => view::focus(&tab.ui, window, cx),
     }
 }
 

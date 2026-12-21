@@ -729,7 +729,7 @@ fn open(tab: &mut Tab, branch: Option<OsString>, onto: Source, window: &mut Wind
     let Some(repo) = tab.repo.clone() else { return };
     let epoch = tab.epoch;
     tab.ui.rebase_editor.loading = true;
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     let seen = ends.seen.clone();
     Tab::work(
         cx,
@@ -844,7 +844,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 return;
             }
             tab.ui.rebase_editor.open = None;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         _ if editor.starting => return,
         Action::Highlight(index) => {
@@ -1153,7 +1153,7 @@ pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(editor.scroll.clone())
+    .track_scroll(&editor.scroll)
     .flex_1()
     .min_h_0();
     let summary = editor.summary();

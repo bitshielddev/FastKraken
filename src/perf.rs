@@ -200,7 +200,7 @@ pub fn reading(handle: crate::tabs::Front, cx: &mut gpui::AsyncApp) {
         let start = Instant::now();
         let _ = cx.update_window(handle.into(), |_, window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         ms(start.elapsed())
     };
@@ -220,7 +220,7 @@ pub fn drive_offscreen(handle: crate::tabs::Front, cx: &App) {
                 .await;
             let start = Instant::now();
             if cx
-                .update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .is_err()
             {
                 return;

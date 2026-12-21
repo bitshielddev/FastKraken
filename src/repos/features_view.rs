@@ -577,7 +577,7 @@ pub(crate) fn dispatch(tab: &mut Tab, what: Action, window: &mut Window, cx: &mu
             let state = &mut tab.ui.repos.features;
             state.naming = true;
             state.name.update(cx, |name, cx| name.clear(cx));
-            window.focus(&state.name.focus_handle(cx));
+            window.focus(&state.name.focus_handle(cx), cx);
         }
         Action::CancelName => tab.ui.repos.features.naming = false,
         Action::CommitName => {
@@ -611,8 +611,8 @@ pub(crate) fn dispatch(tab: &mut Tab, what: Action, window: &mut Window, cx: &mu
     cx.notify();
 }
 
-pub(crate) fn focus_filter(tab: &Tab, window: &mut Window, cx: &App) {
-    window.focus(&tab.ui.repos.features.filter.focus_handle(cx));
+pub(crate) fn focus_filter(tab: &Tab, window: &mut Window, cx: &mut App) {
+    window.focus(&tab.ui.repos.features.filter.focus_handle(cx), cx);
 }
 
 pub(crate) fn key(tab: &mut Tab, what: crate::navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
@@ -863,7 +863,7 @@ fn body<T: Desk>(app: &T, name: &str, every: &[Row], hosting: bool, cx: &Context
                 }
             }).collect::<Vec<_>>()
         }))
-            .flex_1().min_h_0().track_scroll(state.scroll.clone()))
+            .flex_1().min_h_0().track_scroll(&state.scroll))
 }
 
 fn detail<T: Desk>(app: &T, name: &str, rows: &[Row], width: f32, cx: &Context<T>) -> Stateful<Div> {

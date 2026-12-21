@@ -684,19 +684,19 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::FocusFilter => {
             if tab.ui.browse.open() {
-                window.focus(&tab.ui.browse.filter.focus_handle(cx));
+                window.focus(&tab.ui.browse.filter.focus_handle(cx), cx);
             }
         }
         Action::ClearFilter => {
             tab.ui.browse.filter.clone().update(cx, |field, cx| field.clear(cx));
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Back => {
             if tab.ui.browse.chosen().is_some() {
                 unchoose(tab);
             } else if !tab.ui.browse.query().is_empty() {
                 tab.ui.browse.filter.clone().update(cx, |field, cx| field.clear(cx));
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             } else {
                 close(tab, window, cx);
             }
@@ -750,7 +750,7 @@ fn open(tab: &mut Tab, rev: Rev, window: &mut Window, cx: &mut Context<Tab>) {
     }
     tab.ui.browse.placed = Some(tab.diff_ticket);
     load_folder(tab, PathBuf::new(), cx);
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 fn reveal(tab: &mut Tab, path: PathBuf, cx: &mut Context<Tab>) {
@@ -904,7 +904,7 @@ fn close(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     if tab.ui.selection == owner {
         crate::diff_options::reload(tab, cx);
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 fn load_file(tab: &mut Tab, place: Option<Point<Pixels>>, cx: &mut Context<Tab>) {
@@ -1192,7 +1192,7 @@ fn tree<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(open.scroll.clone())
+    .track_scroll(&open.scroll)
     .flex_1()
     .min_h_0();
     div()

@@ -1180,7 +1180,7 @@ fn table<T: Desk>(app: &T, shown: &Shown, collection: Option<&Collection>, layou
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(scroll.clone())
+                .track_scroll(&scroll)
                 .flex_1()
                 .min_h_0(),
             )

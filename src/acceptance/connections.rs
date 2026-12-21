@@ -132,7 +132,7 @@ impl Replay<'_> {
     }
 
     fn all_connections(&mut self) -> Result<Vec<openai::Connection>> {
-        Ok(self.cx.update(|cx| openai::office(cx).connections())?)
+        Ok(self.cx.update(|cx| openai::office(cx).connections()))
     }
 
     fn told_in_the_form(&mut self) -> Result<String> {
@@ -140,7 +140,7 @@ impl Replay<'_> {
     }
 
     fn relaunched(&mut self) -> Result<()> {
-        Ok(self.cx.update(openai::start_again)?)
+        Ok(self.cx.update(openai::start_again))
     }
 
     async fn generated(&mut self, what: &str) -> Result<String> {
@@ -222,10 +222,10 @@ impl Replay<'_> {
         fake.set(|stage| stage.consent = Consent::Given);
         self.action(act(openai::Action::SignIn(Who::New { client: None })))?;
         let url = self.page_opened("the sign-in to cancel").await?;
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         self.action(act(openai::Action::CopyPage))?;
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))));
         same("The address copied for another browser", &copied.as_deref(), &Some(url.as_str()))?;
         self.key("escape")?;
         same("The form after cancelling", &self.page()?, &Page::Choose)?;
@@ -393,8 +393,8 @@ impl Replay<'_> {
         for _ in 0..8 {
             self.key("tab")?;
             self.cx.update_window(self.tab.into(), |_, window, cx| {
-                window.draw(cx).clear();
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
             })?;
             reached.extend(self.tab.read_with(self.cx, |tab, _| tab.ui.openai.reached())?);
         }
@@ -426,7 +426,7 @@ impl Replay<'_> {
         let first = self.tab.tabs(self.cx)?.1;
         let orchard = Self::sheet(dir, "orchard", Remote::Plain)?;
         let (path, root) = (orchard.root.clone(), orchard.root.clone());
-        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx))?;
+        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx));
         self.until("the work repository in front", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&local("main")).is_some()).await?;
         self.offered_for_real().await?;
         let second = self.tab.tabs(self.cx)?.1;
@@ -521,7 +521,7 @@ impl Replay<'_> {
         self.action(act(openai::Action::Close))?;
         self.previewed("the preview with no connection").await?;
         let directory = home.join(".git");
-        let choice = self.cx.update(|cx| openai::office(cx).chosen(&directory))?;
+        let choice = self.cx.update(|cx| openai::office(cx).chosen(&directory));
         same("What no connection leads to", &(self.payer()?, choice), &(None, Choice::None))?;
 
         self.far_connections_come_into_view()?;

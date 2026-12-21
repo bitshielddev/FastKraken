@@ -50,7 +50,7 @@ pub(crate) fn bar_menu(ui: &Ui) -> gpui::MenuItem {
             gpui::MenuItem::action(commands::title_case(&(command.title)(ui, &Target::Repo)), commands::Run { id: command.id })
         })
         .collect();
-    gpui::MenuItem::submenu(gpui::Menu { name: "Maintenance".into(), items })
+    gpui::MenuItem::submenu(gpui::Menu { name: "Maintenance".into(), items, disabled: false })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

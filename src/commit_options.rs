@@ -204,19 +204,19 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let state = &mut tab.ui.commit_options;
             if state.picking {
                 state.picking = false;
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             } else {
                 state.picking = true;
                 state.pick = None;
                 tab.ui.menu = None;
                 let filter = state.filter.clone();
                 filter.update(cx, |field, cx| field.clear(cx));
-                window.focus(&filter.focus_handle(cx));
+                window.focus(&filter.focus_handle(cx), cx);
             }
         }
         Action::CloseCoauthors => {
             tab.ui.commit_options.picking = false;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::AddCoauthor(author) => {
             tab.ui.commit_options.picking = false;
@@ -225,7 +225,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 let written = with_coauthor(field.text(), &author);
                 field.rewrite(&written, cx);
             });
-            window.focus(&description.focus_handle(cx));
+            window.focus(&description.focus_handle(cx), cx);
         }
     }
     cx.notify();

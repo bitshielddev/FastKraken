@@ -501,7 +501,7 @@ fn show(tab: &mut Tab, request: Option<Request>, window: &mut Window, cx: &mut C
     if request.name.is_empty() {
         follow(tab, cx);
     }
-    window.focus(&tab.ui.cloning.address.focus_handle(cx));
+    window.focus(&tab.ui.cloning.address.focus_handle(cx), cx);
 }
 
 fn list(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -555,12 +555,12 @@ fn pick(tab: &mut Tab, full_name: &str, window: &mut Window, cx: &mut Context<Ta
     state.picked = Some((url.clone(), account.account));
     state.address.update(cx, |address, cx| address.set_text(&url, cx));
     follow(tab, cx);
-    window.focus(&tab.ui.cloning.name.focus_handle(cx));
+    window.focus(&tab.ui.cloning.name.focus_handle(cx), cx);
 }
 
-fn close(tab: &mut Tab, window: &mut Window) {
+fn close(tab: &mut Tab, window: &mut Window, cx: &mut App) {
     tab.ui.cloning.open = false;
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
@@ -579,7 +579,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             show(tab, Some(request), window, cx);
             tab.ui.cloning.linked = true;
         }
-        Action::Close => close(tab, window),
+        Action::Close => close(tab, window, cx),
         Action::ChooseParent => {
             let picker = cx.prompt_for_paths(PathPromptOptions {
                 files: false,
@@ -623,7 +623,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 if choice == Choice::Shallow && field.read(cx).text().trim().is_empty() {
                     field.update(cx, |field, cx| field.set_text("1", cx));
                 }
-                window.focus(&field.focus_handle(cx));
+                window.focus(&field.focus_handle(cx), cx);
             }
         }
         Action::Submit => {
@@ -635,7 +635,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.refuse(format!("{reason}. Cancel it or let it finish before cloning."), cx);
                 return;
             }
-            close(tab, window);
+            close(tab, window, cx);
             start(tab, request, cx);
         }
         Action::Again(request) => {
@@ -658,7 +658,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
             tab.ui.cloning.source = Source::GitHub;
             list(tab, cx);
-            window.focus(&tab.ui.cloning.filter.focus_handle(cx));
+            window.focus(&tab.ui.cloning.filter.focus_handle(cx), cx);
         }
         Action::Source(source) => {
             tab.ui.cloning.source = source;
@@ -667,9 +667,9 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                     if !matches!(tab.ui.cloning.listing, Listing::Ready(_)) {
                         list(tab, cx);
                     }
-                    window.focus(&tab.ui.cloning.filter.focus_handle(cx));
+                    window.focus(&tab.ui.cloning.filter.focus_handle(cx), cx);
                 }
-                Source::Address => window.focus(&tab.ui.cloning.address.focus_handle(cx)),
+                Source::Address => window.focus(&tab.ui.cloning.address.focus_handle(cx), cx),
             }
         }
         Action::Reload => {
@@ -688,7 +688,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.refuse("Open a repository, connect GitHub from Publish to GitHub…, then your repositories are listed here".to_owned(), cx);
                 return;
             }
-            close(tab, window);
+            close(tab, window, cx);
             let again = Some(Box::new(view::Action::Clone(Action::Browse)));
             crate::publish::sign_in(tab, crate::publish::After::Retry(again), cx);
         }

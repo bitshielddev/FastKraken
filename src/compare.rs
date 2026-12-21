@@ -366,7 +366,7 @@ impl Repository {
 }
 
 fn select(tab: &mut Tab, selection: Selection, window: &mut Window, cx: &mut Context<Tab>) {
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     tab.dispatch(view::Action::Select(selection), window, cx);
 }
 
@@ -889,7 +889,7 @@ pub(crate) fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(state.scroll.clone())
+    .track_scroll(&state.scroll)
     .flex_1()
     .min_h_0();
     body.child(header)

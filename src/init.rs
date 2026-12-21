@@ -431,16 +431,16 @@ fn show(tab: &mut Tab, mode: Mode, folder: Option<PathBuf>, window: &mut Window,
     state.name.update(cx, |name, cx| name.set_text("", cx));
     state.branch.update(cx, |field, cx| field.set_text(&branch, cx));
     let field = if mode == Mode::New { &tab.ui.init.name } else { &tab.ui.init.branch };
-    window.focus(&field.focus_handle(cx));
+    window.focus(&field.focus_handle(cx), cx);
     Tab::work(cx, crate::lfs::helper_on_path, |tab, found, cx| {
         tab.ui.init.lfs_found = found;
         cx.notify();
     });
 }
 
-fn close(tab: &mut Tab, window: &mut Window) {
+fn close(tab: &mut Tab, window: &mut Window, cx: &mut App) {
     tab.ui.init.open = false;
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
@@ -455,7 +455,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 state.readme = mode == Mode::New;
             }
         }
-        Action::Close => close(tab, window),
+        Action::Close => close(tab, window, cx),
         Action::Choose => {
             let existing = tab.ui.init.mode == Mode::Existing;
             let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -485,7 +485,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if request.problem().is_some() {
                 return;
             }
-            close(tab, window);
+            close(tab, window, cx);
             start(tab, request, cx);
         }
         Action::Show(path) if tab.repo.is_some() && crate::tabs::present(cx) => {

@@ -673,7 +673,7 @@ fn scrolled(track: &Track, edge: Edge) -> Option<usize> {
     if *rows == 0 || height <= 0. {
         return None;
     }
-    let bottom = -handle.max_offset().height;
+    let bottom = -handle.max_offset().y;
     let mut offset = handle.offset();
     offset.y = match edge {
         Edge::Above => (offset.y + whole_px(*line)).min(px(0.)),
@@ -782,7 +782,7 @@ pub(crate) fn cell<T: Desk>(ui: &Ui, row: usize, part: usize, column: Column, co
             cx.listener(move |app, event: &MouseDownEvent, window, cx| {
                 let unit = Unit::of(event.click_count);
                 let at = hit(app.ui(), window, row, part, column, event.position.x, unit);
-                view::focus(app.ui(), window);
+                view::focus(app.ui(), window, cx);
                 let press = Action::Press {
                     column,
                     spot: Spot { row, at },

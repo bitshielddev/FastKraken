@@ -414,12 +414,12 @@ fn open(tab: &mut Tab, surface: Surface, window: &mut Window, cx: &mut Context<T
     ui.text.unfocus();
     reveal(&mut tab.ui, Some(cx));
     let input = tab.ui.find.input.clone();
-    window.focus(&input.focus_handle(cx));
+    window.focus(&input.focus_handle(cx), cx);
     input.update(cx, |input, cx| input.choose(FieldCommand::SelectAll, window, cx));
 }
 
 fn field(input: &Entity<CommitInput>, window: &mut Window, cx: &mut Context<Tab>) {
-    window.focus(&input.focus_handle(cx));
+    window.focus(&input.focus_handle(cx), cx);
     input.update(cx, |input, cx| input.choose(FieldCommand::SelectAll, window, cx));
 }
 
@@ -452,7 +452,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.ui.find.surface = Some(Surface::Diff);
                 compute(&mut tab.ui);
             }
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Step(delta) if shown(&tab.ui).is_some() => {
             let count = tab.ui.find.hits.len();

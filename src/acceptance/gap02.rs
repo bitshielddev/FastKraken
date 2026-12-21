@@ -1236,7 +1236,7 @@ impl Replay<'_> {
         self.type_ref("v1.0")?;
         self.tab.update(self.cx, |tab, window, cx| {
             let message = tab.ui.refs.message.clone();
-            window.focus(&message.focus_handle(cx));
+            window.focus(&message.focus_handle(cx), cx);
             message.update(cx, |field, cx| field.replace_text_in_range(None, "Reach the summit", window, cx));
         })?;
         self.key("enter")?;
@@ -1258,7 +1258,7 @@ impl Replay<'_> {
         if ticked != (Some(true), true) {
             return Err(format!("Ticking Push to origin left the tick and setting at {ticked:?}").into());
         }
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.refs.input.focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.refs.input.focus_handle(cx), cx))?;
         self.key("enter")?;
         self.until("the tag created and pushed", |tab| {
             tab.ui.refs.draft.is_none()
@@ -1302,7 +1302,7 @@ impl Replay<'_> {
         self.ref_action(refs::Action::TogglePush)?;
         self.key("escape")?;
         self.until("the New tag dialog closed", |tab| tab.ui.refs.draft.is_none()).await?;
-        if self.cx.update(|cx| settings::settings(cx).push_new_tags)? {
+        if self.cx.update(|cx| settings::settings(cx).push_new_tags) {
             return Err("Clearing Push to origin was not remembered".into());
         }
 

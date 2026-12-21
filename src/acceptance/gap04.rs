@@ -1231,7 +1231,7 @@ impl Replay<'_> {
         self.until("pruning turned off", |tab| !tab.ui.sync.prune && tab.ui.notices.newest().is_some_and(|n| n.title == "Fetch keeps deleted remote branches"))
             .await?;
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
-        self.cx.update(|cx| crate::settings::flush(cx))?;
+        self.cx.update(|cx| crate::settings::flush(cx));
         let chosen: serde_json::Value = serde_json::from_slice(&fs::read(state.join("settings.json"))?)?;
         if chosen["prune_on_fetch"] != false {
             return Err(format!("settings.json holds {chosen}").into());

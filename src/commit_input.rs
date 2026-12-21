@@ -4,7 +4,7 @@ mod editing;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, EntityId, EntityInputHandler,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, ShapedLine, ScrollWheelEvent, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, anchored,
+    Point, ShapedLine, ScrollEvent, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, anchored,
     canvas, deferred, div, fill, point, prelude::*, rgb, size,
 };
 use crate::theme::px;
@@ -19,19 +19,14 @@ actions!(
 );
 
 pub fn bindings(cx: &mut App) {
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     let ctx = Some("CommitField");
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-a"), SelectSummary, ctx),
-        KeyBinding::new(&format!("{modifier}-v"), PasteSummary, ctx),
-        KeyBinding::new(&format!("{modifier}-c"), CopySummary, ctx),
-        KeyBinding::new(&format!("{modifier}-x"), CutSummary, ctx),
-        KeyBinding::new(&format!("{modifier}-z"), UndoText, ctx),
-        KeyBinding::new(&format!("{modifier}-shift-z"), RedoText, ctx),
+        KeyBinding::new(crate::view::key("cmd-a", "ctrl-a"), SelectSummary, ctx),
+        KeyBinding::new(crate::view::key("cmd-v", "ctrl-v"), PasteSummary, ctx),
+        KeyBinding::new(crate::view::key("cmd-c", "ctrl-c"), CopySummary, ctx),
+        KeyBinding::new(crate::view::key("cmd-x", "ctrl-x"), CutSummary, ctx),
+        KeyBinding::new(crate::view::key("cmd-z", "ctrl-z"), UndoText, ctx),
+        KeyBinding::new(crate::view::key("cmd-shift-z", "ctrl-shift-z"), RedoText, ctx),
     ]);
 }
 
@@ -706,7 +701,7 @@ impl CommitInput {
     }
 
     pub(crate) fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         close_menu(cx);
         let unit = Unit::of_clicks(event.click_count);
         let at = self.hit_for(event.position, unit);
@@ -757,7 +752,7 @@ impl CommitInput {
     }
 
     fn press_right(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let at = self.hit(event.position);
         let selected = self.selection();
         let word = self.layout.as_ref().filter(|layout| layout.bounds.contains(&event.position)).and_then(|layout| self.mark_at(layout.under(event.position)));
@@ -1042,10 +1037,10 @@ impl CommitInput {
                     at += gap;
                 }
             }
-            let _ = line.shape.paint(point(layout.origin.x, y), line_height, window, cx);
+            let _ = line.shape.paint(point(layout.origin.x, y), line_height, gpui::TextAlign::Left, None, window, cx);
         }
         if let Some(placeholder) = placeholder {
-            let _ = placeholder.paint(bounds.origin, line_height, window, cx);
+            let _ = placeholder.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
         }
         if focused && selection.is_empty() && look.is_none() {
             let caret = layout.point(self.to_display(self.editor.caret));
@@ -1138,7 +1133,7 @@ impl Render for CommitInput {
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
             .when(multiline, |d| {
-                d.on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                d.on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                     let Some(layout) = &this.layout else { return };
                     let scroll = layout.lines.len() as f32 * LINE_HEIGHT;
                     if px(scroll) > layout.bounds.size.height {

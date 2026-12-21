@@ -651,7 +651,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(ui.diff_scroll.clone())
+    .track_scroll(&ui.diff_scroll)
     .flex_1()
     .min_h_0();
     let mut lines = if split || wrapping {
@@ -1213,7 +1213,7 @@ pub(crate) fn drawn(face: &Face, text: &str, highlights: Vec<(Range<usize>, High
     let text = diff_text::expanded(text, face.tab).into_owned();
     div()
         .flex_shrink_0()
-        .flex_grow()
+        .flex_grow_1()
         .h_full()
         .flex()
         .items_center()

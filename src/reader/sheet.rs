@@ -798,7 +798,7 @@ fn page<T: Desk>(ui: &Ui, open: &Open, head: Div, stuck: Option<Stateful<Div>>, 
                 .px(px(SIDE))
                 .overflow_y_scroll()
                 .track_scroll(&text.scroll)
-                .on_scroll_wheel(move |_, _, _| wheel.set(true))
+                .on_scroll(move |_, _, _| wheel.set(true))
                 .child(
                     div()
                         .flex()

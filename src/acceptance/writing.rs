@@ -125,7 +125,7 @@ impl Replay<'_> {
         self.choose(&local(FEATURE), "branch.read")?;
         self.landed("the branch to have written about").await?;
         self.unrehearsed()?;
-        let plan = self.cx.update(|cx| openai::office(cx).connections())?.into_iter().find(|held| held.means == Means::Plan).ok_or("The plan is gone")?.id;
+        let plan = self.cx.update(|cx| openai::office(cx).connections()).into_iter().find(|held| held.means == Means::Plan).ok_or("The plan is gone")?.id;
         self.ask(Step::Open)?;
         self.previewed("the preview before choosing who pays").await?;
         self.action(Action::OpenAi(openai::Action::Connect))?;
@@ -208,10 +208,10 @@ impl Replay<'_> {
     }
 
     fn answer_copied(&mut self) -> Result<Option<String>> {
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         self.ask(Step::CopyAnswer)?;
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))));
         Ok(copied)
     }
 
@@ -252,7 +252,7 @@ impl Replay<'_> {
         self.previewed("the other model").await?;
         let made = self.written(fake, "the article by the other model").await?;
         same("The model that wrote it", &made.body["model"].as_str(), &Some("gpt-second"))?;
-        self.cx.update(openai::start_again)?;
+        self.cx.update(openai::start_again);
         self.ask(Step::Open)?;
         self.previewed("the preview after a relaunch").await?;
         let model = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| tab.ui.reader.preview().and_then(|preview| preview.account()?.model.clone()));
@@ -359,7 +359,7 @@ impl Replay<'_> {
         let count = self.on_air(fake, "a walkthrough behind another tab").await?;
         let other = Self::sheet(dir, "beside", Remote::Absent)?;
         let (path, root) = (other.root.clone(), other.root.clone());
-        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx))?;
+        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx));
         self.until("the other tab in front", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&local("main")).is_some()).await?;
         let second = self.tab.tabs(self.cx)?.1;
         fake.set(|stage| stage.paused = false);
@@ -539,7 +539,7 @@ impl Replay<'_> {
         self.seen("the branch before an account is removed").await?;
         self.ask(Step::Open)?;
         self.previewed("the preview before an account is removed").await?;
-        let (first, before) = (payer(self)?.ok_or("Nobody pays")?, listed(self)?);
+        let (first, before) = (payer(self)?.ok_or("Nobody pays")?, listed(self));
         let second = format!("{first} (2)");
         fake.set(|stage| stage.consent = Consent::WithoutPlan);
         self.action(Action::OpenAi(openai::Action::Connect))?;
@@ -548,9 +548,9 @@ impl Replay<'_> {
         fake.set(|stage| stage.consent = Consent::Given);
         self.signing_in(again, "the plan of the same account allowed").await?;
         self.notice_says(&format!("{first} was already in the list"))?;
-        let repaired = listed(self)?.into_iter().find(|(_, title)| *title == second).ok_or("The repaired sign-in is not listed")?;
+        let repaired = listed(self).into_iter().find(|(_, title)| *title == second).ok_or("The repaired sign-in is not listed")?;
         self.agreed(openai::Action::Remove(repaired.0), "the repaired sign-in removed").await?;
-        same("What is left without it", &listed(self)?, &before)?;
+        same("What is left without it", &listed(self), &before)?;
         let live = fake.set(|stage| stage.live());
         self.tab.update(self.cx, |tab, _, _| {
             let shown: Vec<u64> = tab.ui.notices.items().iter().map(|notice| notice.id).collect();
@@ -559,7 +559,7 @@ impl Replay<'_> {
         self.action(Action::OpenAi(openai::Action::Connect))?;
         self.signing_in(openai::Who::New { client: None }, "the same account signed in twice").await?;
         self.notice_says(&format!("{first} was already in the list"))?;
-        let both = listed(self)?;
+        let both = listed(self);
         let added = both.iter().find(|(id, _)| before.iter().all(|(held, _)| held != id)).cloned().ok_or("The second sign-in is not listed")?;
         same("The second sign-in", &(both.len(), &added.1, payer(self)?, fake.set(|stage| stage.live())), &(before.len() + 1, &second, Some(second.clone()), live + 1))?;
 
@@ -574,7 +574,7 @@ impl Replay<'_> {
         fake.set(|stage| stage.lingering = false);
         self.until("the account removed", |tab| !tab.ui.openai.busy()).await?;
         self.previewed("the preview without the removed account").await?;
-        let left = (listed(self)?, payer(self)?, fake.set(|stage| stage.live()), self.article_there()?, fake.generations().len());
+        let left = (listed(self), payer(self)?, fake.set(|stage| stage.live()), self.article_there()?, fake.generations().len());
         same("What removing leaves", &left, &(before.clone(), None, live, None, count))?;
         self.ask(Step::Generate)?;
         self.previewed("nothing without the removed account").await?;

@@ -284,9 +284,9 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             crate::kit::use_keyboard_focus(true);
             let times = index.max(1);
             window.on_next_frame(move |window, cx| {
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
                 for _ in 0..times {
-                    window.focus_next();
+                    window.focus_next(cx);
                 }
                 window.refresh();
             });
@@ -552,7 +552,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             let at = gpui::point(px(x.parse().unwrap_or(900.)), px(y.parse().unwrap_or(560.)));
             let field = tab.ui.input.clone();
             tab.ui.focus_on_open = false;
-            window.focus(&gpui::Focusable::focus_handle(field.read(cx), cx));
+            window.focus(&gpui::Focusable::focus_handle(field.read(cx), cx), cx);
             field.update(cx, |input, cx| {
                 input.choose(crate::view::commit_input::FieldCommand::SelectAll, window, cx);
                 input.open_menu(at, window, cx);
@@ -564,7 +564,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             let at = gpui::point(px(x.parse().unwrap_or(900.)), px(y.parse().unwrap_or(560.)));
             let field = tab.ui.input.clone();
             tab.ui.focus_on_open = false;
-            window.focus(&gpui::Focusable::focus_handle(field.read(cx), cx));
+            window.focus(&gpui::Focusable::focus_handle(field.read(cx), cx), cx);
             field.update(cx, |input, cx| {
                 if input.select_misspelt(0, cx) && !input.misspelt().is_empty() {
                     input.open_menu(at, window, cx);

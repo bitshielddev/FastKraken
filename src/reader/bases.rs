@@ -48,7 +48,7 @@ impl Picker {
         self.open = true;
         self.pick = None;
         self.filter.update(cx, |field, cx| field.clear(cx));
-        window.focus(&self.filter.focus_handle(cx));
+        window.focus(&self.filter.focus_handle(cx), cx);
     }
 }
 

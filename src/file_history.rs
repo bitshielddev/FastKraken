@@ -718,7 +718,7 @@ fn list<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(open.scroll.clone())
+    .track_scroll(&open.scroll)
     .flex_1()
     .min_h_0();
     let footer = div().flex_shrink_0().px_3().py_2().flex().items_center().border_t_1().border_color(rgb(palette().line));

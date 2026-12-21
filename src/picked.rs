@@ -231,7 +231,7 @@ pub(crate) fn refresh(ui: &mut Ui) {
 fn choose(tab: &mut Tab, picked: Picked<PathBuf>, path: PathBuf, window: &mut Window, cx: &mut Context<Tab>) {
     let selection = Selection::File { path, staged: picked.list == ListId::Staged };
     if tab.ui.selection.as_ref() != Some(&selection) {
-        view::focus(&tab.ui, window);
+        view::focus(&tab.ui, window, cx);
         tab.dispatch(view::Action::Select(selection.clone()), window, cx);
     }
     if tab.ui.selection.as_ref() == Some(&selection) {

@@ -666,7 +666,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.refuse(reason, cx);
             } else if ordinary(cx) < 2 {
                 tab.close(cx);
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             } else {
                 ask(cx, Request::Close(id));
             }
@@ -703,7 +703,7 @@ fn forward(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     tab.wake(cx);
     tab.ui.title_shown = None;
     tab.ui.bar_shown.clear();
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     crate::prompt::refocus(&mut tab.ui);
     mirror(tab, cx);
     let refs = tab.stale.take().unwrap_or(false);
@@ -873,7 +873,7 @@ impl Workspace {
             if !opened {
                 crate::guide::deliver(tab, cx);
             }
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             cx.notify();
         });
         self.sync(cx);
@@ -930,7 +930,7 @@ impl Workspace {
                 if free(front.read(cx)) {
                     front.update(cx, |tab, cx| {
                         tab.open(path, cx);
-                        view::focus(&tab.ui, window);
+                        view::focus(&tab.ui, window, cx);
                     });
                 } else {
                     self.handle(Request::Open { path, then: Box::new(|_, _| {}) }, window, cx);
@@ -1120,7 +1120,7 @@ impl Workspace {
         tab.update(cx, |tab, cx| {
             tab.name = closed.name;
             tab.open(closed.root, cx);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         });
         self.sync(cx);
     }

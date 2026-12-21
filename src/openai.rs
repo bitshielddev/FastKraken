@@ -260,11 +260,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Connect => {
             let directory = tab.repo.as_ref().map(|repo| repo.common_dir().to_owned());
             open(tab, directory, cx);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Add => {
             open(tab, None, cx);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Manage => {
             tab.ui.openai.turn(Page::Closed, cx);
@@ -279,7 +279,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
             _ => {
                 tab.ui.openai.turn(Page::Closed, cx);
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             }
         },
         Action::Back => {
@@ -291,7 +291,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             match office.assign(&directory, id.as_deref()) {
                 Ok(()) if id.is_some() => {
                     tab.ui.openai.turn(Page::Closed, cx);
-                    view::focus(&tab.ui, window);
+                    view::focus(&tab.ui, window, cx);
                 }
                 Ok(()) => tab.ui.openai.told = None,
                 Err(trouble) => tab.ui.openai.told = Some(trouble.text()),
@@ -322,7 +322,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
             tab.ui.openai.turn(Page::Key { replaced, saving: false, told: None }, cx);
             let field = if name.is_some() { &tab.ui.openai.key } else { &tab.ui.openai.name };
-            window.focus(&field.focus_handle(cx));
+            window.focus(&field.focus_handle(cx), cx);
             tab.ui.openai.name.update(cx, |field, cx| field.set_text(&name.unwrap_or_default(), cx));
             tab.ui.openai.endpoint.update(cx, |field, cx| field.set_text(&endpoint.unwrap_or_default(), cx));
         }

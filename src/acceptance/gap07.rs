@@ -129,13 +129,13 @@ impl Replay<'_> {
         self.line_at_the_end(dir).await?;
         self.binary_sizes(dir).await?;
         self.mode_only(dir).await?;
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         let copied = self.copy_from_a_diff(dir).await;
         let copied = match copied {
             Ok(()) => self.copy_part_of_a_message(dir).await,
             failed => failed,
         };
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| ClipboardItem::new_string(String::new()))))?;
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| ClipboardItem::new_string(String::new()))));
         copied?;
         self.comment_coloured_from_the_file(dir).await?;
         self.large_file_plain(dir).await?;
@@ -461,7 +461,7 @@ impl Replay<'_> {
     }
 
     fn clipboard(&mut self) -> Result<Option<String>> {
-        Ok(self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?)
+        Ok(self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())))
     }
 
     async fn clipboard_is(&mut self, after: &str, expected: &str) -> Result<()> {
@@ -628,7 +628,7 @@ impl Replay<'_> {
     }
 
     fn range_bounds(&mut self, field: &Entity<crate::view::CommitInput>, range: std::ops::Range<usize>) -> Result<Bounds<Pixels>> {
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let bounds = self.tab.update(self.cx, |_, window, cx| {
             field.update(cx, |field, cx| field.bounds_for_range(range, Bounds::default(), window, cx))
         })?;
@@ -1077,7 +1077,7 @@ impl Replay<'_> {
         if !header.starts_with("@@ -4,7 +4,7 @@") || shown.lines().any(|line| line.ends_with("/*")) {
             return Err(format!("The hunk of reef.rs is {header:?}, or it shows the comment's opening line").into());
         }
-        let on = self.cx.update(|cx| settings::settings(cx).colour_code)?;
+        let on = self.cx.update(|cx| settings::settings(cx).colour_code);
         if !on {
             return Err("Colouring code is not on by default".into());
         }
@@ -1163,7 +1163,7 @@ impl Replay<'_> {
             settled(tab, "+ Divers stay by the buoys.") && coloured(tab, "+ Divers stay by the buoys.") == Some(comment(" Divers stay by the buoys."))
         })
         .await?;
-        let on = self.cx.update(|cx| settings::settings(cx).colour_code)?;
+        let on = self.cx.update(|cx| settings::settings(cx).colour_code);
         if !on {
             return Err("Turning colours back on did not reach the settings".into());
         }
@@ -1626,7 +1626,7 @@ impl Replay<'_> {
         self.until("the shortcuts sheet", |tab| tab.ui.help.open()).await?;
         self.tab.update(self.cx, |tab, window, cx| {
             tab.ui.help.filter.update(cx, |field, cx| field.set_text("find", cx));
-            window.focus(&tab.ui.modal_focus);
+            window.focus(&tab.ui.modal_focus, cx);
         })?;
         self.key("cmd-f")?;
         let filter = self.tab.update(self.cx, |tab, window, cx| {

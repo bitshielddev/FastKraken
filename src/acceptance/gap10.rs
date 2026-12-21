@@ -429,7 +429,7 @@ impl Replay<'_> {
     fn type_in_description(&mut self, text: &str) -> Result<()> {
         self.tab.update(self.cx, |tab, window, cx| {
             if let Some(second) = tab.ui.prompt.second().cloned() {
-                window.focus(&second.focus_handle(cx));
+                window.focus(&second.focus_handle(cx), cx);
                 second.update(cx, |field, cx| field.replace_text_in_range(None, text, window, cx));
             }
         })?;

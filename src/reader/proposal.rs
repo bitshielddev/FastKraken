@@ -395,7 +395,7 @@ impl Preview<'_> {
     }
 
     pub(crate) fn scrolled(&self) -> (f32, f32) {
-        (-f32::from(self.0.scroll.offset().y), f32::from(self.0.scroll.max_offset().height))
+        (-f32::from(self.0.scroll.offset().y), f32::from(self.0.scroll.max_offset().y))
     }
 
     pub(crate) fn standing(&self, limits: &Limits) -> String {
@@ -874,18 +874,18 @@ fn look(tab: &mut Tab, key: &Key, window: &mut Window, cx: &mut Context<Tab>) {
     open.push(Stop::Proposal(stop.map(Box::new)));
     let aim: Aim = landing.into();
     trail::restore(tab, Kept { at: key.at(), file, guest: None, view, plain: false, aim, list: List::Text, returning: None }, cx);
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut Context<Tab>) {
     if let Step::Open = step {
         show(tab, cx);
-        return view::focus(&tab.ui, window);
+        return view::focus(&tab.ui, window, cx);
     }
     if let Step::Cancel = step {
         abandon(tab, "You cancelled the walkthrough.");
         reread(tab, cx);
-        return view::focus(&tab.ui, window);
+        return view::focus(&tab.ui, window, cx);
     }
     let limits = tab.ui.reader.limits.clone();
     let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.proposing().is_some()) else { return };
@@ -895,17 +895,17 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         Step::Include(..) | Step::IncludeAll(_) | Step::Write(_) | Step::Again | Step::Model(_) if proposal.locked() => {}
         Step::Leave => {
             hide(&mut tab.ui);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Step::Exact(true) if proposal.readable() => {
             if let Some(outgoing) = proposal.outgoing(&limits) {
                 open.unfold(written(&outgoing));
             }
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Step::Exact(_) => {
             open.refold();
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Step::Include(key, on) => {
             proposal.tick(&key, on);
@@ -924,7 +924,7 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
                 Settings::update(cx, |settings| settings.walkthrough = format);
             }
             if open.refold() {
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             }
         }
         Step::Look(key) => look(tab, &key, window, cx),
@@ -960,12 +960,12 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
     }
 }
 
-pub(super) fn back(tab: &mut Tab, window: &mut Window) -> bool {
+pub(super) fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) -> bool {
     let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.proposing().is_some()) else { return false };
     if !open.refold() {
         hide(&mut tab.ui);
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     true
 }
 
@@ -974,7 +974,7 @@ pub(super) fn return_to(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab
     let away = tab.ui.reader.open.as_ref().is_some_and(away);
     if away {
         show(tab, cx);
-        view::focus(&tab.ui, window);
+        view::focus(&tab.ui, window, cx);
     }
     away && tab.ui.reader.proposing()
 }
@@ -984,7 +984,7 @@ pub(super) fn key(open: &mut Open, action: Keyed) {
     if proposal.exact.is_some() {
         return steer::scroll(open, action);
     }
-    let (scroll, most) = (&proposal.scroll, f32::from(proposal.scroll.max_offset().height));
+    let (scroll, most) = (&proposal.scroll, f32::from(proposal.scroll.max_offset().y));
     let (top, height) = (-f32::from(scroll.offset().y), f32::from(scroll.bounds().size.height));
     let wanted = match action {
         Keyed::Step(by) => top + by as f32 * 48.,

@@ -554,7 +554,7 @@ impl Replay<'_> {
     }
 
     fn double_click(&mut self, at: gpui::Point<Pixels>) -> Result<()> {
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let press = MouseDownEvent {
             button: MouseButton::Left,
             position: at,
@@ -567,7 +567,7 @@ impl Replay<'_> {
     }
 
     fn summary_menu_shown(&mut self) -> Result<bool> {
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         Ok(self.tab.read_with(self.cx, |tab, cx| commit_input::menu_shown_for(tab.ui.input.entity_id(), cx))?)
     }
 
@@ -612,10 +612,10 @@ impl Replay<'_> {
         self.key("cmd-shift-z")?;
         self.summary_is("Cmd-Shift-Z", replaced, replaced.len()..replaced.len())?;
 
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
-        self.cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(" at noon\nsharp".to_owned())))?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
+        self.cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(" at noon\nsharp".to_owned())));
         let pasted = self.key("cmd-v");
-        self.cx.update(|cx| cx.write_to_clipboard(saved.clone().unwrap_or_else(|| ClipboardItem::new_string(String::new()))))?;
+        self.cx.update(|cx| cx.write_to_clipboard(saved.clone().unwrap_or_else(|| ClipboardItem::new_string(String::new()))));
         pasted?;
         let lunch = "fix the bistro menu at noon sharp";
         self.summary_is("pasting two lines", lunch, lunch.len()..lunch.len())?;
@@ -659,7 +659,7 @@ impl Replay<'_> {
         self.double_click(gpui::point(last_letter.right() - px(1.), last_letter.center().y))?;
         self.summary_is("double-clicking the right half of bistro's last letter", replaced, bistro.clone())?;
 
-        let clipboard = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        let clipboard = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
         if clipboard != saved.and_then(|item| item.text()) {
             return Err("The clipboard was not put back".into());
         }

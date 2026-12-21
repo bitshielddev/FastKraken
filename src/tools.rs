@@ -321,7 +321,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let custom = id == CUSTOM;
             Settings::update(cx, |s| s.editor = Some(id));
             if custom {
-                tab.ui.tools.command.focus_handle(cx).focus(window);
+                tab.ui.tools.command.focus_handle(cx).focus(window, cx);
             }
         }
         Action::Terminal(id) => {

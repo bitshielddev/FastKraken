@@ -65,7 +65,7 @@ impl Render for Preview {
 }
 
 fn ring(colour: u32) -> Vec<BoxShadow> {
-    vec![BoxShadow { color: rgb(colour).into(), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.) }]
+    vec![BoxShadow { color: rgb(colour).into(), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false }]
 }
 
 pub(crate) fn source<E: StatefulInteractiveElement>(element: E, carried: Carried) -> E {
@@ -610,7 +610,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     }
     match action {
         Action::Drop { dragged, dragged_also, onto, onto_also, at } => {
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             dropped_on(tab, Dropped { dragged, dragged_also, onto, onto_also, ahead: Vec::new() }, at, cx);
         }
         Action::SwitchAndMerge { branch, tip, source } => {
@@ -618,7 +618,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if tab.ui.refs.oid_of(&Target::Branch(branch.clone())) != Some(tip.as_str()) {
                 return;
             }
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             let mut head_ref = OsString::from("refs/heads/");
             head_ref.push(&branch);
             let seen = Seen { head_ref: Some(head_ref), head: Some(tip) };

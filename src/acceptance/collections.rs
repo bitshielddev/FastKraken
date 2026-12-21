@@ -61,7 +61,7 @@ fn raw(path: &Path) -> Value {
 
 impl Replay<'_> {
     pub(super) fn kept_now(&mut self) -> Result<Vec<Collection>> {
-        Ok(self.cx.update(|cx| kept(cx))?)
+        Ok(self.cx.update(|cx| kept(cx)))
     }
 
     fn collection_named(&mut self, name: &str) -> Result<Collection> {
@@ -514,7 +514,7 @@ impl Replay<'_> {
         self.start("OVW21");
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
         let now = self.kept_now()?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let reloaded = settings::reload(&state).collections;
         if reloaded != now {
             return Err(format!("state.json gave back {reloaded:?}, not {now:?}").into());
@@ -540,8 +540,8 @@ impl Replay<'_> {
             settings::Memory::update(cx, |memory| {
                 let _ = collections::rename(&mut memory.collections, trees.id, "Trees");
             })
-        })?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        });
+        self.cx.update(|cx| settings::flush(cx));
         let merged = settings::reload(&state).collections;
         let names: Vec<&str> = merged.iter().map(|collection| collection.name.as_str()).collect();
         let raw_file: Value = serde_json::from_slice(&fs::read(&file)?)?;
@@ -631,25 +631,25 @@ impl Replay<'_> {
         let saved = |id: u64| settings::reload(&state).collections.into_iter().find(|collection| collection.id == id).map(|collection| collection.paths());
         self.action(Action::Collections(collections::Action::Remove(id, larch.to_owned())))?;
         let (notice, _, _) = self.collection_notice("Removed Larch from Cedar").await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let without = vec![members[0].clone(), members[2].clone()];
         if members[1] != larch || saved(id) != Some(without) {
             return Err(format!("After removing Larch from {members:?}, state.json holds {:?}", saved(id)).into());
         }
         self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved(id).as_ref() != Some(&members) || self.collection_id(id)?.paths() != members {
             return Err(format!("Undo after the save keeps {:?} in state.json", saved(id)).into());
         }
         let before = self.kept_now()?;
         self.action(Action::Collections(collections::Action::Delete(trees.id)))?;
         let (notice, _, _) = self.collection_notice("Deleted the collection Trees").await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved(trees.id).is_some() {
             return Err("The deleted collection stayed in state.json".into());
         }
         self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let reloaded = settings::reload(&state).collections;
         let names: Vec<&str> = reloaded.iter().map(|collection| collection.name.as_str()).collect();
         let ours: Vec<Collection> = reloaded.iter().filter(|collection| before.iter().any(|kept| kept.id == collection.id)).cloned().collect();
@@ -752,7 +752,7 @@ impl Replay<'_> {
                     let _ = collections::make(&mut memory.collections, collections::seed(), &format!("Spare {n}"), None, &[]);
                 }
             })
-        })?;
+        });
         self.action(Action::Repos(repos::Action::Pick(larch.to_owned())))?;
         let from_folder = self.tab.read_with(self.cx, |tab, cx| {
             let command = commands::find("collection.from-folder")?;
@@ -766,7 +766,7 @@ impl Replay<'_> {
         self.collection_notice(&crowded).await?;
         self.cx.update(|cx| {
             settings::Memory::update(cx, |memory| memory.collections.retain(|collection| !collection.name.starts_with("Spare ")));
-        })?;
+        });
 
         let crowd = cedar.parent().ok_or("Cedar has no folder")?.join("crowd");
         for n in 0..=collections::MEMBERS {

@@ -775,7 +775,7 @@ fn paper(drawn: Drawn, origin: Option<Rc<Cell<Point<Pixels>>>>) -> (AnyElement, 
                 window.paint_quad(quad);
             }
             for Written { at, height, line } in written {
-                let _ = line.paint(at + bounds.origin, gpui::px(height), window, cx);
+                let _ = line.paint(at + bounds.origin, gpui::px(height), gpui::TextAlign::Left, None, window, cx);
             }
         },
     );
@@ -789,7 +789,7 @@ fn nearest(line: &ShapedLine, x: Pixels) -> usize {
 }
 
 pub(crate) fn press<T: Desk>(app: &mut T, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<T>) {
-    view::focus(app.ui(), window);
+    view::focus(app.ui(), window, cx);
     let press = match hit(app.ui(), window, event.position, None, Unit::of(event.click_count)) {
         Some(spot) => diff_select::Action::Press {
             column: diff_select::Column::Prose,
@@ -907,7 +907,7 @@ pub(crate) fn rolled(ui: &Ui, unit: usize, edge: Edge) -> Option<Spot> {
         Edge::Below if last > top + height => top + line,
         _ => return None,
     };
-    let wanted = wanted.clamp(0., f32::from(text.scroll.max_offset().height));
+    let wanted = wanted.clamp(0., f32::from(text.scroll.max_offset().y));
     text.set_top(wanted);
     let reached = if edge == Edge::Above { wanted } else { wanted + height - 1. };
     let unit = unit_in(prose, galley, unit, reached - text.sight.head);

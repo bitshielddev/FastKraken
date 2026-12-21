@@ -1431,12 +1431,12 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if !tab.ui.repos.drawn.get().sidebar {
                 tab.ui.repos.overlay = true;
             }
-            window.focus(&tab.ui.repos.filter.focus_handle(cx));
+            window.focus(&tab.ui.repos.filter.focus_handle(cx), cx);
         }
         Action::ClearFilter => {
             tab.ui.repos.filter.clone().update(cx, |field, cx| field.clear(cx));
             tab.ui.repos.show = Show::All;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Overlay(on) => tab.ui.repos.overlay = on,
         Action::Keep(path, on) => {
@@ -1473,7 +1473,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::File(file) => {
             peek::open(tab, file, cx);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::MoreFiles(path) => tab.ui.repos.expanded = Some(path),
         Action::Rename(path) => {
@@ -2162,7 +2162,7 @@ fn projects_row<T: Desk>(projects: Option<&Path>, state: &State, cx: &Context<T>
                 .items_center()
                 .gap_2()
                 .child(kit::icon("folder").text_color(rgb(palette().accent)))
-                .child(div().flex_shrink().max_w(px(300.)).min_w(px(60.)).flex().child(kit::fit(folder.display().to_string()).cut(kit::Cut::Start)))
+                .child(div().flex_shrink_1().max_w(px(300.)).min_w(px(60.)).flex().child(kit::fit(folder.display().to_string()).cut(kit::Cut::Start)))
                 .child(
                     div()
                         .id("repos-found")
@@ -2551,7 +2551,7 @@ fn collection_row<T: Desk>(collection: &Collection, looking: bool, cx: &Context<
         .child(
             div()
                 .id("repos-collection-folder")
-                .flex_shrink()
+                .flex_shrink_1()
                 .max_w(px(300.))
                 .min_w(px(60.))
                 .flex()

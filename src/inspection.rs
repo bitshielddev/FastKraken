@@ -715,7 +715,7 @@ pub fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(state.scroll.clone())
+    .track_scroll(&state.scroll)
     .flex_1()
     .min_h_0();
     div()

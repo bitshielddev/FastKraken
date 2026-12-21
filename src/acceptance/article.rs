@@ -177,7 +177,7 @@ impl Replay<'_> {
         let atlas = self.atlas(dir, "told", Remote::Plain).await?;
         let before = kept(&atlas)?;
         let (mark, pages) = (crate::activity::newest(), crate::handoff::opened().len());
-        let chosen = self.cx.update(|cx| settings::settings(cx).walkthrough)?;
+        let chosen = self.cx.update(|cx| settings::settings(cx).walkthrough);
         let courier = Arc::new(Rehearsal::new(Some(Rehearsal::pretend(Means::Plan))));
         courier.answer(crate::reader::atlas_article);
         self.choose(&local(FEATURE), "branch.read")?;
@@ -213,7 +213,7 @@ impl Replay<'_> {
         self.lines_far_down(&atlas, &courier).await?;
         self.read_nothing_hostile(&atlas, &courier).await?;
         self.the_walkthrough_is_gone(&atlas).await?;
-        self.cx.update(|cx| settings::Settings::update(cx, |held| held.walkthrough = chosen))?;
+        self.cx.update(|cx| settings::Settings::update(cx, |held| held.walkthrough = chosen));
         Ok(())
     }
 
@@ -368,7 +368,7 @@ impl Replay<'_> {
             self.ask(Step::Generate)?;
             self.ask(Step::Exact(true))?;
             self.until("the exact text while an answer is written", |tab| tab.ui.reader.preview().is_some_and(|preview| preview.exact().is_some() && preview.sending() == Sending::Going)).await?;
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             courier.hold(false);
             self.until("an answer behind the exact text", |tab| tab.ui.reader.telling() && !tab.ui.reader.proposing()).await?;
             self.landed("an answer behind the exact text").await?;

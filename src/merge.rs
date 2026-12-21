@@ -1069,7 +1069,7 @@ fn source_rows<T: Desk>(state: &State, face: &Face, cx: &mut Context<T>) -> impl
         }),
     )
     .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::FitList)
-    .track_scroll(state.source_scroll.clone())
+    .track_scroll(&state.source_scroll)
     .flex_1()
     .min_h_0();
     rows.style().restrict_scroll_to_axis = Some(true);
@@ -1116,7 +1116,7 @@ fn result_rows<T: Desk>(state: &State, editor: &Editor, face: &Face, cx: &mut Co
         }),
     )
     .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::FitList)
-    .track_scroll(state.result_scroll.clone())
+    .track_scroll(&state.result_scroll)
     .flex_1()
     .min_h_0();
     rows.style().restrict_scroll_to_axis = Some(true);
@@ -1171,7 +1171,7 @@ fn original_pane<T: Desk>(state: &State, editor: &Editor, face: &Face, cx: &mut 
         }),
     )
     .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::FitList)
-    .track_scroll(state.original_scroll.clone())
+    .track_scroll(&state.original_scroll)
     .h(px(count.min(ORIGINAL_ROWS) as f32 * line))
     .flex_shrink_0();
     rows.style().restrict_scroll_to_axis = Some(true);

@@ -60,7 +60,7 @@ impl Replay<'_> {
     }
 
     pub(super) fn focus_desk(&mut self) -> Result<()> {
-        self.tab.update(self.cx, |tab, window, _| crate::view::focus(&tab.ui, window))?;
+        self.tab.update(self.cx, |tab, window, cx| crate::view::focus(&tab.ui, window, cx))?;
         Ok(())
     }
 
@@ -185,7 +185,7 @@ impl Replay<'_> {
         let typed = self.tab.update(self.cx, |tab, window, cx| {
             tab.ui.operation_message.update(cx, |field, cx| {
                 field.set_text("", cx);
-                window.focus(&gpui::Focusable::focus_handle(field, cx));
+                window.focus(&gpui::Focusable::focus_handle(field, cx), cx);
                 field.replace_text_in_range(None, message, window, cx);
                 field.text() == message
             })
@@ -1791,7 +1791,7 @@ impl Replay<'_> {
             return Err(format!("The setting's command read {before:?}, then {after:?}").into());
         }
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
-        self.cx.update(|cx| crate::settings::flush(cx))?;
+        self.cx.update(|cx| crate::settings::flush(cx));
         let chosen: serde_json::Value = serde_json::from_slice(&fs::read(state.join("settings.json"))?)?;
         if chosen["stash_in_the_way"] != true {
             return Err(format!("settings.json holds {chosen}").into());
@@ -1810,7 +1810,7 @@ impl Replay<'_> {
 
         self.action(Action::Run("repo.stash-in-the-way"))?;
         self.until("the setting off", |tab| !tab.ui.autostash.always).await?;
-        self.cx.update(|cx| crate::settings::flush(cx))?;
+        self.cx.update(|cx| crate::settings::flush(cx));
         self.pass();
         Ok(())
     }

@@ -48,6 +48,7 @@ pub fn halo(width: f32) -> Vec<BoxShadow> {
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(spread),
+        inset: false,
     };
     vec![around(palette().accent, 1. + width), around(palette().canvas, 1.)]
 }
@@ -217,13 +218,6 @@ impl Fit {
     }
 }
 
-impl IntoElement for Fit {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Fit {
     type RequestLayoutState = ShapedLine;
     type PrepaintState = ();
@@ -290,11 +284,13 @@ impl Element for Fit {
             return;
         }
         let _ = if whole {
-            line.paint(bounds.origin, bounds.size.height, window, cx)
+            line.paint(bounds.origin, bounds.size.height, gpui::TextAlign::Left, None, window, cx)
         } else {
             self.shortened(line, bounds.size.width, window).paint(
                 bounds.origin,
                 bounds.size.height,
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             )
@@ -854,13 +850,6 @@ pub fn avatar(name: &str) -> Avatar {
     Avatar { initials: initials.into(), email: SharedString::default(), tint: hash as usize, size: px(16.), text: px(8.) }
 }
 
-impl IntoElement for Avatar {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Avatar {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -900,7 +889,7 @@ impl Element for Avatar {
         cx: &mut App,
     ) {
         if let Some(photo) = crate::photos::photo(&self.email, cx) {
-            let _ = window.paint_image(bounds, gpui::Corners::all(self.size / 2.), photo, 0, false);
+            let _ = window.paint_image(bounds, bounds, gpui::Corners::all(self.size / 2.), photo, 0, false);
             return;
         }
         let avatars = palette().avatars;
@@ -925,7 +914,7 @@ impl Element for Avatar {
             bounds.origin.x + (bounds.size.width - line.width) / 2.,
             bounds.origin.y + (bounds.size.height - height) / 2.,
         );
-        let _ = line.paint(origin, height, window, cx);
+        let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
     }
 }
 
@@ -1015,13 +1004,6 @@ struct Lifted {
     spot: Spot,
     right_aligned: bool,
     surface: AnyElement,
-}
-
-impl IntoElement for Lifted {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Lifted {

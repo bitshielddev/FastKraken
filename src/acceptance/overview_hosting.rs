@@ -67,7 +67,7 @@ impl Replay<'_> {
             model.update(cx, |overview, cx| {
                 overview.set_fetching(false, None, fetch::Timing::default(), cx)
             });
-        })?;
+        });
         let base = base.join("hosting");
         fs::create_dir_all(&base)?;
         let map = fs::canonicalize(init(&base, "Field Map")?)?;
@@ -134,7 +134,7 @@ impl Replay<'_> {
             },
         )
         .await?;
-        if !self.cx.update(overview::replay_hosting)? {
+        if !self.cx.update(overview::replay_hosting) {
             return Err("The Overview did not enable its loopback hosting poll".into());
         }
         self.until_overview(

@@ -485,7 +485,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let home = std::env::var_os("HOME").map(PathBuf::from);
             if let Some(problem) = ssh_problem(&typed, crate::environment::host_dirs(), home.as_deref()) {
                 tab.ui.engine.ssh_problem = Some(problem);
-                field.focus_handle(cx).focus(window);
+                field.focus_handle(cx).focus(window, cx);
             } else {
                 repository::use_ssh_program(Some(typed.clone()));
                 Settings::update(cx, |s| s.ssh_command = typed.clone());

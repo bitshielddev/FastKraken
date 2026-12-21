@@ -71,7 +71,7 @@ impl Open {
     pub(super) fn section(&self) -> Option<usize> {
         let told = self.telling()?;
         let text = &self.text;
-        let (top, most) = (text.top(), f32::from(text.scroll.max_offset().height));
+        let (top, most) = (text.top(), f32::from(text.scroll.max_offset().y));
         if let Some(Landing::Block { anchor, .. }) = text.landing
             && let Some(at) = told.sections.iter().position(|section| told.prose.pieces[section.piece].anchor == anchor)
         {
@@ -182,7 +182,7 @@ pub(super) fn tell(tab: &mut Tab, on: bool, window: &mut Window, cx: &mut Contex
             None => open.leaf_text().renew(Landing::Top),
         }
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 fn toggle(tab: &mut Tab, occurrence: usize) {
