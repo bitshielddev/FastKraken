@@ -106,6 +106,18 @@ function measure(entry) {
   tell("view", page.view);
 }
 
+function watchScale() {
+  const same = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+  same.addEventListener(
+    "change",
+    () => {
+      measure();
+      watchScale();
+    },
+    { once: true },
+  );
+}
+
 function zoom(change) {
   const { least, fit } = page.view;
   if (change !== 0 && Math.abs(fitFor(zoomSteps + change, least) - fit) > 1e-6) {
@@ -383,6 +395,7 @@ async function main() {
   } catch {
     observer.observe(stage);
   }
+  watchScale();
   listenToPointer(page);
   listenToTouch(page);
   listenToKeyboard(page);
