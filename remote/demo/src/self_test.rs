@@ -2,16 +2,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::rc::Rc;
+use std::time::Instant;
 
-use fk_remote_host::platform::{Frames, RemotePlatform, TICK};
+use fk_remote_host::platform::RemotePlatform;
+use fk_remote_host::session::{Session, TICK};
 use fk_remote_host::sink::{Outgoing, Sink};
-use fk_remote_host::window::Shared;
-use fk_remote_protocol::{Batch, BatchKind, Binary, Frame, TextureKind, decode};
-use gpui::{
-    App, Application, AtlasTile, KeyDownEvent, Keystroke, Modifiers, MonochromeSprite, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, PolychromeSprite, Quad, Shadow,
-    Underline, point, px, size,
+use fk_remote_protocol::{
+    Batch, BatchKind, Binary, ClientMessage, Frame, Modifiers, MouseButton, TextureKind, decode,
 };
+use gpui::{App, Application, AtlasTile, MonochromeSprite, PolychromeSprite, Quad, Shadow, Underline};
 
 use crate::view;
 
@@ -31,23 +30,41 @@ impl Sink for Collected {
     }
 }
 
+impl Collected {
+    fn last_frame(&self) -> Option<u32> {
+        match decode(self.0.borrow().last()?) {
+            Ok(Binary::Frame(frame)) => Some(frame.header.number),
+            _ => None,
+        }
+    }
+}
+
 pub fn run() {
     let collected = Rc::new(Collected::default());
-    let platform = Rc::new(RemotePlatform::new(collected.clone(), Frames::OnRequest));
-    Application::with_platform(platform.clone()).run(move |cx: &mut App| {
-        let opened = view::open(cx);
+    let platform = Rc::new(RemotePlatform::new());
+    let session = platform.session();
+    Application::with_platform(platform).run(move |cx: &mut App| {
+        let opened = view::open(cx, Default::default());
         let timer = cx.background_executor().clone();
         cx.foreground_executor()
             .spawn(async move {
                 opened.await;
-                let Some(window) = platform.window() else {
+                if session.window().is_none() {
                     println!("FAIL: the remote window was not opened");
                     std::process::exit(1);
-                };
+                }
+                session.connect(0, collected.clone());
+                session.receive(0, crate::first_size(), Instant::now());
                 for tick in 1..=TICKS {
                     timer.timer(TICK).await;
-                    window.request_frame(tick == 1 || tick == 20);
-                    act(&window, tick);
+                    if tick == 20 {
+                        session.force();
+                    }
+                    session.tick(Instant::now());
+                    if let Some(frame) = collected.last_frame() {
+                        session.receive(0, ClientMessage::Ack { frame }, Instant::now());
+                    }
+                    act(&session, tick);
                 }
                 let result = check(&collected.0.borrow());
                 match &result {
@@ -60,30 +77,21 @@ pub fn run() {
     });
 }
 
-fn act(window: &Shared, tick: usize) {
-    let position = point(px(100.), px(300.));
-    let modifiers = Modifiers::default();
+fn act(session: &Session, tick: usize) {
+    let (x, y) = view::TARGET_PLACE.center();
+    let mods = Modifiers::default();
     let button = MouseButton::Left;
+    let send = |message| session.receive(0, message, Instant::now());
     match tick {
         5 => {
-            window.input(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }));
-            window.input(PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position,
-                modifiers,
-                click_count: 1,
-                first_mouse: false,
-            }));
-            window.input(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }));
+            send(ClientMessage::MouseMove { seq: 1, x, y, pressed: None, mods });
+            send(ClientMessage::MouseDown { seq: 2, x, y, button, clicks: 1, mods });
+            send(ClientMessage::MouseUp { seq: 3, x, y, button, clicks: 1, mods });
         }
         10 => {
-            window.input(PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke { modifiers, key: "a".into(), key_char: Some("a".into()) },
-                is_held: false,
-                prefer_character_input: false,
-            }));
+            send(ClientMessage::KeyDown { seq: 4, key: "a".into(), key_char: Some("a".into()), held: false, mods });
         }
-        15 => window.resize(size(px(SECOND_SIZE.0), px(SECOND_SIZE.1)), SECOND_SIZE.2),
+        15 => send(ClientMessage::Resize { width: SECOND_SIZE.0, height: SECOND_SIZE.1, scale: SECOND_SIZE.2 }),
         _ => {}
     }
 }

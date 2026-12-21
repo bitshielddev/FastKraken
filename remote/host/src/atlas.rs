@@ -92,6 +92,16 @@ impl RemoteAtlas {
         self.state.lock().backend.tiles.len()
     }
 
+    pub fn every_message(&self) -> Vec<Vec<u8>> {
+        let backend = &mut self.state.lock().backend;
+        backend.events.clear();
+        backend.tiles.iter().map(|(id, tile)| tile.message(*id)).collect()
+    }
+
+    pub fn forget_changes(&self) {
+        self.state.lock().backend.events.clear();
+    }
+
     pub fn take_messages(&self) -> Vec<Vec<u8>> {
         let backend = &mut self.state.lock().backend;
         let mut unsent = Vec::new();
@@ -194,6 +204,22 @@ mod tests {
         assert_eq!(insert(&atlas, 10, 4), 2);
         assert_eq!(summary(&atlas.take_messages()), [("remove", 1, 0), ("tile", 2, 4)]);
         assert_eq!(atlas.tile_count(), 1);
+    }
+
+    #[test]
+    fn a_new_browser_gets_every_live_tile_and_no_old_news() {
+        let atlas = RemoteAtlas::default();
+        insert(&atlas, 10, 1);
+        insert(&atlas, 11, 2);
+        atlas.take_messages();
+        insert(&atlas, 12, 3);
+        atlas.remove(&image(10));
+        assert_eq!(summary(&atlas.every_message()), [("tile", 2, 2), ("tile", 3, 3)]);
+        assert!(atlas.take_messages().is_empty());
+        insert(&atlas, 13, 4);
+        atlas.forget_changes();
+        assert!(atlas.take_messages().is_empty());
+        assert_eq!(summary(&atlas.every_message()), [("tile", 2, 2), ("tile", 3, 3), ("tile", 4, 4)]);
     }
 
     #[test]

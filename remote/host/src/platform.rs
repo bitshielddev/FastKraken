@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -13,58 +13,100 @@ use gpui::{
     PlatformTextSystem, PlatformWindow, Task, ThermalState, WindowAppearance, WindowParams,
 };
 
-use crate::sink::Sink;
-use crate::window::{RemoteWindow, Shared};
+use crate::server::{Event, Server};
+use crate::session::{Session, TICK, UNATTENDED_TICK};
+use crate::window::RemoteWindow;
 
-pub const TICK: Duration = Duration::from_millis(16);
+const FIRST_SCALE: f32 = 2.;
+const FAREWELL: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Frames {
-    Ticking,
-    OnRequest,
-}
+type QuitCallback = Rc<RefCell<Option<Box<dyn FnMut() -> bool>>>>;
 
 pub struct RemotePlatform {
     inner: Rc<dyn Platform>,
-    sink: Rc<dyn Sink>,
-    frames: Frames,
-    window: RefCell<Option<Rc<Shared>>>,
+    session: Rc<Session>,
+    server: RefCell<Option<Server>>,
     handle: RefCell<Option<AnyWindowHandle>>,
     menus: RefCell<Option<Vec<OwnedMenu>>>,
-    quit: RefCell<Option<Box<dyn FnMut() -> bool>>>,
+    find_text: RefCell<Option<ClipboardItem>>,
+    quit: QuitCallback,
 }
 
 impl RemotePlatform {
-    pub fn new(sink: Rc<dyn Sink>, frames: Frames) -> Self {
+    pub fn new() -> Self {
         Self {
             inner: gpui_platform::current_platform(true),
-            sink,
-            frames,
-            window: RefCell::new(None),
+            session: Rc::new(Session::default()),
+            server: RefCell::new(None),
             handle: RefCell::new(None),
             menus: RefCell::new(None),
-            quit: RefCell::new(None),
+            find_text: RefCell::new(None),
+            quit: QuitCallback::default(),
         }
     }
 
-    pub fn window(&self) -> Option<Rc<Shared>> {
-        self.window.borrow().clone()
+    pub fn serving(server: Server) -> Self {
+        let platform = Self::new();
+        *platform.server.borrow_mut() = Some(server);
+        platform
     }
 
-    fn start_ticking(&self, window: Rc<Shared>) {
+    pub fn session(&self) -> Rc<Session> {
+        self.session.clone()
+    }
+
+    fn start_serving(&self, server: Server) {
+        let executor = self.inner.foreground_executor();
         let timer = self.inner.background_executor();
-        self.inner
-            .foreground_executor()
+        let session = self.session.clone();
+        executor
+            .spawn({
+                let timer = timer.clone();
+                async move {
+                    loop {
+                        timer.timer(if session.is_attended() { TICK } else { UNATTENDED_TICK }).await;
+                        session.tick(Instant::now());
+                    }
+                }
+            })
+            .detach();
+        let session = self.session.clone();
+        let quit = self.quit.clone();
+        executor
             .spawn(async move {
-                let mut force = true;
-                loop {
-                    timer.timer(TICK).await;
-                    window.request_frame(force);
-                    force = false;
+                while let Ok(event) = server.events.recv().await {
+                    let mut next = Some(event);
+                    while let Some(event) = next {
+                        match event {
+                            Event::Connected { id, sink } => session.connect(id, Rc::new(sink)),
+                            Event::Message { id, message } => session.receive(id, message, Instant::now()),
+                            Event::Disconnected { id } => session.disconnect(id),
+                            Event::Stop => return leave(session, quit, timer).await,
+                        }
+                        next = server.events.try_recv().ok();
+                    }
+                    session.catch_up(Instant::now());
                 }
             })
             .detach();
     }
+}
+
+impl Default for RemotePlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn leave(session: Rc<Session>, quit: QuitCallback, timer: BackgroundExecutor) {
+    session.leave("The application has quit.");
+    if let Some(mut callback) = quit.take() {
+        while !callback() {
+            timer.timer(TICK).await;
+        }
+    }
+    timer.timer(FAREWELL).await;
+    std::process::exit(0);
 }
 
 impl Platform for RemotePlatform {
@@ -84,16 +126,8 @@ impl Platform for RemotePlatform {
         self.inner.run(on_finish_launching)
     }
     fn quit(&self) {
-        let callback = self.quit.borrow_mut().take();
-        self.inner
-            .foreground_executor()
-            .spawn(async move {
-                if let Some(mut callback) = callback {
-                    callback();
-                }
-                std::process::exit(0);
-            })
-            .detach();
+        let leaving = leave(self.session.clone(), self.quit.clone(), self.inner.background_executor());
+        self.inner.foreground_executor().spawn(leaving).detach();
     }
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
     fn activate(&self, _ignoring_other_apps: bool) {}
@@ -111,21 +145,23 @@ impl Platform for RemotePlatform {
         *self.handle.borrow()
     }
     fn open_window(&self, handle: AnyWindowHandle, options: WindowParams) -> Result<Box<dyn PlatformWindow>> {
-        if self.window.borrow().is_some() {
+        if self.session.window().is_some() {
             anyhow::bail!("only one remote window is supported");
         }
-        let window = RemoteWindow::new(options, 2., self.sink.clone());
-        *self.window.borrow_mut() = Some(window.0.clone());
+        let window = RemoteWindow::new(options, FIRST_SCALE, self.session.clone());
+        self.session.open(window.0.clone());
         *self.handle.borrow_mut() = Some(handle);
-        if self.frames == Frames::Ticking {
-            self.start_ticking(window.0.clone());
+        if let Some(server) = self.server.take() {
+            self.start_serving(server);
         }
         Ok(Box::new(window))
     }
     fn window_appearance(&self) -> WindowAppearance {
         WindowAppearance::Dark
     }
-    fn open_url(&self, _url: &str) {}
+    fn open_url(&self, url: &str) {
+        self.session.open_url(url);
+    }
     fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         Task::ready(Ok(()))
@@ -174,7 +210,9 @@ impl Platform for RemotePlatform {
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.inner.path_for_auxiliary_executable(name)
     }
-    fn set_cursor_style(&self, _style: CursorStyle) {}
+    fn set_cursor_style(&self, style: CursorStyle) {
+        self.session.set_cursor(style);
+    }
     fn hide_cursor_until_mouse_moves(&self) {}
     fn is_cursor_visible(&self) -> bool {
         true
@@ -183,18 +221,18 @@ impl Platform for RemotePlatform {
         false
     }
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.inner.read_from_clipboard()
+        self.session.read_clipboard()
     }
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.inner.write_to_clipboard(item)
+        self.session.write_clipboard(item);
     }
     #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.inner.read_from_find_pasteboard()
+        self.find_text.borrow().clone()
     }
     #[cfg(target_os = "macos")]
     fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        self.inner.write_to_find_pasteboard(item)
+        *self.find_text.borrow_mut() = Some(item);
     }
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         self.inner.write_credentials(url, username, password)

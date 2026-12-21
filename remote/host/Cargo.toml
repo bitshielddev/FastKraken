@@ -10,6 +10,12 @@ fk_remote_protocol = { path = "../protocol" }
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 anyhow = "1"
+async-channel = "2"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 futures = "0.3"
+getrandom = "0.4"
 parking_lot = "0.12"
+qrcode = { version = "0.15", default-features = false }
 raw-window-handle = "0.6"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }

@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use fk_remote_protocol::FrameHeader;
 use gpui::{
     Bounds, Capslock, DispatchEventResult, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
@@ -11,8 +10,7 @@ use gpui::{
 };
 
 use crate::atlas::RemoteAtlas;
-use crate::encode::encode_frame;
-use crate::sink::{Outgoing, Sink};
+use crate::session::Session;
 
 #[derive(Default)]
 pub struct Callbacks {
@@ -30,18 +28,13 @@ pub struct State {
     pub mouse_position: Point<Pixels>,
     pub modifiers: Modifiers,
     pub input_handler: Option<PlatformInputHandler>,
-    pub title: String,
-    pub active: bool,
-    pub frames: u32,
-    pub handled_seq: u32,
-    pub skipped: Vec<&'static str>,
 }
 
 pub struct Shared {
     pub state: RefCell<State>,
     pub callbacks: RefCell<Callbacks>,
     pub atlas: Arc<RemoteAtlas>,
-    sink: Rc<dyn Sink>,
+    session: Rc<Session>,
 }
 
 impl Shared {
@@ -60,8 +53,38 @@ impl Shared {
         Some(result)
     }
 
+    pub fn size(&self) -> (Size<Pixels>, f32) {
+        let state = self.state.borrow();
+        (state.bounds.size, state.scale_factor)
+    }
+
     pub fn input(&self, event: PlatformInput) -> Option<DispatchEventResult> {
+        {
+            let mut state = self.state.borrow_mut();
+            let (position, modifiers) = match &event {
+                PlatformInput::MouseMove(event) => (Some(event.position), Some(event.modifiers)),
+                PlatformInput::MouseDown(event) => (Some(event.position), Some(event.modifiers)),
+                PlatformInput::MouseUp(event) => (Some(event.position), Some(event.modifiers)),
+                PlatformInput::Scroll(event) => (Some(event.position), Some(event.modifiers)),
+                PlatformInput::Touch(event) => (Some(event.position), None),
+                PlatformInput::ModifiersChanged(event) => (None, Some(event.modifiers)),
+                _ => (None, None),
+            };
+            state.mouse_position = position.unwrap_or(state.mouse_position);
+            state.modifiers = modifiers.unwrap_or(state.modifiers);
+        }
         self.with_callback(|callbacks| &mut callbacks.input, |callback| callback(event))
+    }
+
+    pub fn with_input_handler<R>(&self, invoke: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
+        let mut handler = self.state.borrow_mut().input_handler.take()?;
+        let result = invoke(&mut handler);
+        self.state.borrow_mut().input_handler.get_or_insert(handler);
+        Some(result)
+    }
+
+    pub fn insert(&self, text: &str) {
+        self.with_input_handler(|handler| handler.replace_text_in_range(None, text));
     }
 
     pub fn resize(&self, size: Size<Pixels>, scale_factor: f32) {
@@ -85,38 +108,15 @@ impl Shared {
             },
         );
     }
-
-    fn send_frame(&self, scene: &Scene) {
-        let header = {
-            let mut state = self.state.borrow_mut();
-            state.frames += 1;
-            FrameHeader {
-                number: state.frames,
-                seq: std::mem::take(&mut state.handled_seq),
-                width: state.bounds.size.width.into(),
-                height: state.bounds.size.height.into(),
-                scale: state.scale_factor,
-            }
-        };
-        for message in self.atlas.take_messages() {
-            self.sink.send(Outgoing::Binary(message));
-        }
-        let frame = encode_frame(scene, header);
-        for (kind, count) in frame.skipped {
-            let mut state = self.state.borrow_mut();
-            if !state.skipped.contains(&kind) {
-                state.skipped.push(kind);
-                eprintln!("remote window: {count} {kind} primitives cannot be sent and are left out");
-            }
-        }
-        self.sink.send(Outgoing::Binary(frame.bytes));
-    }
 }
 
 pub struct RemoteWindow(pub Rc<Shared>);
 
 impl RemoteWindow {
-    pub fn new(params: WindowParams, scale_factor: f32, sink: Rc<dyn Sink>) -> Self {
+    pub fn new(params: WindowParams, scale_factor: f32, session: Rc<Session>) -> Self {
+        if let Some(title) = params.titlebar.and_then(|titlebar| titlebar.title) {
+            session.set_title(&title);
+        }
         Self(Rc::new(Shared {
             state: RefCell::new(State {
                 bounds: params.bounds,
@@ -124,15 +124,10 @@ impl RemoteWindow {
                 mouse_position: Point::default(),
                 modifiers: Modifiers::default(),
                 input_handler: None,
-                title: String::new(),
-                active: true,
-                frames: 0,
-                handled_seq: 0,
-                skipped: Vec::new(),
             }),
             callbacks: RefCell::new(Callbacks::default()),
             atlas: Arc::new(RemoteAtlas::default()),
-            sink,
+            session,
         }))
     }
 }
@@ -162,9 +157,7 @@ impl PlatformWindow for RemoteWindow {
     fn content_size(&self) -> Size<Pixels> {
         self.bounds().size
     }
-    fn resize(&mut self, size: Size<Pixels>) {
-        self.0.state.borrow_mut().bounds.size = size;
-    }
+    fn resize(&mut self, _size: Size<Pixels>) {}
     fn scale_factor(&self) -> f32 {
         self.0.state.borrow().scale_factor
     }
@@ -200,7 +193,7 @@ impl PlatformWindow for RemoteWindow {
     }
     fn activate(&self) {}
     fn is_active(&self) -> bool {
-        self.0.state.borrow().active
+        true
     }
     fn visibility(&self) -> WindowVisibility {
         WindowVisibility::Visible
@@ -212,10 +205,10 @@ impl PlatformWindow for RemoteWindow {
         WindowBackgroundAppearance::Opaque
     }
     fn set_title(&mut self, title: &str) {
-        self.0.state.borrow_mut().title = title.to_owned();
+        self.0.session.set_title(title);
     }
     fn get_title(&self) -> String {
-        self.0.state.borrow().title.clone()
+        self.0.session.title()
     }
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
     fn minimize(&self) {}
@@ -249,7 +242,7 @@ impl PlatformWindow for RemoteWindow {
     fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {}
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene) {
-        self.0.send_frame(scene);
+        self.0.session.present(scene, &self.0);
     }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.atlas.clone()
@@ -257,7 +250,9 @@ impl PlatformWindow for RemoteWindow {
     fn is_subpixel_rendering_supported(&self) -> bool {
         false
     }
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
+        self.0.session.caret_may_have_moved();
+    }
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
     }
