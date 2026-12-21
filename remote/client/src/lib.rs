@@ -9,7 +9,7 @@ use std::mem::{align_of, offset_of, size_of};
 use fk_remote_protocol::{Batch, BatchKind, Binary, Frame, FrameHeader, SIZES, TextureKind, Tile, decode};
 use gpui::{
     AtlasKey, AtlasTile, DevicePixels, FontId, GlyphId, ImageId, MonochromeSprite, PaintedPath,
-    PathCurve, PathPaint, PlatformAtlas, Point, PolychromeSprite, Quad, RenderGlyphParams,
+    PathCurve, PathPaint, PlatformAtlas, Point, PolychromeSprite, Primitive, Quad, RenderGlyphParams,
     RenderImageParams, Scene, Shadow, Size, Underline, px,
 };
 use gpui_renderer_wgpu::{
@@ -286,14 +286,30 @@ impl Client {
     fn insert(&mut self, shapes: Shapes) {
         let scene = &mut self.scene;
         match shapes {
-            Shapes::Shadows(items) => items.into_iter().for_each(|item| scene.insert_primitive(item)),
-            Shapes::Quads(items) => items.into_iter().for_each(|item| scene.insert_primitive(item)),
-            Shapes::Paths(items) => items.into_iter().for_each(|item| scene.insert_primitive(item)),
-            Shapes::Underlines(items) => items.into_iter().for_each(|item| scene.insert_primitive(item)),
-            Shapes::Monochrome(items) => items.into_iter().for_each(|item| scene.insert_primitive(item)),
-            Shapes::Polychrome(items) => items.into_iter().for_each(|item| scene.insert_primitive(item)),
+            Shapes::Shadows(items) => insert_layer(scene, items),
+            Shapes::Quads(items) => insert_layer(scene, items),
+            Shapes::Paths(items) => insert_layer(scene, items),
+            Shapes::Underlines(items) => insert_layer(scene, items),
+            Shapes::Monochrome(items) => {
+                for items in items.chunk_by(|one, next| one.tile.texture_id == next.tile.texture_id) {
+                    insert_layer(scene, items.iter().copied());
+                }
+            }
+            Shapes::Polychrome(items) => {
+                for items in items.chunk_by(|one, next| one.tile.texture_id == next.tile.texture_id) {
+                    insert_layer(scene, items.iter().copied());
+                }
+            }
         }
     }
+}
+
+fn insert_layer(scene: &mut Scene, items: impl IntoIterator<Item = impl Into<Primitive>>) {
+    scene.push_layer();
+    for item in items {
+        scene.insert_primitive(item);
+    }
+    scene.pop_layer();
 }
 
 #[wasm_bindgen(start)]
