@@ -638,6 +638,7 @@ dependencies = [
  "gpui",
  "gpui_renderer_wgpu",
  "js-sys",
+ "log",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

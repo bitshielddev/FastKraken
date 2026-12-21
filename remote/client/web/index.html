@@ -2,15 +2,28 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
 <title>FastKraken</title>
-<style>
-html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1b1f; }
-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
-</style>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
-<canvas id="screen" tabindex="0"></canvas>
+<div id="stage" tabindex="0">
+<canvas id="screen"></canvas>
+<textarea id="typing" inputmode="none" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1" aria-label="Text"></textarea>
+</div>
+<div id="bar" hidden>
+<button type="button" id="keyboard" aria-label="Keyboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"></rect><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"></path></svg></button>
+<button type="button" id="escape">Esc</button>
+<button type="button" id="smaller" aria-label="Smaller">A&minus;</button>
+<button type="button" id="larger" aria-label="Larger">A+</button>
+</div>
+<div id="note" role="status" hidden><span></span><button type="button"></button></div>
+<div id="offer" role="status" hidden><span></span><a target="_blank" rel="noopener noreferrer"></a><button type="button" id="copy">Copy</button><button type="button" id="dismiss" aria-label="Dismiss">&times;</button></div>
+<pre id="stats" hidden></pre>
 <script type="module" src="./main.js"></script>
 </body>
 </html>

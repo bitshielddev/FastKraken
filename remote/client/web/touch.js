@@ -1,0 +1,256 @@
+import { capture, place } from "./input.js";
+
+const HOLD_TIME = 500;
+const HOLD_DISTANCE = 8;
+const TAP_ANSWER_TIME = 700;
+const KEYBOARD_HEIGHT = 80;
+const FILLER = " ".repeat(32);
+const FILLER_LEAST = 8;
+const TYPED_MOST = 400;
+const NO_MODIFIERS = { control: false, alt: false, shift: false, platform: false };
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function characters(text) {
+  return Array.from(graphemes.segment(text), ({ segment }) => segment);
+}
+
+function press(page, key) {
+  page.input({ type: "key_down", key, key_char: null, held: false, mods: NO_MODIFIERS });
+  page.input({ type: "key_up", key, mods: NO_MODIFIERS });
+}
+
+export function listenToTouch(page) {
+  const typing = createTyping(page);
+  listenToFingers(page, typing);
+  listenToButtons(page, typing);
+}
+
+function listenToFingers(page, typing) {
+  const { stage } = page;
+  const fingers = new Map();
+  let nextId = Date.now();
+
+  function touch(finger, phase, event) {
+    page.input({ type: "touch", id: finger.id, phase, ...place(page, event) });
+  }
+
+  function forget(pointerId) {
+    const finger = fingers.get(pointerId);
+    clearTimeout(finger?.timer);
+    fingers.delete(pointerId);
+    return finger;
+  }
+
+  function hold(finger) {
+    finger.held = true;
+    touch(finger, "cancelled", finger.start);
+    const at = { ...place(page, finger.start), mods: NO_MODIFIERS };
+    page.input({ type: "mouse_move", pressed: null, ...at });
+    page.input({ type: "mouse_down", button: "right", clicks: 1, ...at });
+    page.input({ type: "mouse_up", button: "right", clicks: 1, ...at });
+  }
+
+  stage.addEventListener("pointerdown", (event) => {
+    if (event.pointerType !== "touch") return;
+    event.preventDefault();
+    typing.touched();
+    const start = { clientX: event.clientX, clientY: event.clientY };
+    const finger = { id: nextId, start, moved: false, held: false, timer: 0 };
+    nextId += 1;
+    capture(stage, event);
+    for (const other of fingers.values()) clearTimeout(other.timer);
+    if (fingers.size === 0) finger.timer = setTimeout(hold, HOLD_TIME, finger);
+    fingers.set(event.pointerId, finger);
+    touch(finger, "started", start);
+  });
+
+  stage.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "touch") return;
+    event.preventDefault();
+    const finger = fingers.get(event.pointerId);
+    if (!finger || finger.held) return;
+    if (!finger.moved) {
+      const distance = Math.hypot(event.clientX - finger.start.clientX, event.clientY - finger.start.clientY);
+      if (distance <= HOLD_DISTANCE) return;
+      finger.moved = true;
+      clearTimeout(finger.timer);
+    }
+    touch(finger, "moved", event);
+  });
+
+  stage.addEventListener("pointerup", (event) => {
+    if (event.pointerType !== "touch") return;
+    event.preventDefault();
+    const finger = forget(event.pointerId);
+    if (!finger || finger.held) return;
+    if (!finger.moved) typing.tapped();
+    touch(finger, "ended", finger.moved ? event : finger.start);
+  });
+
+  stage.addEventListener("pointercancel", (event) => {
+    if (event.pointerType !== "touch") return;
+    const finger = forget(event.pointerId);
+    if (finger && !finger.held) touch(finger, "cancelled", event);
+  });
+
+  page.observers.add((kind) => {
+    if (kind !== "closed") return;
+    for (const pointerId of [...fingers.keys()]) forget(pointerId);
+  });
+}
+
+function createTyping(page) {
+  const { stage } = page;
+  const area = document.getElementById("typing");
+  let active = false;
+  let caret = null;
+  let known = "";
+  let composing = false;
+  let enterSent = false;
+  let tapTime = -Infinity;
+
+  function fill() {
+    known = FILLER;
+    composing = false;
+    area.value = FILLER;
+    area.setSelectionRange(FILLER.length, FILLER.length);
+  }
+
+  function fillIfNeeded() {
+    if (composing) return;
+    const filler = known.length - known.trimStart().length;
+    if (filler < FILLER_LEAST || known.length > FILLER.length + TYPED_MOST) fill();
+  }
+
+  function armed() {
+    return area.getAttribute("inputmode") !== "none";
+  }
+
+  function onScreen() {
+    const viewport = window.visualViewport;
+    return Boolean(viewport) && window.innerHeight - viewport.height * viewport.scale > KEYBOARD_HEIGHT;
+  }
+
+  function follow() {
+    if (!caret) return;
+    const { fit, cssWidth, cssHeight } = page.view;
+    const height = Math.max(1, caret.height / fit);
+    area.style.left = `${Math.min(Math.max(caret.x / fit, 0), cssWidth - 1)}px`;
+    area.style.top = `${Math.min(Math.max(caret.y / fit, 0), Math.max(0, cssHeight - height))}px`;
+    area.style.height = `${height}px`;
+  }
+
+  function open() {
+    area.setAttribute("inputmode", "text");
+    follow();
+    fill();
+    if (document.activeElement === area) area.blur();
+    area.focus({ preventScroll: false });
+  }
+
+  function close() {
+    area.setAttribute("inputmode", "none");
+    if (document.activeElement !== area) return;
+    area.blur();
+    stage.focus({ preventScroll: true });
+  }
+
+  function textInput({ active: wanted, x, y, width, height }) {
+    const began = wanted && !active;
+    active = wanted;
+    caret = wanted ? { x, y, width, height } : null;
+    if (!page.touch) return;
+    if (!wanted) {
+      close();
+    } else if (began || (performance.now() - tapTime < TAP_ANSWER_TIME && !onScreen())) {
+      open();
+    } else {
+      follow();
+    }
+  }
+
+  function edited() {
+    const value = area.value;
+    const before = characters(known);
+    const after = characters(value);
+    let shared = 0;
+    while (shared < before.length && before[shared] === after[shared]) shared += 1;
+    known = value;
+    for (let count = before.length - shared; count > 0; count -= 1) press(page, "backspace");
+    const added = after.slice(shared).join("");
+    if (added === "\n") press(page, "enter");
+    else if (added) page.input({ type: "text", text: added });
+    fillIfNeeded();
+  }
+
+  function isUnclear(event) {
+    return event.isComposing || event.keyCode === 229 || event.key === "Unidentified";
+  }
+
+  area.addEventListener("keydown", (event) => {
+    enterSent = false;
+    if (isUnclear(event)) event.stopPropagation();
+    else if (event.key === "Enter") enterSent = true;
+  });
+  area.addEventListener("keyup", (event) => {
+    if (isUnclear(event)) event.stopPropagation();
+  });
+  area.addEventListener("beforeinput", (event) => {
+    if (event.inputType !== "insertLineBreak" && event.inputType !== "insertParagraph") return;
+    event.preventDefault();
+    if (!enterSent) press(page, "enter");
+    enterSent = false;
+  });
+  area.addEventListener("input", edited);
+  area.addEventListener("compositionstart", () => {
+    composing = true;
+  });
+  area.addEventListener("compositionend", () => {
+    composing = false;
+    edited();
+  });
+
+  page.observers.add((kind, detail) => {
+    if (kind === "message" && detail.type === "text_input") textInput(detail);
+    if (kind === "view") follow();
+  });
+  fill();
+
+  return {
+    touched() {
+      fill();
+      if (armed() && !onScreen()) area.setAttribute("inputmode", "none");
+    },
+    tapped() {
+      tapTime = performance.now();
+    },
+    toggle() {
+      if (armed() && document.activeElement === area && onScreen()) close();
+      else open();
+    },
+  };
+}
+
+function listenToButtons(page, typing) {
+  const bar = document.getElementById("bar");
+  const button = (name) => document.getElementById(name);
+
+  function zoom(change) {
+    const { smaller, larger } = page.zoom(change);
+    button("smaller").disabled = !smaller;
+    button("larger").disabled = !larger;
+  }
+
+  for (const type of ["pointerdown", "mousedown"]) {
+    bar.addEventListener(type, (event) => event.preventDefault());
+  }
+  button("keyboard").addEventListener("click", () => typing.toggle());
+  button("escape").addEventListener("click", () => press(page, "escape"));
+  button("smaller").addEventListener("click", () => zoom(1));
+  button("larger").addEventListener("click", () => zoom(-1));
+  page.observers.add((kind) => {
+    if (kind === "view") zoom(0);
+  });
+  zoom(0);
+}
