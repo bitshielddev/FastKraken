@@ -76,7 +76,8 @@ impl RemotePlatform {
                         Event::Disconnected { id } => session.disconnect(id),
                         Event::Stop => return leave(session, quit, timer).await,
                     }
-                    event = server.events.try_recv().ok();
+                    let must_draw = session.next_tick_in(Instant::now()).is_zero();
+                    event = if must_draw { None } else { server.events.try_recv().ok() };
                 }
                 session.advance(Instant::now());
             }

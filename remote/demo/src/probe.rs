@@ -10,6 +10,7 @@ use fk_remote_host::platform::RemotePlatform;
 use fk_remote_host::server::{self, SHOTS_VARIABLE, Server};
 use fk_remote_protocol::{ClientMessage, HostMessage, Modifiers, MouseButton, SIZES, TouchPhase};
 use gpui::{App, Application};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
@@ -23,6 +24,10 @@ type Outcome = Result<String, String>;
 
 const MOMENT: Duration = Duration::from_millis(300);
 const EMPTY_PLACE: (f32, f32) = (300., 560.);
+const FAST_INPUTS: u32 = 40_000;
+const UNFINISHED: usize = 80;
+const UNFINISHED_BYTES: usize = 64 * 1024;
+const UNFINISHED_PATIENCE: Duration = Duration::from_secs(25);
 const TYPED_MARK: &str = "typed-mark-5309";
 const PASTED_MARK: &str = "pasted-mark-5309";
 const REFUSED_MARK: &str = "refused-mark-5309";
@@ -211,6 +216,7 @@ impl Probe {
             "another Origin is refused with 403" => origins,
             "a wrong or missing token is refused with 401" => tokens,
             "paths outside the client are refused with 404" => paths,
+            "requests that are never finished do not pile up" => unfinished_requests,
             "the debug endpoints save what they are sent" => debug_endpoints,
             "the right token brings hello, tiles and one frame" => first_picture,
             "nothing is sent while nothing happens" => silence,
@@ -233,6 +239,7 @@ impl Probe {
             "a second hello brings the whole picture again" => second_hello,
             "unusable messages change nothing" => unusable_messages,
             "a slow browser gets the newest picture and no queue" => pacing,
+            "fast input does not hold the picture back" => fast_input,
             "an unchanged picture is not sent again" => repeats,
             "a new connection replaces the old one" => replacement,
             "ten connections each get a whole picture" => ten_connections,
@@ -409,6 +416,37 @@ impl Probe {
         Ok(String::new())
     }
 
+    async fn unfinished_requests(&mut self) -> Outcome {
+        let (host, _) = self.local();
+        let started = Instant::now();
+        let mut unfinished = Vec::new();
+        for _ in 0..UNFINISHED {
+            let connecting = TcpStream::connect(("127.0.0.1", self.port)).await;
+            let mut connection = connecting.map_err(anyhow_text)?;
+            let half = format!("GET / HTTP/1.1\r\nHost: {host}\r\n");
+            connection.write_all(half.as_bytes()).await.map_err(anyhow_text)?;
+            unfinished.push(connection);
+        }
+        let mut answered = None;
+        while answered.is_none() && started.elapsed() < UNFINISHED_PATIENCE {
+            answered = self.status(request("GET", "/", &[("Host", &host)], "")).await.ok();
+        }
+        ensure!(answered == Some(200), "a whole request was not answered");
+        let waited = started.elapsed();
+        for mut connection in unfinished {
+            let left = UNFINISHED_PATIENCE.saturating_sub(started.elapsed());
+            let ended = timeout(left, connection.read_to_end(&mut Vec::new())).await;
+            ensure!(ended.is_ok(), "an unfinished request was still open after {UNFINISHED_PATIENCE:?}");
+        }
+        let ended = started.elapsed().as_secs_f32();
+        let mut long = TcpStream::connect(("127.0.0.1", self.port)).await.map_err(anyhow_text)?;
+        let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Long: {}", "a".repeat(UNFINISHED_BYTES));
+        long.write_all(head.as_bytes()).await.ok();
+        let mut answer = Vec::new();
+        timeout(PATIENCE, long.read_to_end(&mut answer)).await.map_err(|_| "a head without end was read on")?.ok();
+        Ok(format!("{UNFINISHED} ended after {ended:.0} s, a whole one was answered after {:.1} s", waited.as_secs_f32()))
+    }
+
     async fn debug_endpoints(&mut self) -> Outcome {
         let (host, origin) = self.local();
         let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
@@ -579,6 +617,13 @@ impl Probe {
         browser.key("left", None, PLAIN).await;
         browser.text("ab").await;
         self.until(&mut browser, "the text in the middle", |seen| seen.text == "hello abé🙂").await?;
+        browser.key("end", None, PLAIN).await;
+        browser.text("👍🏽").await;
+        self.until(&mut browser, "an emoji of two parts", |seen| seen.text == "hello abé🙂👍🏽").await?;
+        browser.key("backspace", None, PLAIN).await;
+        self.until(&mut browser, "the whole emoji deleted", |seen| seen.text == "hello abé🙂").await?;
+        browser.text("\r\none\ntwo").await;
+        self.until(&mut browser, "one line", |seen| seen.text == "hello abé🙂 one two").await?;
         Ok(String::new())
     }
 
@@ -836,6 +881,20 @@ impl Probe {
         ensure!(browser.pictures.len() - frames == 3, "{} frames", browser.pictures.len() - frames);
         ensure!(self.seen().keys == keys + &"k".repeat(30) + "m", "keys were lost");
         Ok(format!("{:.2} s between frames without an acknowledgement", gap.as_secs_f32()))
+    }
+
+    async fn fast_input(&mut self) -> Outcome {
+        let mut browser = self.open().await?;
+        browser.click(TARGET_PLACE, MouseButton::Left).await;
+        browser.watch(MOMENT).await;
+        let frames = browser.pictures.len();
+        browser.flood(LIST_PLACE, FAST_INPUTS).await;
+        let drawn = browser.pictures.len() - frames;
+        ensure!(drawn >= 2, "{drawn} frames while {FAST_INPUTS} inputs arrived");
+        browser.click(TARGET_PLACE, MouseButton::Left).await;
+        let last = browser.last_seq();
+        browser.wait("the last input", |browser| browser.picture().is_some_and(|picture| picture.header.seq == last)).await?;
+        Ok(format!("{drawn} frames while {FAST_INPUTS} inputs arrived"))
     }
 
     async fn repeats(&mut self) -> Outcome {

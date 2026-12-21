@@ -8,6 +8,7 @@ use gpui::{
     Style, Styled, TextAlign, TextRun, UTF16Selection, Window, actions, div, fill, hsla, point, px,
     relative, rgb, rgba, size,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     demo,
@@ -66,11 +67,11 @@ impl Field {
     }
 
     fn before(&self, offset: usize) -> usize {
-        self.content[..offset].char_indices().next_back().map_or(0, |(at, _)| at)
+        self.content[..offset].grapheme_indices(true).next_back().map_or(0, |(at, _)| at)
     }
 
     fn after(&self, offset: usize) -> usize {
-        self.content[offset..].chars().next().map_or(offset, |character| offset + character.len_utf8())
+        self.content[offset..].graphemes(true).next().map_or(offset, |character| offset + character.len())
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -155,7 +156,7 @@ impl Field {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            self.replace_text_in_range(None, &text, window, cx);
         }
     }
 
@@ -178,7 +179,7 @@ impl Field {
     fn offset_at(&self, position: Point<Pixels>) -> usize {
         match (&self.bounds, &self.line) {
             (Some(bounds), Some(line)) if !self.content.is_empty() => {
-                line.closest_index_for_x(position.x - bounds.left()).min(self.content.len())
+                self.content.floor_char_boundary(line.closest_index_for_x(position.x - bounds.left()))
             }
             _ => 0,
         }
@@ -212,6 +213,7 @@ impl Field {
             .map(|range| self.range_from_utf16(&range))
             .or(self.marked.take())
             .unwrap_or(self.selected.clone());
+        let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
         self.content = format!("{}{text}{}", &self.content[..range.start], &self.content[range.end..]).into();
         let end = range.start + text.len();
         self.selected = end..end;

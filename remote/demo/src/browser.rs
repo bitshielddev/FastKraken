@@ -200,6 +200,22 @@ impl Browser {
         self.send(ClientMessage::Scroll { seq, x, y, dx: 0., dy, lines, mods: PLAIN }).await;
     }
 
+    pub async fn flood(&mut self, place: Place, count: u32) {
+        let (x, y) = place.center();
+        for turn in 0..count {
+            self.seq += 1;
+            let dy = if turn % 400 < 200 { -30. } else { 30. };
+            let message = ClientMessage::Scroll { seq: self.seq, x, y, dx: 0., dy, lines: false, mods: PLAIN };
+            if self.socket.feed(Message::text(message.to_json())).await.is_err() {
+                self.closed = true;
+            }
+            if turn % 200 == 0 {
+                self.watch(Duration::ZERO).await;
+            }
+        }
+        self.socket.flush().await.ok();
+    }
+
     pub async fn touch(&mut self, id: u64, phase: TouchPhase, (x, y): (f32, f32)) {
         let seq = self.next_seq();
         self.send(ClientMessage::Touch { seq, id, phase, x, y }).await;

@@ -1225,6 +1225,7 @@ dependencies = [
  "parking_lot",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1239,6 +1240,8 @@ dependencies = [
  "getrandom 0.4.4",
  "gpui",
  "gpui_platform",
+ "hyper",
+ "hyper-util",
  "parking_lot",
  "qrcode",
  "raw-window-handle",

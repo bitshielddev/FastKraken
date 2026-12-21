@@ -8,6 +8,7 @@ use gpui::{
 };
 
 const OUTSIDE: Point<Pixels> = Point { x: px(-1.), y: px(-1.) };
+const FARTHEST: f32 = 100_000.;
 
 #[derive(Default)]
 pub struct Held {
@@ -39,7 +40,7 @@ pub fn is_sound(message: &ClientMessage) -> bool {
         ClientMessage::Scroll { x, y, dx, dy, .. } => [*x, *y, *dx, *dy],
         _ => return true,
     };
-    numbers.iter().all(|number| number.is_finite())
+    numbers.iter().all(|number| number.abs() <= FARTHEST)
 }
 
 pub fn typed_text(mods: protocol::Modifiers, key_char: Option<&str>, mac: bool) -> Option<String> {
@@ -137,6 +138,7 @@ impl Held {
 
     fn touch(&mut self, id: u64, phase: protocol::TouchPhase, position: Point<Pixels>) -> Option<PlatformInput> {
         let (touch, phase) = match phase {
+            protocol::TouchPhase::Started if self.touches.contains_key(&id) => return None,
             protocol::TouchPhase::Started => {
                 self.next_touch += 1;
                 let touch = TouchId(self.next_touch);
@@ -227,6 +229,7 @@ mod tests {
         let read = |json: &str| ClientMessage::from_json(json).unwrap();
         assert!(is_sound(&read(r#"{"type":"touch","seq":1,"id":1,"phase":"moved","x":1,"y":2}"#)));
         assert!(!is_sound(&read(r#"{"type":"touch","seq":1,"id":1,"phase":"moved","x":1e300,"y":2}"#)));
+        assert!(!is_sound(&read(r#"{"type":"touch","seq":1,"id":1,"phase":"moved","x":1,"y":-1e6}"#)));
         let scroll = r#"{"type":"scroll","seq":1,"x":1,"y":1,"dx":0,"dy":DY,"lines":false,"mods":{"control":false,"alt":false,"shift":false,"platform":false}}"#;
         assert!(is_sound(&read(&scroll.replace("DY", "-4.5"))));
         assert!(!is_sound(&read(&scroll.replace("DY", "-1e300"))));
@@ -253,6 +256,16 @@ mod tests {
         assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Ended, 6.), None);
         assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Started, 7.), Some((2, TouchPhase::Started, at(7.))));
         assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Ended, 7.), Some((2, TouchPhase::Ended, at(7.))));
+    }
+
+    #[test]
+    fn a_touch_starts_only_once() {
+        let mut held = Held::default();
+        let at = |y: f32| point(px(1.), px(y));
+        assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Started, 5.), Some((1, TouchPhase::Started, at(5.))));
+        assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Started, 9.), None);
+        assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Ended, 6.), Some((1, TouchPhase::Ended, at(6.))));
+        assert_eq!(touch(&mut held, 1, protocol::TouchPhase::Started, 7.), Some((2, TouchPhase::Started, at(7.))));
     }
 
     #[test]

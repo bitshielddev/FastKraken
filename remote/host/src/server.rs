@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -6,20 +7,24 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::serve::ListenerExt;
 use fk_remote_protocol::ClientMessage;
 use futures::{SinkExt, StreamExt};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::{EcLevel, QrCode};
+use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::{Instant, interval_at, sleep_until, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
 
 use crate::files::StaticFiles;
 use crate::guard::{self, Token};
@@ -28,6 +33,10 @@ use crate::sink::{Outgoing, Sink};
 pub const DEFAULT_PORT: u16 = 8137;
 pub const SHOTS_VARIABLE: &str = "FASTKRAKEN_REMOTE_SHOTS";
 
+const MOST_CONNECTIONS: usize = 64;
+const LARGEST_HEAD: usize = 16 * 1024;
+const LONGEST_HEAD: Duration = Duration::from_secs(10);
+const PAUSE_WITHOUT_FILES: Duration = Duration::from_millis(250);
 const LARGEST_MESSAGE: usize = 32 * 1024 * 1024;
 const QUEUED_EVENTS: usize = 1024;
 const PING_EVERY: Duration = Duration::from_secs(10);
@@ -126,11 +135,34 @@ impl Server {
 }
 
 async fn run(listener: std::net::TcpListener, context: Arc<Context>) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(|connection| {
-        connection.set_nodelay(true).ok();
-    });
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     tokio::spawn(stop_on_signal(context.events.clone()));
-    axum::serve(listener, Router::new().fallback(answer).with_state(context)).await
+    let places = Arc::new(Semaphore::new(MOST_CONNECTIONS));
+    while let Ok(place) = places.clone().acquire_owned().await {
+        match listener.accept().await {
+            Ok((connection, _)) => {
+                connection.set_nodelay(true).ok();
+                tokio::spawn(serve_connection(connection, context.clone(), place));
+            }
+            Err(_) => sleep(PAUSE_WITHOUT_FILES).await,
+        }
+    }
+    Ok(())
+}
+
+async fn serve_connection(connection: TcpStream, context: Arc<Context>, _place: OwnedSemaphorePermit) {
+    let service = service_fn(move |request: Request<Incoming>| {
+        let context = context.clone();
+        async move { Ok::<_, Infallible>(answer(context, request.map(Body::new)).await) }
+    });
+    http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(LONGEST_HEAD)
+        .max_buf_size(LARGEST_HEAD)
+        .serve_connection(TokioIo::new(connection), service)
+        .with_upgrades()
+        .await
+        .ok();
 }
 
 async fn stop_on_signal(events: async_channel::Sender<Event>) {
@@ -152,7 +184,7 @@ async fn stop_on_signal(events: async_channel::Sender<Event>) {
     std::process::exit(1);
 }
 
-async fn answer(State(context): State<Arc<Context>>, request: Request) -> Response {
+async fn answer(context: Arc<Context>, request: Request) -> Response {
     let mut response = respond(context, request).await;
     let headers = response.headers_mut();
     for (name, value) in [
