@@ -313,7 +313,7 @@ async function reconnect(opened) {
 
 async function refused() {
   try {
-    const response = await fetch(`/ws?token=${encodeURIComponent(token)}`);
+    const response = await fetch(`/ws?token=${encodeURIComponent(token)}`, { method: "POST" });
     return response.status === 401;
   } catch {
     return false;
