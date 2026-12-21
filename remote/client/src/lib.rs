@@ -83,7 +83,7 @@ pub struct Client {
     canvas: HtmlCanvasElement,
     size: DeviceSize,
     scene: Scene,
-    tiles: HashMap<u32, KnownTile>,
+    tiles: HashMap<u32, Option<KnownTile>>,
     pending: Option<Pending>,
     totals: Totals,
 }
@@ -173,9 +173,12 @@ impl Client {
 
     pub fn message(&mut self, bytes: Vec<u8>) -> Result<(), JsValue> {
         match decode(&bytes).map_err(error_text)? {
-            Binary::Tile(tile) => self.add_tile(&tile).map_err(error_text),
+            Binary::Tile(tile) => {
+                self.add_tile(&tile);
+                Ok(())
+            }
             Binary::RemoveTile(id) => {
-                if let Some(known) = self.tiles.remove(&id) {
+                if let Some(known) = self.tiles.remove(&id).flatten() {
                     self.renderer.sprite_atlas().remove(&known.key);
                 }
                 Ok(())
@@ -223,18 +226,19 @@ impl Client {
 }
 
 impl Client {
-    fn add_tile(&mut self, tile: &Tile) -> anyhow::Result<()> {
+    fn add_tile(&mut self, tile: &Tile) {
         let key = key(tile);
         let size = device_size(tile.width, tile.height);
         let stored = self
             .renderer
             .sprite_atlas()
-            .get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(tile.pixels)))))?;
+            .get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(tile.pixels)))))
+            .unwrap_or_else(|error| {
+                log::warn!("a picture of {} x {} is left out: {error:#}", tile.width, tile.height);
+                None
+            });
         self.totals.tile_bytes += tile.pixels.len() as f64;
-        if let Some(stored) = stored {
-            self.tiles.insert(tile.id, KnownTile { key, tile: stored });
-        }
-        Ok(())
+        self.tiles.insert(tile.id, stored.map(|tile| KnownTile { key, tile }));
     }
 
     fn fit_canvas(&mut self) {
@@ -256,16 +260,22 @@ impl Client {
             BatchKind::Quad => Shapes::Quads(read_vec(batch.payload)),
             BatchKind::Underline => Shapes::Underlines(read_vec(batch.payload)),
             BatchKind::MonochromeSprite => {
-                let mut sprites = read_vec::<MonochromeSprite>(batch.payload);
-                for sprite in &mut sprites {
-                    sprite.tile = self.tiles.get(&sprite.tile.tile_id.0)?.tile;
+                let mut sprites = Vec::with_capacity(batch.count as usize);
+                for mut sprite in read_vec::<MonochromeSprite>(batch.payload) {
+                    if let Some(known) = self.tiles.get(&sprite.tile.tile_id.0)? {
+                        sprite.tile = known.tile;
+                        sprites.push(sprite);
+                    }
                 }
                 Shapes::Monochrome(sprites)
             }
             BatchKind::PolychromeSprite => {
-                let mut sprites = read_vec::<PolychromeSprite>(batch.payload);
-                for sprite in &mut sprites {
-                    sprite.tile = self.tiles.get(&sprite.tile.tile_id.0)?.tile;
+                let mut sprites = Vec::with_capacity(batch.count as usize);
+                for mut sprite in read_vec::<PolychromeSprite>(batch.payload) {
+                    if let Some(known) = self.tiles.get(&sprite.tile.tile_id.0)? {
+                        sprite.tile = known.tile;
+                        sprites.push(sprite);
+                    }
                 }
                 Shapes::Polychrome(sprites)
             }
