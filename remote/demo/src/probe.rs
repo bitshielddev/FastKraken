@@ -217,6 +217,7 @@ impl Probe {
             "a held finger opens the context menu" => long_press,
             "a tap in the field asks for the keyboard at once" => tap_in_field,
             "a new size and scale give a new picture" => resizing,
+            "a second hello brings the whole picture again" => second_hello,
             "unusable messages change nothing" => unusable_messages,
             "a slow browser gets the newest picture and no queue" => pacing,
             "an unchanged picture is not sent again" => repeats,
@@ -730,6 +731,24 @@ impl Probe {
         browser.send(ClientMessage::Resize { width: 1200., height: 800., scale: 1. }).await;
         browser.wait("a forced frame", |browser| browser.pictures.len() == frames + 1).await?;
         Ok(format!("{} tiles removed, {} live", browser.tiles_removed, browser.tiles.len()))
+    }
+
+    async fn second_hello(&mut self) -> Outcome {
+        let mut browser = self.open().await?;
+        browser.watch(MOMENT).await;
+        let (tiles, frames) = (browser.tiles.len(), browser.pictures.len());
+        browser.tiles.clear();
+        browser.messages.clear();
+        browser.greet(PAGE).await;
+        browser.wait("another frame", |browser| browser.pictures.len() == frames + 1).await?;
+        browser.watch(MOMENT).await;
+        ensure!(browser.tiles.len() == tiles, "{} of {tiles} tiles came again", browser.tiles.len());
+        ensure!(browser.title().is_some(), "the title did not come again");
+        ensure!(
+            browser.messages.iter().any(|message| matches!(message, HostMessage::TextInput { .. })),
+            "text_input did not come again"
+        );
+        Ok(String::new())
     }
 
     async fn unusable_messages(&mut self) -> Outcome {
