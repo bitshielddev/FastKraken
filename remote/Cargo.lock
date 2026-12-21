@@ -1118,6 +1118,7 @@ name = "fk_remote_demo"
 version = "0.0.0"
 dependencies = [
  "fk_remote_host",
+ "fk_remote_protocol",
  "gpui",
  "gpui_platform",
 ]
@@ -1127,6 +1128,7 @@ name = "fk_remote_host"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "fk_remote_protocol",
  "futures",
  "gpui",
  "gpui_platform",
@@ -1137,6 +1139,10 @@ dependencies = [
 [[package]]
 name = "fk_remote_protocol"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "flate2"

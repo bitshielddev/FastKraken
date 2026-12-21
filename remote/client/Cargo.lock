@@ -634,12 +634,21 @@ name = "fk_remote_client"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "fk_remote_protocol",
  "gpui",
  "gpui_renderer_wgpu",
  "js-sys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "fk_remote_protocol"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

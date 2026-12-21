@@ -13,12 +13,21 @@ use gpui::{
     PlatformTextSystem, PlatformWindow, Task, ThermalState, WindowAppearance, WindowParams,
 };
 
+use crate::sink::Sink;
 use crate::window::{RemoteWindow, Shared};
 
-const TICK: Duration = Duration::from_millis(16);
+pub const TICK: Duration = Duration::from_millis(16);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Frames {
+    Ticking,
+    OnRequest,
+}
 
 pub struct RemotePlatform {
     inner: Rc<dyn Platform>,
+    sink: Rc<dyn Sink>,
+    frames: Frames,
     window: RefCell<Option<Rc<Shared>>>,
     handle: RefCell<Option<AnyWindowHandle>>,
     menus: RefCell<Option<Vec<OwnedMenu>>>,
@@ -26,20 +35,35 @@ pub struct RemotePlatform {
 }
 
 impl RemotePlatform {
-    pub fn new() -> Self {
+    pub fn new(sink: Rc<dyn Sink>, frames: Frames) -> Self {
         Self {
             inner: gpui_platform::current_platform(true),
+            sink,
+            frames,
             window: RefCell::new(None),
             handle: RefCell::new(None),
             menus: RefCell::new(None),
             quit: RefCell::new(None),
         }
     }
-}
 
-impl Default for RemotePlatform {
-    fn default() -> Self {
-        Self::new()
+    pub fn window(&self) -> Option<Rc<Shared>> {
+        self.window.borrow().clone()
+    }
+
+    fn start_ticking(&self, window: Rc<Shared>) {
+        let timer = self.inner.background_executor();
+        self.inner
+            .foreground_executor()
+            .spawn(async move {
+                let mut force = true;
+                loop {
+                    timer.timer(TICK).await;
+                    window.request_frame(force);
+                    force = false;
+                }
+            })
+            .detach();
     }
 }
 
@@ -90,22 +114,12 @@ impl Platform for RemotePlatform {
         if self.window.borrow().is_some() {
             anyhow::bail!("only one remote window is supported");
         }
-        let window = RemoteWindow::new(options, 2.);
-        let shared = window.0.clone();
-        *self.window.borrow_mut() = Some(shared.clone());
+        let window = RemoteWindow::new(options, 2., self.sink.clone());
+        *self.window.borrow_mut() = Some(window.0.clone());
         *self.handle.borrow_mut() = Some(handle);
-        let timer = self.inner.background_executor();
-        self.inner
-            .foreground_executor()
-            .spawn(async move {
-                let mut force = true;
-                loop {
-                    timer.timer(TICK).await;
-                    shared.request_frame(force);
-                    force = false;
-                }
-            })
-            .detach();
+        if self.frames == Frames::Ticking {
+            self.start_ticking(window.0.clone());
+        }
         Ok(Box::new(window))
     }
     fn window_appearance(&self) -> WindowAppearance {

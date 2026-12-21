@@ -2,14 +2,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use fk_remote_protocol::FrameHeader;
 use gpui::{
     Bounds, Capslock, DispatchEventResult, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PrimitiveBatch,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
 };
 
 use crate::atlas::RemoteAtlas;
+use crate::encode::encode_frame;
+use crate::sink::{Outgoing, Sink};
 
 #[derive(Default)]
 pub struct Callbacks {
@@ -29,13 +32,16 @@ pub struct State {
     pub input_handler: Option<PlatformInputHandler>,
     pub title: String,
     pub active: bool,
-    pub frames: usize,
+    pub frames: u32,
+    pub handled_seq: u32,
+    pub skipped: Vec<&'static str>,
 }
 
 pub struct Shared {
     pub state: RefCell<State>,
     pub callbacks: RefCell<Callbacks>,
     pub atlas: Arc<RemoteAtlas>,
+    sink: Rc<dyn Sink>,
 }
 
 impl Shared {
@@ -54,6 +60,19 @@ impl Shared {
         Some(result)
     }
 
+    pub fn input(&self, event: PlatformInput) -> Option<DispatchEventResult> {
+        self.with_callback(|callbacks| &mut callbacks.input, |callback| callback(event))
+    }
+
+    pub fn resize(&self, size: Size<Pixels>, scale_factor: f32) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.bounds.size = size;
+            state.scale_factor = scale_factor;
+        }
+        self.with_callback(|callbacks| &mut callbacks.resize, |callback| callback(size, scale_factor));
+    }
+
     pub fn request_frame(&self, force: bool) {
         self.with_callback(
             |callbacks| &mut callbacks.request_frame,
@@ -66,12 +85,38 @@ impl Shared {
             },
         );
     }
+
+    fn send_frame(&self, scene: &Scene) {
+        let header = {
+            let mut state = self.state.borrow_mut();
+            state.frames += 1;
+            FrameHeader {
+                number: state.frames,
+                seq: std::mem::take(&mut state.handled_seq),
+                width: state.bounds.size.width.into(),
+                height: state.bounds.size.height.into(),
+                scale: state.scale_factor,
+            }
+        };
+        for message in self.atlas.take_messages() {
+            self.sink.send(Outgoing::Binary(message));
+        }
+        let frame = encode_frame(scene, header);
+        for (kind, count) in frame.skipped {
+            let mut state = self.state.borrow_mut();
+            if !state.skipped.contains(&kind) {
+                state.skipped.push(kind);
+                eprintln!("remote window: {count} {kind} primitives cannot be sent and are left out");
+            }
+        }
+        self.sink.send(Outgoing::Binary(frame.bytes));
+    }
 }
 
 pub struct RemoteWindow(pub Rc<Shared>);
 
 impl RemoteWindow {
-    pub fn new(params: WindowParams, scale_factor: f32) -> Self {
+    pub fn new(params: WindowParams, scale_factor: f32, sink: Rc<dyn Sink>) -> Self {
         Self(Rc::new(Shared {
             state: RefCell::new(State {
                 bounds: params.bounds,
@@ -82,9 +127,12 @@ impl RemoteWindow {
                 title: String::new(),
                 active: true,
                 frames: 0,
+                handled_seq: 0,
+                skipped: Vec::new(),
             }),
             callbacks: RefCell::new(Callbacks::default()),
             atlas: Arc::new(RemoteAtlas::default()),
+            sink,
         }))
     }
 }
@@ -201,63 +249,7 @@ impl PlatformWindow for RemoteWindow {
     fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {}
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene) {
-        let mut counts = [0usize; 9];
-        let mut bytes = 0usize;
-        for batch in scene.batches() {
-            match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    counts[0] += range.len();
-                    bytes += std::mem::size_of_val(&scene.shadows[range]);
-                }
-                PrimitiveBatch::Quads(range) => {
-                    counts[1] += range.len();
-                    bytes += std::mem::size_of_val(&scene.quads[range]);
-                }
-                PrimitiveBatch::Paths(range) => {
-                    for path in &scene.paths[range.clone()] {
-                        let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
-                        path.append_to(&mut paints, &mut curves, &mut tiles);
-                        let bounds = *gpui::Primitive::Path(path.clone()).bounds();
-                        bytes += std::mem::size_of_val(&bounds)
-                            + std::mem::size_of_val(paints.as_slice())
-                            + std::mem::size_of_val(curves.as_slice())
-                            + std::mem::size_of_val(tiles.as_slice());
-                    }
-                    counts[2] += range.len();
-                }
-                PrimitiveBatch::Underlines(range) => {
-                    counts[3] += range.len();
-                    bytes += std::mem::size_of_val(&scene.underlines[range]);
-                }
-                PrimitiveBatch::MonochromeSprites { range, .. } => {
-                    counts[4] += range.len();
-                    bytes += std::mem::size_of_val(&scene.monochrome_sprites[range]);
-                }
-                PrimitiveBatch::SubpixelSprites { range, .. } => {
-                    counts[5] += range.len();
-                    bytes += std::mem::size_of_val(&scene.subpixel_sprites[range]);
-                }
-                PrimitiveBatch::PolychromeSprites { range, .. } => {
-                    counts[6] += range.len();
-                    bytes += std::mem::size_of_val(&scene.polychrome_sprites[range]);
-                }
-                PrimitiveBatch::Surfaces(range) => counts[7] += range.len(),
-                PrimitiveBatch::NativeViews(range) => counts[8] += range.len(),
-            }
-        }
-        let atlas = self.0.atlas.state.lock();
-        let tiles = &atlas.backend.tiles;
-        let tile_bytes: usize = tiles.iter().map(|tile| tile.bytes.len()).sum();
-        let mut state = self.0.state.borrow_mut();
-        state.frames += 1;
-        let extent = scene.quads.iter().fold((0f32, 0f32), |extent, quad| {
-            (extent.0.max(quad.bounds.origin.x.0 + quad.bounds.size.width.0), extent.1.max(quad.bounds.origin.y.0 + quad.bounds.size.height.0))
-        });
-        println!("frame {}: quads reach {}x{} device pixels", state.frames, extent.0, extent.1);
-        println!(
-            "frame {}: shadows={} quads={} paths={} underlines={} mono={} subpixel={} poly={} surfaces={} native={} scene_bytes={} tiles={} tile_bytes={}",
-            state.frames, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8], bytes, tiles.len(), tile_bytes
-        );
+        self.0.send_frame(scene);
     }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.atlas.clone()

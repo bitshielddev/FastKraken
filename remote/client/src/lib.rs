@@ -1,5 +1,6 @@
 use std::mem::{align_of, offset_of, size_of};
 
+use fk_remote_protocol::SIZES;
 use gpui::{
     AtlasTile, DevicePixels, MonochromeSprite, PathCurve, PathPaint, PolychromeSprite, Quad, Scene,
     Shadow, Size, Underline,
@@ -10,13 +11,13 @@ use gpui_renderer_wgpu::{
 use wasm_bindgen::prelude::*;
 
 const _: () = {
-    assert!(size_of::<Quad>() == 160);
-    assert!(size_of::<Shadow>() == 112);
-    assert!(size_of::<Underline>() == 64);
-    assert!(size_of::<MonochromeSprite>() == 112);
-    assert!(size_of::<PolychromeSprite>() == 96);
-    assert!(size_of::<PathCurve>() == 40);
-    assert!(size_of::<PathPaint>() == 112);
+    assert!(size_of::<Quad>() == SIZES.quad as usize);
+    assert!(size_of::<Shadow>() == SIZES.shadow as usize);
+    assert!(size_of::<Underline>() == SIZES.underline as usize);
+    assert!(size_of::<MonochromeSprite>() == SIZES.mono as usize);
+    assert!(size_of::<PolychromeSprite>() == SIZES.poly as usize);
+    assert!(size_of::<PathCurve>() == SIZES.path_curve as usize);
+    assert!(size_of::<PathPaint>() == SIZES.path_paint as usize);
     assert!(size_of::<AtlasTile>() == 32);
     assert!(align_of::<Quad>() == 4);
     assert!(align_of::<MonochromeSprite>() == 4);
