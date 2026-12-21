@@ -13,6 +13,9 @@ const MOST_FIT = 2.5;
 const ZOOM_STEP = 1.15;
 const RETRY_DELAYS = [500, 1000, 2000, 4000, 5000];
 const REBUILDS_PER_MINUTE = 3;
+const LONGEST_SILENCE = 4000;
+const LONGEST_ANSWER = 4000;
+const LONGEST_GREETING = 10000;
 const CURSOR = /^[a-z-]{1,20}$/;
 
 const options = new URLSearchParams(location.search);
@@ -46,6 +49,8 @@ let socket = null;
 let greeted = false;
 let farewell = null;
 let attempts = 0;
+let unanswered = 0;
+let testing = false;
 let retry = 0;
 let seq = 0;
 let frameRequest = 0;
@@ -65,7 +70,9 @@ function input(message) {
   if (!greeted) return;
   seq += 1;
   const { type, ...rest } = message;
-  if (send({ type, seq, ...rest })) stats.sent(seq);
+  if (!send({ type, seq, ...rest })) return;
+  stats.sent(seq);
+  unanswered ||= performance.now();
 }
 
 function fitFor(steps, least) {
@@ -249,6 +256,9 @@ function connect() {
   let opened = false;
   socket = opening;
   opening.binaryType = "arraybuffer";
+  setTimeout(() => {
+    if (socket === opening && !greeted) lose(false);
+  }, LONGEST_GREETING);
   opening.onopen = () => {
     opened = true;
     sessionStorage.setItem(TOKEN_KEY, token);
@@ -261,6 +271,7 @@ function connect() {
   };
   opening.onmessage = ({ data }) => {
     if (socket !== opening) return;
+    unanswered = 0;
     try {
       if (typeof data === "string") {
         receive(JSON.parse(data));
@@ -277,6 +288,7 @@ function connect() {
     if (socket !== opening) return;
     socket = null;
     greeted = false;
+    unanswered = 0;
     tell("closed");
     if (farewell !== null) {
       notices.show(farewell, "Connect", connectNow);
@@ -294,7 +306,9 @@ function connectNow() {
 }
 
 async function reconnect(opened) {
-  if (!opened && (await refused())) {
+  const status = opened ? null : await ask("POST", `/ws?token=${encodeURIComponent(token)}`);
+  if (socket || !client) return;
+  if (status === 401) {
     farewell = "This address is no longer valid. Open the address the app printed when it started.";
     notices.show(farewell, "Connect", connectNow);
     return;
@@ -305,13 +319,28 @@ async function reconnect(opened) {
   retry = setTimeout(connect, delay);
 }
 
-async function refused() {
+async function ask(method, address) {
   try {
-    const response = await fetch(`/ws?token=${encodeURIComponent(token)}`, { method: "POST" });
-    return response.status === 401;
+    return (await fetch(address, { method, cache: "no-store", signal: AbortSignal.timeout(LONGEST_ANSWER) })).status;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function lose(opened) {
+  disconnect();
+  reconnect(opened);
+}
+
+async function testLink() {
+  if (testing || !greeted) return;
+  const tested = socket;
+  testing = true;
+  const status = await ask("HEAD", "/");
+  testing = false;
+  if (socket !== tested || !greeted) return;
+  if (status === null) lose(true);
+  else unanswered = 0;
 }
 
 function disconnect() {
@@ -319,6 +348,7 @@ function disconnect() {
   const closing = socket;
   socket = null;
   greeted = false;
+  unanswered = 0;
   closing?.close();
   tell("closed");
 }
@@ -378,6 +408,7 @@ async function rebuild() {
 
 function check() {
   if (client?.lost()) rebuild();
+  else if (unanswered && performance.now() - unanswered > LONGEST_SILENCE) testLink();
 }
 
 async function main() {
@@ -399,7 +430,8 @@ async function main() {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     check();
-    if (!socket && !rebuilding && farewell === null) connect();
+    if (greeted) testLink();
+    else if (!socket && !rebuilding && farewell === null) connect();
   });
   setInterval(check, 2000);
   stage.focus({ preventScroll: true });
