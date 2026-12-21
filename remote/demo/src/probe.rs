@@ -358,11 +358,15 @@ impl Probe {
                 socket_request(&format!("/ws{query}"), &headers),
                 request("POST", &format!("/debug/shot{query}"), &headers, "picture"),
                 request("POST", &format!("/debug/result{query}"), &headers, "{}"),
+                request("POST", &format!("/ws{query}"), &headers, ""),
             ] {
                 let status = self.status(request).await?;
                 ensure!(status == 401, "HTTP {status} for a token of {} characters", query.len().saturating_sub(7));
             }
         }
+        let target = format!("/ws?token={}", self.token);
+        let status = self.status(request("POST", &target, &headers, "")).await?;
+        ensure!(status == 405, "HTTP {status} for POST with the right token");
         Ok(String::new())
     }
 
