@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{
     Asset, Context, Div, FontWeight, Image, ImageAssetLoader, ImageFormat, ImageSource, ObjectFit, Pixels,
-    RenderImage, Resource, StyledImage, Window, div, img, prelude::*, rgb,
+    RenderImage, Resource, SMOOTH_SVG_SCALE_FACTOR, StyledImage, SvgRenderer, Window, div, img, prelude::*, rgb,
 };
 use crate::theme::px;
 use std::{
@@ -660,7 +660,7 @@ fn start(tab: &mut Tab, which: Slot, cx: &mut Context<Tab>) {
     let epoch = tab.epoch;
     Tab::work(
         cx,
-        move || read(&repo, &request, &|image: &Image| image.to_image_data(renderer.clone())),
+        move || read(&repo, &request, &|image: &Image| decoded(image, &renderer)),
         move |tab, mut sides, cx| {
             if tab.epoch != epoch {
                 return;
@@ -682,6 +682,13 @@ fn start(tab: &mut Tab, which: Slot, cx: &mut Context<Tab>) {
             cx.notify();
         },
     );
+}
+
+fn decoded(image: &Image, renderer: &SvgRenderer) -> gpui::Result<Arc<RenderImage>> {
+    match image.format() {
+        ImageFormat::Svg => Ok(renderer.render_single_frame(image.bytes(), 1. / SMOOTH_SVG_SCALE_FACTOR)?),
+        _ => image.to_image_data(renderer.clone()),
+    }
 }
 
 fn render_vector(bytes: Vec<u8>, which: Slot, ticket: u64, index: usize, cx: &mut Context<Tab>) {
