@@ -78,13 +78,18 @@ function fitFor(steps, least) {
   return Math.min(Math.max(least * ZOOM_STEP ** steps, LEAST_FIT), Math.max(MOST_FIT, least));
 }
 
+function deviceLength(length, exact) {
+  const expected = length * devicePixelRatio;
+  return Math.abs(exact - expected) < 2 ? exact : Math.round(expected);
+}
+
 function measure(entry) {
   const box = stage.getBoundingClientRect();
   if (box.width < 1 || box.height < 1) return;
   const ratio = devicePixelRatio;
   const exact = entry?.devicePixelContentBoxSize?.[0];
-  const deviceWidth = exact?.inlineSize ?? Math.round(box.width * ratio);
-  const deviceHeight = exact?.blockSize ?? Math.round(box.height * ratio);
+  const deviceWidth = deviceLength(box.width, exact?.inlineSize);
+  const deviceHeight = deviceLength(box.height, exact?.blockSize);
   const least = Math.max(1, LEAST_WIDTH / box.width, LEAST_HEIGHT / box.height);
   const fit = fitFor(zoomSteps, least);
   const scale = ratio / fit;

@@ -84,7 +84,7 @@ function listenToFingers(page, typing) {
     event.preventDefault();
     const finger = forget(event.pointerId);
     if (!finger || finger.held) return;
-    if (!finger.moved) typing.tapped();
+    if (!finger.moved) typing.tapped(place(page, finger.start));
     touch(finger, "ended", finger.moved ? event : finger.start);
   });
 
@@ -108,7 +108,7 @@ function createTyping(page) {
   let known = "";
   let composing = false;
   let enterSent = false;
-  let tapTime = -Infinity;
+  let tap = null;
 
   function fill() {
     known = FILLER;
@@ -135,9 +135,10 @@ function createTyping(page) {
   function follow() {
     if (!caret) return;
     const { fit, cssWidth, cssHeight } = page.view;
-    const height = Math.max(1, caret.height / fit);
-    area.style.left = `${Math.min(Math.max(caret.x / fit, 0), cssWidth - 1)}px`;
-    area.style.top = `${Math.min(Math.max(caret.y / fit, 0), Math.max(0, cssHeight - height))}px`;
+    const { x, y, height: tall } = caret;
+    const height = Math.max(1, tall / fit);
+    area.style.left = `${Math.min(Math.max(x / fit, 0), cssWidth - 1)}px`;
+    area.style.top = `${Math.min(Math.max(y / fit, 0), Math.max(0, cssHeight - height))}px`;
     area.style.height = `${height}px`;
   }
 
@@ -158,13 +159,17 @@ function createTyping(page) {
 
   function textInput({ active: wanted, x, y, width, height }) {
     const began = wanted && !active;
+    const answersTap = tap !== null && performance.now() - tap.time < TAP_ANSWER_TIME;
     active = wanted;
-    caret = wanted ? { x, y, width, height } : null;
+    if (!wanted) caret = null;
+    else if (width > 0 || height > 0) caret = { x, y, height };
+    else if (answersTap) caret = { ...tap.place, height: 0 };
     if (!page.touch) return;
     if (!wanted) {
       close();
-    } else if (began || (performance.now() - tapTime < TAP_ANSWER_TIME && !onScreen())) {
+    } else if (began || (answersTap && !onScreen())) {
       open();
+      tap = null;
     } else {
       follow();
     }
@@ -175,6 +180,7 @@ function createTyping(page) {
     const before = characters(known);
     const after = characters(value);
     let shared = 0;
+    tap = null;
     while (shared < before.length && before[shared] === after[shared]) shared += 1;
     known = value;
     for (let count = before.length - shared; count > 0; count -= 1) press(page, "backspace");
@@ -222,8 +228,8 @@ function createTyping(page) {
       fill();
       if (armed() && !onScreen()) area.setAttribute("inputmode", "none");
     },
-    tapped() {
-      tapTime = performance.now();
+    tapped(place) {
+      tap = { time: performance.now(), place };
     },
     toggle() {
       if (armed() && document.activeElement === area && onScreen()) close();
