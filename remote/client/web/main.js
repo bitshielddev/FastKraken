@@ -30,14 +30,8 @@ const page = {
   touch: matchMedia("(pointer: coarse)").matches || options.get("touch") === "1",
   view: { width: 0, height: 0, scale: 1, fit: 1, cssWidth: 0, cssHeight: 0, deviceWidth: 0, deviceHeight: 0 },
   observers: new Set(),
-  get client() {
-    return client;
-  },
   get canvas() {
     return canvas;
-  },
-  get connected() {
-    return greeted;
   },
   input,
   zoom,
@@ -338,7 +332,6 @@ function fail(error) {
   cancelAnimationFrame(frameRequest);
   disconnect();
   client = null;
-  tell("failed", String(error));
   notices.show("The picture stopped because of an error.", "Reload", reload);
 }
 
@@ -363,7 +356,6 @@ async function rebuild() {
   disconnect();
   const lost = client;
   client = null;
-  tell("lost");
   notices.show("Restarting the picture");
   if (document.hidden) await new Promise((done) => document.addEventListener("visibilitychange", done, { once: true }));
   const now = Date.now();
