@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::channel::oneshot;
+use futures::future::{Either, select};
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
     ForegroundExecutor, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform,
@@ -14,7 +16,7 @@ use gpui::{
 };
 
 use crate::server::{Event, Server};
-use crate::session::{Session, TICK, UNATTENDED_TICK};
+use crate::session::{Session, TICK};
 use crate::window::RemoteWindow;
 
 const FIRST_SCALE: f32 = 2.;
@@ -56,39 +58,30 @@ impl RemotePlatform {
     }
 
     fn start_serving(&self, server: Server) {
-        let executor = self.inner.foreground_executor();
         let timer = self.inner.background_executor();
         let session = self.session.clone();
-        executor
-            .spawn({
-                let timer = timer.clone();
-                async move {
-                    loop {
-                        timer.timer(if session.is_attended() { TICK } else { UNATTENDED_TICK }).await;
-                        session.tick(Instant::now());
-                    }
-                }
-            })
-            .detach();
-        let session = self.session.clone();
         let quit = self.quit.clone();
-        executor
-            .spawn(async move {
-                while let Ok(event) = server.events.recv().await {
-                    let mut next = Some(event);
-                    while let Some(event) = next {
-                        match event {
-                            Event::Connected { id, sink } => session.connect(id, Rc::new(sink)),
-                            Event::Message { id, message } => session.receive(id, message, Instant::now()),
-                            Event::Disconnected { id } => session.disconnect(id),
-                            Event::Stop => return leave(session, quit, timer).await,
-                        }
-                        next = server.events.try_recv().ok();
+        let serving = async move {
+            loop {
+                let pause = timer.timer(session.next_tick_in(Instant::now()));
+                let mut event = match select(pin!(server.events.recv()), pause).await {
+                    Either::Left((Ok(event), _)) => Some(event),
+                    Either::Left((Err(_), _)) => return,
+                    Either::Right(_) => None,
+                };
+                while let Some(received) = event {
+                    match received {
+                        Event::Connected { id, sink } => session.connect(id, Rc::new(sink)),
+                        Event::Message { id, message } => session.receive(id, message, Instant::now()),
+                        Event::Disconnected { id } => session.disconnect(id),
+                        Event::Stop => return leave(session, quit, timer).await,
                     }
-                    session.catch_up(Instant::now());
+                    event = server.events.try_recv().ok();
                 }
-            })
-            .detach();
+                session.advance(Instant::now());
+            }
+        };
+        self.inner.foreground_executor().spawn(serving).detach();
     }
 }
 

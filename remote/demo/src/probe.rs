@@ -823,9 +823,10 @@ impl Probe {
         first.wait("the end of the first connection", |browser| browser.closed).await?;
         let reason = first.farewell().ok_or("the first connection got no bye")?.to_owned();
         let clicks = self.seen().clicks;
+        second.watch(MOMENT).await;
+        ensure!(!second.closed && second.farewell().is_none(), "the second connection was closed too");
         second.click(TARGET_PLACE, MouseButton::Left).await;
         self.until(&mut second, "a click in the second", |seen| seen.clicks == clicks + 1).await?;
-        ensure!(!second.closed && second.farewell().is_none(), "the second connection was closed too");
         Ok(reason)
     }
 
@@ -858,6 +859,10 @@ impl Probe {
         browser.close().await;
         let mut browser = self.open().await?;
         self.until(&mut browser, "the end of hovering", |seen| !seen.hovered).await?;
+        browser.move_to(TARGET_PLACE.center(), None).await;
+        self.until(&mut browser, "the pointer again", |seen| seen.hovered).await?;
+        let mut browser = self.open().await?;
+        self.until(&mut browser, "the end of hovering after a replacement", |seen| !seen.hovered).await?;
         browser.release(TARGET_PLACE.center(), MouseButton::Left).await;
         browser.watch(MOMENT).await;
         ensure!(self.seen().clicks == before.clicks, "a press from the lost connection became a click");

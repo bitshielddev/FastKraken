@@ -138,15 +138,18 @@ async fn stop_on_signal(events: async_channel::Sender<Event>) {
     else {
         return;
     };
-    for asked_before in [false, true] {
+    let mut asked = async || {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
-        if asked_before || events.try_send(Event::Stop).is_err() {
-            std::process::exit(1);
-        }
+    };
+    asked().await;
+    tokio::select! {
+        _ = events.send(Event::Stop) => asked().await,
+        _ = asked() => {}
     }
+    std::process::exit(1);
 }
 
 async fn answer(State(context): State<Arc<Context>>, request: Request) -> Response {

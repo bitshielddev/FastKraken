@@ -27,8 +27,12 @@ impl Pacing {
         self.handled = seq;
     }
 
+    pub fn wait(&self, now: Instant) -> Duration {
+        self.in_flight.map_or(Duration::ZERO, |sent| LONGEST_WAIT.saturating_sub(now.saturating_duration_since(sent)))
+    }
+
     pub fn is_clear(&self, now: Instant) -> bool {
-        self.in_flight.is_none_or(|sent| now.saturating_duration_since(sent) >= LONGEST_WAIT)
+        self.wait(now).is_zero()
     }
 
     pub fn offer(&mut self, frame: Vec<u8>, now: Instant) -> Option<Vec<u8>> {
@@ -108,6 +112,7 @@ mod tests {
         pacing.offer(frame(1.), start);
         let almost = start + LONGEST_WAIT - Duration::from_millis(1);
         assert!(!pacing.is_clear(almost));
+        assert_eq!(pacing.wait(almost), Duration::from_millis(1));
         assert_eq!(header(pacing.release(almost)), None);
         let later = start + LONGEST_WAIT;
         assert!(pacing.is_clear(later));

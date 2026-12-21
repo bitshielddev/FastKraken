@@ -171,6 +171,11 @@ impl Held {
         }
         self.modifiers = Modifiers::default();
         self.position = OUTSIDE;
+        events.push(PlatformInput::MouseMove(MouseMoveEvent {
+            position: OUTSIDE,
+            pressed_button: None,
+            modifiers: self.modifiers,
+        }));
         events.push(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
             modifiers: self.modifiers,
             capslock: Capslock::default(),

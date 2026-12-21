@@ -13,7 +13,7 @@ use crate::sink::{Outgoing, Sink};
 use crate::window::Shared;
 
 pub const TICK: Duration = Duration::from_millis(16);
-pub const UNATTENDED_TICK: Duration = Duration::from_millis(250);
+const UNATTENDED_TICK: Duration = Duration::from_millis(250);
 
 const LONGEST_SIDE: f32 = 16384.;
 const SCALES: std::ops::RangeInclusive<f32> = 0.2..=8.;
@@ -210,7 +210,6 @@ impl Session {
     }
 
     pub fn tick(&self, now: Instant) {
-        let Some(window) = self.window() else { return };
         let mut force = false;
         if let Some(link) = &mut *self.link.borrow_mut()
             && link.mac.is_some()
@@ -224,6 +223,7 @@ impl Session {
             force = link.pacing.is_forced();
         }
         self.asked_at.set(Some(now));
+        let Some(window) = self.window() else { return };
         window.request_frame(force);
         if let Some(link) = &mut *self.link.borrow_mut() {
             link.pacing.settle();
@@ -231,11 +231,19 @@ impl Session {
         self.report_text_input(&window, true);
     }
 
-    pub fn catch_up(&self, now: Instant) {
-        let Some(window) = self.window() else { return };
-        self.report_text_input(&window, false);
-        let is_due = self.asked_at.get().is_none_or(|asked| now.saturating_duration_since(asked) >= TICK);
-        if is_due && self.is_attended() {
+    pub fn next_tick_in(&self, now: Instant) -> Duration {
+        let link = self.link.borrow();
+        let attended = link.as_ref().filter(|link| link.mac.is_some());
+        let interval = if attended.is_some() { TICK } else { UNATTENDED_TICK };
+        let since = self.asked_at.get().map_or(interval, |asked| now.saturating_duration_since(asked));
+        interval.saturating_sub(since).max(attended.map_or(Duration::ZERO, |link| link.pacing.wait(now)))
+    }
+
+    pub fn advance(&self, now: Instant) {
+        if let Some(window) = self.window() {
+            self.report_text_input(&window, false);
+        }
+        if self.next_tick_in(now).is_zero() {
             self.tick(now);
         }
     }
