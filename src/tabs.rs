@@ -783,7 +783,7 @@ impl Workspace {
 
     pub(crate) fn launch(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let (session, front, names, pinned) = match settings::memory(cx) {
-            Some(memory) if settings::settings(cx).reopen_last => {
+            Some(memory) if settings::serving() || settings::settings(cx).reopen_last => {
                 let session = memory.session();
                 let names: Vec<Option<String>> = session.iter().map(|root| memory.tab_name_of(root).map(str::to_owned)).collect();
                 (session, memory.last_repository(), names, memory.overview.clone())
