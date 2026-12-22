@@ -15,7 +15,7 @@ use gpui::{
     PlatformTextSystem, PlatformWindow, Task, ThermalState, WindowAppearance, WindowParams,
 };
 
-use crate::server::{Event, Server};
+use crate::server::{Event, HAS_QUIT, Server};
 use crate::session::{Session, TICK};
 use crate::window::RemoteWindow;
 
@@ -23,6 +23,13 @@ const FIRST_SCALE: f32 = 2.;
 const FAREWELL: Duration = Duration::from_millis(100);
 
 type QuitCallback = Rc<RefCell<Option<Box<dyn FnMut() -> bool>>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    Connected,
+    Disconnected,
+    Stopping,
+}
 
 pub struct RemotePlatform {
     inner: Rc<dyn Platform>,
@@ -32,6 +39,7 @@ pub struct RemotePlatform {
     menus: RefCell<Option<Vec<OwnedMenu>>>,
     find_text: RefCell<Option<ClipboardItem>>,
     quit: QuitCallback,
+    tell: Rc<dyn Fn(News)>,
 }
 
 impl RemotePlatform {
@@ -44,6 +52,7 @@ impl RemotePlatform {
             menus: RefCell::new(None),
             find_text: RefCell::new(None),
             quit: QuitCallback::default(),
+            tell: Rc::new(|_| {}),
         }
     }
 
@@ -51,6 +60,11 @@ impl RemotePlatform {
         let platform = Self::new();
         *platform.server.borrow_mut() = Some(server);
         platform
+    }
+
+    pub fn telling(mut self, tell: impl Fn(News) + 'static) -> Self {
+        self.tell = Rc::new(tell);
+        self
     }
 
     pub fn session(&self) -> Rc<Session> {
@@ -61,6 +75,8 @@ impl RemotePlatform {
         let timer = self.inner.background_executor();
         let session = self.session.clone();
         let quit = self.quit.clone();
+        let tell = self.tell.clone();
+        let mut was_attended = false;
         let serving = async move {
             loop {
                 let pause = timer.timer(session.next_tick_in(Instant::now()));
@@ -74,10 +90,14 @@ impl RemotePlatform {
                         Event::Connected { id, sink } => session.connect(id, Rc::new(sink)),
                         Event::Message { id, message } => session.receive(id, message, Instant::now()),
                         Event::Disconnected { id } => session.disconnect(id),
-                        Event::Stop => return leave(session, quit, timer).await,
+                        Event::Stop { reason } => return leave(reason, session, quit, tell, timer).await,
                     }
                     let must_draw = session.next_tick_in(Instant::now()).is_zero();
                     event = if must_draw { None } else { server.events.try_recv().ok() };
+                }
+                let is_attended = session.is_attended();
+                if std::mem::replace(&mut was_attended, is_attended) != is_attended && quit.borrow().is_some() {
+                    tell(if is_attended { News::Connected } else { News::Disconnected });
                 }
                 session.advance(Instant::now());
             }
@@ -92,12 +112,18 @@ impl Default for RemotePlatform {
     }
 }
 
-async fn leave(session: Rc<Session>, quit: QuitCallback, timer: BackgroundExecutor) {
-    session.leave("The application has quit.");
-    if let Some(mut callback) = quit.take() {
-        while !callback() {
-            timer.timer(TICK).await;
-        }
+async fn leave(
+    reason: &'static str,
+    session: Rc<Session>,
+    quit: QuitCallback,
+    tell: Rc<dyn Fn(News)>,
+    timer: BackgroundExecutor,
+) {
+    let Some(mut callback) = quit.take() else { return };
+    tell(News::Stopping);
+    session.leave(reason);
+    while !callback() {
+        timer.timer(TICK).await;
     }
     timer.timer(FAREWELL).await;
     std::process::exit(0);
@@ -120,7 +146,8 @@ impl Platform for RemotePlatform {
         self.inner.run(on_finish_launching)
     }
     fn quit(&self) {
-        let leaving = leave(self.session.clone(), self.quit.clone(), self.inner.background_executor());
+        let timer = self.inner.background_executor();
+        let leaving = leave(HAS_QUIT, self.session.clone(), self.quit.clone(), self.tell.clone(), timer);
         self.inner.foreground_executor().spawn(leaving).detach();
     }
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}

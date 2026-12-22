@@ -6,6 +6,7 @@ mod input;
 mod notes;
 mod pacing;
 pub mod platform;
+pub mod qr;
 pub mod server;
 pub mod session;
 pub mod sink;
