@@ -550,6 +550,18 @@ struct Written {
 
 static WRITTEN: Mutex<Written> = Mutex::new(Written { generation: 0, base: None });
 
+pub(crate) fn serving() -> bool {
+    #[cfg(test)]
+    if tests::SERVING.get() {
+        return true;
+    }
+    #[cfg(feature = "remote")]
+    if crate::serve::active() {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn load(dir: Option<PathBuf>, cx: &mut App) {
     let (settings, memory, notice) = match &dir {
         Some(dir) => read(dir),
@@ -804,10 +816,21 @@ pub(crate) fn flush(cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{repository::tests::Fixture, storage::tests::Folder};
-    use std::fs;
+    use std::{cell::Cell, fs};
+
+    thread_local! {
+        pub(super) static SERVING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn while_serving<R>(run: impl FnOnce() -> R) -> R {
+        SERVING.set(true);
+        let result = run();
+        SERVING.set(false);
+        result
+    }
 
     fn sample_memory() -> Memory {
         let mut memory = Memory {
@@ -1267,6 +1290,13 @@ mod tests {
         let raw: Value =
             serde_json::from_slice(&fs::read(folder.0.join(SETTINGS)).unwrap()).unwrap();
         assert_eq!(raw["theme"], "ink");
+    }
+
+    pub(crate) fn released() -> Folder {
+        let folder = Folder::new();
+        fs::write(folder.0.join(SETTINGS), include_str!("../tests/released/settings.json")).unwrap();
+        fs::write(folder.0.join(MEMORY), include_str!("../tests/released/state.json")).unwrap();
+        folder
     }
 
     #[test]

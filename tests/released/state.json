@@ -1,0 +1,549 @@
+{
+  "window": {
+    "display": "3C1F6A2E-0000-4000-8000-00000000CAFE",
+    "x": 80.0,
+    "y": 40.0,
+    "width": 1300.0,
+    "height": 820.0,
+    "mode": "maximized"
+  },
+  "last_repository": [
+    47,
+    116,
+    109,
+    112,
+    47,
+    67,
+    101,
+    100,
+    97,
+    114
+  ],
+  "session": [
+    [
+      47,
+      116,
+      109,
+      112,
+      47,
+      79,
+      97,
+      107
+    ],
+    [
+      47,
+      116,
+      109,
+      112,
+      47,
+      67,
+      101,
+      100,
+      97,
+      114
+    ]
+  ],
+  "columns": {
+    "sidebar": 240.0,
+    "panel": 330.0
+  },
+  "repositories": [
+    {
+      "directory": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        79,
+        97,
+        107,
+        47,
+        46,
+        103,
+        105,
+        116
+      ],
+      "closed": [],
+      "folded": [],
+      "pull": {
+        "fetch": false,
+        "strategy": "rebase"
+      },
+      "merge": null,
+      "push_after": null,
+      "graph": null,
+      "journal": null,
+      "journals": {},
+      "update_submodules": null,
+      "offer_initialise": null
+    },
+    {
+      "directory": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        69,
+        108,
+        109,
+        47,
+        46,
+        103,
+        105,
+        116
+      ],
+      "closed": [],
+      "folded": [],
+      "pull": null,
+      "merge": "squash",
+      "push_after": null,
+      "graph": null,
+      "journal": null,
+      "journals": {},
+      "update_submodules": null,
+      "offer_initialise": null
+    },
+    {
+      "directory": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        67,
+        101,
+        100,
+        97,
+        114,
+        47,
+        46,
+        103,
+        105,
+        116
+      ],
+      "closed": [
+        "tags",
+        "stashes"
+      ],
+      "folded": [
+        "origin",
+        "feature"
+      ],
+      "pull": null,
+      "merge": null,
+      "push_after": null,
+      "graph": null,
+      "journal": null,
+      "journals": {
+        "main": {
+          "undo": [
+            {
+              "id": 4,
+              "title": "Delete branch lake",
+              "changes": [
+                {
+                  "delete-ref": {
+                    "reference": "refs/heads/lake",
+                    "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "upstream": {
+                      "remote": "origin",
+                      "merge": "refs/heads/lake"
+                    }
+                  }
+                }
+              ],
+              "at": 1795000300,
+              "head": {
+                "branch": "refs/heads/main"
+              },
+              "was": {
+                "branch": "refs/heads/main"
+              }
+            }
+          ],
+          "redo": [
+            {
+              "id": 3,
+              "title": "Reset main to ccccccc",
+              "changes": [
+                {
+                  "discard": {
+                    "saved": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "discarded": "tracked"
+                  }
+                },
+                {
+                  "move-branch": {
+                    "reference": "refs/heads/main",
+                    "before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "after": "cccccccccccccccccccccccccccccccccccccccc",
+                    "mode": "keep"
+                  }
+                }
+              ],
+              "at": 1795000200,
+              "head": {
+                "branch": "refs/heads/main"
+              },
+              "was": {
+                "branch": "refs/heads/main"
+              }
+            }
+          ],
+          "next": 5
+        },
+        "worktrees/ridge-tree": {
+          "undo": [
+            {
+              "id": 4,
+              "title": "Delete branch pond",
+              "changes": [
+                {
+                  "delete-ref": {
+                    "reference": "refs/heads/pond",
+                    "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "upstream": null
+                  }
+                }
+              ],
+              "at": 1795000300,
+              "head": {
+                "branch": "refs/heads/ridge"
+              },
+              "was": {
+                "branch": "refs/heads/ridge"
+              }
+            }
+          ],
+          "redo": [],
+          "next": 5
+        }
+      },
+      "update_submodules": null,
+      "offer_initialise": null
+    },
+    {
+      "directory": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        65,
+        115,
+        104,
+        47,
+        46,
+        103,
+        105,
+        116
+      ],
+      "closed": [],
+      "folded": [],
+      "pull": null,
+      "merge": null,
+      "push_after": false,
+      "graph": null,
+      "journal": {
+        "undo": [
+          {
+            "id": 2,
+            "title": "Delete branch fern",
+            "changes": [
+              {
+                "delete-ref": {
+                  "reference": "refs/heads/fern",
+                  "oid": "cccccccccccccccccccccccccccccccccccccccc",
+                  "upstream": null
+                }
+              }
+            ],
+            "at": 1795000300,
+            "head": {
+              "branch": "refs/heads/main"
+            },
+            "was": {
+              "branch": "refs/heads/main"
+            }
+          }
+        ],
+        "redo": [],
+        "next": 3
+      },
+      "journals": {},
+      "update_submodules": null,
+      "offer_initialise": null
+    }
+  ],
+  "recents": [
+    {
+      "path": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        67,
+        101,
+        100,
+        97,
+        114
+      ],
+      "name": "Cedar",
+      "opened": 1795000100
+    },
+    {
+      "path": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        79,
+        97,
+        107
+      ],
+      "name": "Oak",
+      "opened": 1795000000
+    }
+  ],
+  "clone_parent": [
+    47,
+    116,
+    109,
+    112,
+    47,
+    99,
+    108,
+    111,
+    110,
+    101,
+    115
+  ],
+  "updates_checked": 1795000200,
+  "last_version": "0.8.0",
+  "hints_seen": [
+    "menus"
+  ],
+  "report_seen": "crash-20261126-101500.txt",
+  "favourites": [
+    [
+      47,
+      116,
+      109,
+      112,
+      47,
+      67,
+      101,
+      100,
+      97,
+      114
+    ]
+  ],
+  "names": [
+    {
+      "path": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        79,
+        97,
+        107
+      ],
+      "name": "Oak (work)"
+    }
+  ],
+  "tab_names": [
+    {
+      "path": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        67,
+        101,
+        100,
+        97,
+        114
+      ],
+      "name": "Review"
+    }
+  ],
+  "projects": [
+    47,
+    116,
+    109,
+    112,
+    47,
+    112,
+    114,
+    111,
+    106,
+    101,
+    99,
+    116,
+    115
+  ],
+  "collections": [
+    {
+      "id": 7,
+      "name": "Cedar platform",
+      "folder": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        99,
+        101,
+        100,
+        97,
+        114
+      ],
+      "paths": [
+        [
+          47,
+          116,
+          109,
+          112,
+          47,
+          99,
+          101,
+          100,
+          97,
+          114,
+          47,
+          97,
+          112,
+          105
+        ]
+      ],
+      "hidden": []
+    }
+  ],
+  "overview": {
+    "shown": "collection",
+    "collection": 7,
+    "front": true,
+    "segment": "activity"
+  },
+  "overview_sides": {
+    "sidebar": 260.0,
+    "panel": 520.0
+  },
+  "fetched": [
+    {
+      "dir": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        67,
+        101,
+        100,
+        97,
+        114,
+        47,
+        46,
+        103,
+        105,
+        116
+      ],
+      "at": 1795000100,
+      "tried": 1795000160,
+      "trouble": {
+        "kind": "offline",
+        "host": "github.com"
+      },
+      "failures": 1,
+      "noted": 1795000160
+    }
+  ],
+  "activity": [],
+  "reading": [
+    {
+      "worktree": [
+        47,
+        116,
+        109,
+        112,
+        47,
+        67,
+        101,
+        100,
+        97,
+        114
+      ],
+      "scope": 7,
+      "noted": 1795000170,
+      "mode": "Chapters",
+      "commit": null,
+      "file": [
+        115,
+        114,
+        99,
+        47,
+        116,
+        105,
+        108,
+        101,
+        115,
+        46,
+        114,
+        115
+      ],
+      "view": "File",
+      "plain": false,
+      "passage": {
+        "place": {
+          "side": "New",
+          "line": 40,
+          "beside": 40
+        },
+        "y": 120.5,
+        "mark": [
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9,
+          9
+        ],
+        "anchor": null
+      },
+      "chapter": "0123456789abcdef",
+      "paragraph": null,
+      "seen": [
+        4,
+        5
+      ]
+    }
+  ]
+}
