@@ -63,6 +63,7 @@ if [[ "$mode" == --prepare-git ]]; then
     exit 0
 fi
 
+remote/client/build.sh
 metadata=$(cargo metadata --locked --no-deps --format-version=1)
 target_dir=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])' <<<"$metadata")
 app_version=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])' <<<"$metadata")
@@ -72,7 +73,7 @@ if [[ "$mode" == --binary ]]; then
         *) binary="$invoked_from/$2" ;;
     esac
 else
-    cargo build --locked --release --bin fastkraken
+    cargo build --locked --release --bin fastkraken --features remote
     binary="$target_dir/release/fastkraken"
 fi
 [[ -x "$binary" ]] || { echo "Missing FastKraken executable: $binary" >&2; exit 1; }
@@ -86,6 +87,11 @@ if [[ $(vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }') != "$lea
     exit 1
 fi
 
+if [[ $(FASTKRAKEN_STATE_DIR="$stage/state" "$binary" --help) != *"fastkraken --serve "* ]]; then
+    echo "The executable is built without the feature remote." >&2
+    exit 1
+fi
+
 app="$stage/FastKraken.app"
 contents="$app/Contents"
 licenses="$contents/Resources/Licenses"
@@ -96,6 +102,7 @@ plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD 2>/dev/null
 plutil -lint "$contents/Info.plist" >/dev/null
 cp packaging/macos/FastKraken.icns "$contents/Resources/FastKraken.icns"
 install -m 755 "$binary" "$contents/MacOS/fastkraken"
+cp -R remote/client/dist "$contents/Resources/Browser"
 engine="$contents/Helpers/git"
 resources="$contents/Resources/git"
 mv "$stage/runtime" "$engine"
@@ -120,7 +127,9 @@ tar -xOzf "$cache/$build_source" "dugite-native-$toolchain_rev/LICENSE.md" > "$l
 cp packaging/macos/git-notices.txt "$licenses/"
 cp LICENSE "$licenses/FastKraken-LICENSE"
 cp assets/openai/openai-notices.txt "$licenses/"
-cp remote/gpui-LICENSE "$licenses/GPUI-LICENSE"
+cp remote/gpui-LICENSE remote/gpui-notices.txt "$licenses/"
+python3 scripts/make-notices.py > "$licenses/rust-notices.txt"
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$licenses/rust-library-notices.html"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 
