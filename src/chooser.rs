@@ -840,7 +840,7 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         .min_h(px(if look.touch { look.control } else { TARGET }))
         .focus(kit::ring_clear)
         .child(kit::checkbox(visit.hidden).when(look.touch, |d| d.size(px(look.text)).rounded(px(look.text / 4.))))
-        .child("Hidden folders");
+        .child(if visit.files() { "Hidden files" } else { "Hidden folders" });
     let filter = div().flex().items_center().gap_2().child(filter).child(kit::pressable(hidden, act(Action::ToggleHidden), cx));
     let list = div()
         .flex_1()

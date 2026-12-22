@@ -488,6 +488,12 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "folderrow" => Some(Action::Chooser(crate::chooser::Action::Row(argument.into(), 1))),
         "folderhidden" => Some(Action::Chooser(crate::chooser::Action::ToggleHidden)),
         "folderaccept" => Some(Action::Chooser(crate::chooser::Action::Accept)),
+        "savepatch" => Some(Action::Patch(crate::patch::Action::Save(crate::patch::Source::Changes(crate::patch::Changes::All)))),
+        "foldername" => {
+            let input = tab.ui.chooser.name.clone();
+            input.update(cx, |input, cx| input.set_text(argument, cx));
+            None
+        }
         "folderfilter" => {
             let input = tab.ui.chooser.filter.clone();
             input.update(cx, |input, cx| input.set_text(argument, cx));
