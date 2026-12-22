@@ -107,6 +107,7 @@ function createTyping(page) {
   let active = false;
   let caret = null;
   let known = "";
+  let at = 0;
   let composing = false;
   let enterSent = false;
   let tap = null;
@@ -114,6 +115,7 @@ function createTyping(page) {
 
   function fill() {
     known = FILLER;
+    at = FILLER.length;
     composing = false;
     area.value = FILLER;
     area.setSelectionRange(FILLER.length, FILLER.length);
@@ -183,14 +185,30 @@ function createTyping(page) {
     }
   }
 
+  function moveTo(index) {
+    const key = index < at ? "left" : "right";
+    const passed = known.slice(Math.min(index, at), Math.max(index, at));
+    for (let count = characters(passed).length; count > 0; count -= 1) press(page, key);
+    at = index;
+  }
+
+  function followCaret() {
+    if (composing || document.activeElement !== area || area.value !== known) return;
+    if (area.selectionStart === area.selectionEnd) moveTo(area.selectionStart);
+  }
+
   function edited() {
     const value = area.value;
-    const before = characters(known);
-    const after = characters(value);
+    const rest = value.slice(area.selectionEnd);
+    const kept = known.endsWith(rest) ? rest.length : 0;
+    const before = characters(known.slice(0, known.length - kept));
+    const after = characters(value.slice(0, value.length - kept));
     let shared = 0;
     tap = null;
     while (shared < before.length && before[shared] === after[shared]) shared += 1;
+    if (shared < before.length || shared < after.length) moveTo(known.length - kept);
     known = value;
+    at = value.length - kept;
     for (let count = before.length - shared; count > 0; count -= 1) press(page, "backspace");
     const added = after.slice(shared).join("");
     if (added === "\n") press(page, "enter");
@@ -217,6 +235,7 @@ function createTyping(page) {
     enterSent = false;
   });
   area.addEventListener("input", edited);
+  document.addEventListener("selectionchange", followCaret);
   area.addEventListener("compositionstart", () => {
     composing = true;
   });
