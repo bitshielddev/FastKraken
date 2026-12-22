@@ -33,18 +33,24 @@ export function listenToTouch(page) {
 
 function listenToBack(page) {
   let guarded = history.state?.guard === true;
+  let isOwn = false;
 
   function guard() {
-    if (guarded || page.options.has("token") || !navigator.userActivation?.isActive) return;
+    if (isOwn || page.options.has("token") || !navigator.userActivation?.isActive) return;
     history.pushState({ ...history.state, guard: true }, "");
     guarded = true;
+    isOwn = true;
   }
 
   document.addEventListener("click", guard);
   document.addEventListener("pointerup", guard);
   window.addEventListener("popstate", () => {
-    if (!guarded) return;
+    if (!guarded) {
+      if (history.state?.guard) history.back();
+      return;
+    }
     guarded = false;
+    isOwn = false;
     press(page, "escape");
     page.notices.hint("Go back again to leave");
   });
@@ -143,6 +149,7 @@ function createTyping(page) {
   let active = false;
   let caret = null;
   let known = "";
+  let filler = 0;
   let at = 0;
   let composing = false;
   let enterSent = false;
@@ -151,6 +158,7 @@ function createTyping(page) {
 
   function fill() {
     known = FILLER;
+    filler = FILLER.length;
     at = FILLER.length;
     composing = false;
     area.value = FILLER;
@@ -159,7 +167,6 @@ function createTyping(page) {
 
   function fillIfNeeded() {
     if (composing) return;
-    const filler = known.length - known.trimStart().length;
     if (filler < FILLER_LEAST || known.length > FILLER.length + TYPED_MOST) fill();
   }
 
@@ -248,9 +255,12 @@ function createTyping(page) {
     tap = null;
     while (shared < before.length && before[shared] === after[shared]) shared += 1;
     if (shared < before.length || shared < after.length) moveTo(known.length - kept);
+    const typed = before.length - Math.max(shared, Math.min(filler, before.length));
+    const reached = shared < Math.min(filler, before.length);
     known = value;
+    filler = Math.min(filler, shared);
     at = value.length - kept;
-    for (let count = before.length - shared; count > 0; count -= 1) press(page, "backspace");
+    for (let count = typed || Number(reached); count > 0; count -= 1) press(page, "backspace");
     const added = after.slice(shared).join("");
     if (added === "\n") press(page, "enter");
     else if (added) page.input({ type: "text", text: added });
@@ -289,6 +299,7 @@ function createTyping(page) {
   page.observers.add((kind, detail) => {
     if (kind === "message" && detail.type === "text_input") textInput(detail);
     if (kind === "view") follow();
+    if (kind === "closed" || (kind === "message" && detail.type === "hello")) fill();
   });
   fill();
 
