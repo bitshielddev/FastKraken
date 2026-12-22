@@ -312,36 +312,115 @@ pub(crate) fn dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
-pub(crate) fn gif_frames(bytes: &[u8]) -> u64 {
-    fn table(packed: u8) -> usize {
-        if packed & 0x80 != 0 { 3 << ((packed & 7) + 1) } else { 0 }
-    }
-    fn skip_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
-        loop {
-            let length = *bytes.get(at)? as usize;
-            at += 1;
-            if length == 0 {
-                return Some(at);
-            }
-            at += length;
+fn color_table(packed: u8) -> usize {
+    if packed & 0x80 != 0 { 3 << ((packed & 7) + 1) } else { 0 }
+}
+
+fn sub_blocks(bytes: &[u8], mut at: usize) -> Option<(Vec<&[u8]>, usize)> {
+    let mut blocks = Vec::new();
+    loop {
+        let length = *bytes.get(at)? as usize;
+        at += 1;
+        if length == 0 {
+            return Some((blocks, at));
         }
+        blocks.push(bytes.get(at..at + length)?);
+        at += length;
     }
+}
+
+pub(crate) fn gif_frames(bytes: &[u8]) -> u64 {
     let mut frames = 0;
     let Some(&packed) = bytes.get(10) else { return 1 };
-    let mut at = 13 + table(packed);
+    let mut at = 13 + color_table(packed);
     while let Some(&introducer) = bytes.get(at) {
         let next = match introducer {
-            0x21 => skip_blocks(bytes, at + 2),
+            0x21 => sub_blocks(bytes, at + 2),
             0x2c => {
                 frames += 1;
-                bytes.get(at + 9).and_then(|&packed| skip_blocks(bytes, at + 11 + table(packed)))
+                bytes.get(at + 9).and_then(|&packed| sub_blocks(bytes, at + 11 + color_table(packed)))
             }
             _ => None,
         };
-        let Some(next) = next else { break };
+        let Some((_, next)) = next else { break };
         at = next;
     }
     frames.max(1)
+}
+
+fn lzw_reads(size: u8, pixels: usize, blocks: &[&[u8]]) -> bool {
+    if !(1..=11).contains(&size) || blocks.is_empty() {
+        return false;
+    }
+    let clear = 1usize << size;
+    let mut lengths = [1u16; 4096];
+    let (mut width, mut next, mut last) = (size as u32 + 1, clear + 2, None);
+    let (mut bits, mut held, mut drawn) = (0u32, 0, 0);
+    for &byte in blocks.iter().copied().flatten() {
+        bits |= (byte as u32) << held;
+        held += 8;
+        while held >= width {
+            let code = (bits & ((1 << width) - 1)) as usize;
+            bits >>= width;
+            held -= width;
+            if code == clear {
+                (width, next, last) = (size as u32 + 1, clear + 2, None);
+                continue;
+            }
+            if code == clear + 1 {
+                return true;
+            }
+            match last {
+                None if code < clear => {}
+                Some(last) if code <= next => {
+                    if next < lengths.len() {
+                        lengths[next] = lengths[last] + 1;
+                        if next >= (1 << width) - 1 && width < 12 {
+                            width += 1;
+                        }
+                        next += 1;
+                    }
+                }
+                _ => return false,
+            }
+            last = Some(code);
+            drawn += lengths[code] as usize;
+            if drawn > pixels {
+                return true;
+            }
+        }
+    }
+    true
+}
+
+fn whole_gif(bytes: &[u8]) -> Option<usize> {
+    let mut at = 13 + color_table(*bytes.get(10)?);
+    let mut frames = 0;
+    loop {
+        let (reads, next) = match *bytes.get(at)? {
+            0x21 => {
+                let (blocks, next) = sub_blocks(bytes, at + 2)?;
+                let reads = match bytes[at + 1] {
+                    0xf9 => blocks.last().is_some_and(|block| block.len() == 4),
+                    label => matches!(label, 0x01 | 0xfe | 0xff),
+                };
+                (reads, next)
+            }
+            0x2c => {
+                let code_size = at + 10 + color_table(*bytes.get(at + 9)?);
+                let pixels = le16(bytes, at + 5)? as usize * le16(bytes, at + 7)? as usize;
+                let (blocks, next) = sub_blocks(bytes, code_size + 1)?;
+                frames += 1;
+                (lzw_reads(bytes[code_size], pixels, &blocks), next)
+            }
+            0x3b => return Some(frames),
+            _ => return None,
+        };
+        if !reads {
+            return None;
+        }
+        at = next;
+    }
 }
 
 fn svg_root(text: &str) -> Option<&str> {
@@ -684,9 +763,15 @@ fn start(tab: &mut Tab, which: Slot, cx: &mut Context<Tab>) {
     );
 }
 
-fn decoded(image: &Image, renderer: &SvgRenderer) -> gpui::Result<Arc<RenderImage>> {
+pub(crate) fn decoded(image: &Image, renderer: &SvgRenderer) -> gpui::Result<Arc<RenderImage>> {
     match image.format() {
         ImageFormat::Svg => Ok(renderer.render_single_frame(image.bytes(), 1. / SMOOTH_SVG_SCALE_FACTOR)?),
+        ImageFormat::Gif => {
+            let damaged = || std::io::Error::other("The GIF is damaged");
+            let frames = whole_gif(image.bytes()).ok_or_else(damaged)?;
+            let played = image.to_image_data(renderer.clone())?;
+            Ok((played.frame_count() == frames).then_some(played).ok_or_else(damaged)?)
+        }
         _ => image.to_image_data(renderer.clone()),
     }
 }
@@ -973,6 +1058,80 @@ mod tests {
         assert!(too_large((2000, 2000), 11));
         assert!(!too_large((2000, 2000), 10));
         assert!(too_large((SIDE_LIMIT + 1, 1), 1));
+    }
+
+    fn read_in_time(format: ImageFormat, bytes: &[u8]) -> Option<Arc<RenderImage>> {
+        let image = Image::from_bytes(format, bytes.to_vec());
+        let renderer = SvgRenderer::new(Arc::new(crate::assets::Assets));
+        let (answer, waiting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(decoded(&image, &renderer).ok()));
+        waiting.recv_timeout(std::time::Duration::from_secs(60)).expect("the picture is still being read")
+    }
+
+    #[test]
+    fn a_damaged_gif_is_refused_instead_of_being_read_for_ever() {
+        let mut moving = GIF[..19].to_vec();
+        for _ in 0..3 {
+            moving.extend_from_slice(&GIF[19..GIF.len() - 1]);
+        }
+        moving.push(b';');
+        assert_eq!(read_in_time(ImageFormat::Gif, GIF).map(|image| image.frame_count()), Some(1));
+        assert_eq!(read_in_time(ImageFormat::Gif, &moving).map(|image| image.frame_count()), Some(3));
+        for end in 13..moving.len() {
+            assert!(read_in_time(ImageFormat::Gif, &moving[..end]).is_none(), "cut to {end} bytes");
+        }
+        for (what, at, value) in [
+            ("an unknown extension", 20, 0x42),
+            ("an unknown block", 27, 0x42),
+            ("an impossible code size", 37, 12),
+            ("no picture data", 38, 0),
+            ("an impossible code", 39, 0x7c),
+            ("a picture without its first code", 39, 0x6c),
+            ("a control block of the wrong size", 21, 3),
+        ] {
+            let mut broken = moving.clone();
+            broken[at] = value;
+            assert!(read_in_time(ImageFormat::Gif, &broken).is_none(), "{what}");
+        }
+        let mut none = GIF[..19].to_vec();
+        none.extend(b";;");
+        assert!(read_in_time(ImageFormat::Gif, &none).is_none());
+    }
+
+    #[test]
+    fn the_data_of_a_gif_frame_is_followed_until_its_code_table_is_full() {
+        let packed = |codes: &[(u32, u32)]| {
+            let (mut bytes, mut bits, mut held) = (Vec::new(), 0u64, 0);
+            for &(code, width) in codes {
+                bits |= (code as u64) << held;
+                held += width;
+                while held >= 8 {
+                    bytes.push(bits as u8);
+                    bits >>= 8;
+                    held -= 8;
+                }
+            }
+            bytes.push(bits as u8);
+            bytes
+        };
+        let mut codes = vec![(4, 3), (0, 3)];
+        let (mut next, mut width) = (6u32, 3);
+        while next < 4096 {
+            codes.push((1, width));
+            if next >= (1 << width) - 1 && width < 12 {
+                width += 1;
+            }
+            next += 1;
+        }
+        codes.extend([(4095, 12), (4095, 12), (4, 12), (3, 3), (5, 3)]);
+        let whole = packed(&codes);
+        assert!(lzw_reads(2, usize::MAX, &[&whole]));
+        let halves: Vec<&[u8]> = whole.chunks(255).collect();
+        assert!(lzw_reads(2, usize::MAX, &halves));
+        *codes.last_mut().unwrap() = (7, 3);
+        assert!(!lzw_reads(2, usize::MAX, &[&packed(&codes)]));
+        assert!(lzw_reads(2, 4000, &[&packed(&codes)]));
+        assert!(!lzw_reads(2, usize::MAX, &[]));
     }
 
     #[test]
