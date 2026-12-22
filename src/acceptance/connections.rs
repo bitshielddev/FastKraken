@@ -81,6 +81,19 @@ fn files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn contents(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    for _ in 0..50 {
+        let mut found = Vec::new();
+        files(dir, &mut found)?;
+        let read: std::io::Result<Vec<_>> = found.into_iter().map(|path| fs::read(&path).map(|bytes| (path, bytes))).collect();
+        match read {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            read => return Ok(read?),
+        }
+    }
+    Err("The state folder never stood still long enough to be read".into())
+}
+
 impl Replay<'_> {
     fn page(&mut self) -> Result<Page> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.openai.page().clone())?)
@@ -159,13 +172,11 @@ impl Replay<'_> {
     }
 
     fn no_secret_is_left_lying_about(&mut self, secrets: &[String]) -> Result<()> {
-        let mut found = Vec::new();
-        files(&storage::directory()?, &mut found)?;
+        let found = contents(&storage::directory()?)?;
         let notices = self.notices_told()?;
         let commands: String = crate::activity::entries().iter().map(|entry| format!("{}\n{}\n", entry.command_line(), entry.output())).collect();
         for secret in secrets {
-            for path in &found {
-                let bytes = fs::read(path)?;
+            for (path, bytes) in &found {
                 if bytes.windows(secret.len()).any(|part| part == secret.as_bytes()) {
                     return Err(format!("{} holds a secret", path.display()).into());
                 }
