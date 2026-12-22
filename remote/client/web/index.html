@@ -22,7 +22,10 @@
 <button type="button" id="larger" aria-label="Larger">A+</button>
 </div>
 <div id="note" role="status" hidden><span></span><button type="button"></button></div>
-<div id="offer" role="status" hidden><span></span><a target="_blank" rel="noopener noreferrer"></a><button type="button" id="copy">Copy</button><button type="button" id="dismiss" aria-label="Dismiss">&times;</button></div>
+<div id="offers" role="status">
+<div id="link" hidden><span>Open</span><a target="_blank" rel="noopener noreferrer"></a><button type="button" aria-label="Dismiss">&times;</button></div>
+<div id="copied" hidden><span></span><button type="button">Copy</button><button type="button" aria-label="Dismiss">&times;</button></div>
+</div>
 <pre id="stats" hidden></pre>
 <script type="module" src="./main.js"></script>
 </body>

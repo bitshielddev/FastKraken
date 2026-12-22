@@ -119,7 +119,7 @@ async function extras(page, hand, messages) {
   hand.paste("pasted");
   await hand.settle();
   await hand.click(LINK);
-  const link = document.querySelector("#offer a").getAttribute("href");
+  const link = document.querySelector("#link a").getAttribute("href");
   return {
     expected: "the field holds pasted, links 1",
     cursor_elsewhere,

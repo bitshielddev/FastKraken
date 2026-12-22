@@ -13,30 +13,40 @@ function link(text) {
 export function createNotices() {
   const note = document.getElementById("note");
   const [noteText, noteButton] = note.children;
-  const offer = document.getElementById("offer");
-  const [offerText, offerLink] = offer.children;
-  const copyButton = document.getElementById("copy");
-  const dismissButton = document.getElementById("dismiss");
+  const linkOffer = document.getElementById("link");
+  const [, anchor, dismissLink] = linkOffer.children;
+  const copyOffer = document.getElementById("copied");
+  const [copyText, copyButton, dismissCopy] = copyOffer.children;
   let unsaved = "";
   let hinting = 0;
 
-  function hideOffer() {
-    offer.hidden = true;
-    unsaved = "";
-    offerLink.removeAttribute("href");
+  function hideLink() {
+    linkOffer.hidden = true;
+    anchor.removeAttribute("href");
   }
 
+  function hideCopy() {
+    copyOffer.hidden = true;
+    unsaved = "";
+  }
+
+  for (const element of [note, linkOffer, copyOffer]) {
+    for (const type of ["pointerdown", "mousedown"]) {
+      element.addEventListener(type, (event) => event.preventDefault());
+    }
+  }
   copyButton.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(unsaved);
-      hideOffer();
+      hideCopy();
     } catch (error) {
       console.error(error);
-      offerText.textContent = "The browser did not allow the copy.";
+      copyText.textContent = "The browser did not allow the copy.";
     }
   });
-  dismissButton.addEventListener("click", hideOffer);
-  offerLink.addEventListener("click", () => setTimeout(hideOffer));
+  dismissCopy.addEventListener("click", hideCopy);
+  dismissLink.addEventListener("click", hideLink);
+  anchor.addEventListener("click", () => setTimeout(hideLink));
 
   function endHint() {
     clearTimeout(hinting);
@@ -66,13 +76,11 @@ export function createNotices() {
     async copy(text) {
       try {
         await navigator.clipboard.writeText(text);
-        hideOffer();
+        hideCopy();
       } catch {
         unsaved = text;
-        offerText.textContent = "The app copied some text.";
-        offerLink.hidden = true;
-        copyButton.hidden = false;
-        offer.hidden = false;
+        copyText.textContent = "The app copied some text.";
+        copyOffer.hidden = false;
       }
     },
     open(text) {
@@ -82,12 +90,9 @@ export function createNotices() {
         window.open(url, "_blank", "noopener,noreferrer");
         return;
       }
-      offerText.textContent = "Open";
-      offerLink.href = url;
-      offerLink.textContent = url;
-      offerLink.hidden = false;
-      copyButton.hidden = true;
-      offer.hidden = false;
+      anchor.href = url;
+      anchor.textContent = url;
+      linkOffer.hidden = false;
     },
   };
 }

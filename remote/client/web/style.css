@@ -98,25 +98,40 @@ button svg {
   body.touch #bar { flex-direction: column; }
 }
 
-#note, #offer {
+#note, #offers {
   position: absolute;
   top: calc(12px + env(safe-area-inset-top));
   left: 50%;
+  box-sizing: border-box;
+  max-width: calc(100% - 24px);
+  transform: translateX(-50%);
+}
+
+#offers {
+  top: auto;
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: max-content;
+}
+
+#note, #offers div {
   display: flex;
   align-items: center;
   gap: 12px;
-  box-sizing: border-box;
-  max-width: calc(100% - 24px);
   padding: 8px 12px;
   border: 1px solid #4a4a52;
   border-radius: 8px;
   background: #222227;
-  transform: translateX(-50%);
 }
 
-#offer { top: auto; bottom: calc(12px + env(safe-area-inset-bottom)); }
+#offers div {
+  box-sizing: border-box;
+  max-width: 100%;
+}
 
-#offer a {
+#offers a {
   overflow: hidden;
   color: #8ab4f8;
   text-overflow: ellipsis;
