@@ -20,7 +20,7 @@ use std::{
     pin::Pin,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -75,7 +75,7 @@ static ANSWERS: Mutex<VecDeque<Option<PathBuf>>> = Mutex::new(VecDeque::new());
 static ASKED: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
 static HELD: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TICKETS: AtomicU64 = AtomicU64::new(0);
-static READING: AtomicUsize = AtomicUsize::new(0);
+static READING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static TOUCH: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -99,7 +99,7 @@ pub(crate) fn asked() -> Vec<Ask> {
 }
 
 pub(crate) fn readers() -> usize {
-    READING.load(Ordering::Relaxed)
+    lock(&READING).len()
 }
 
 pub(crate) fn feel(window: &Window) {
@@ -139,6 +139,7 @@ struct Waiting {
 }
 
 struct Visit {
+    ticket: u64,
     ask: Ask,
     then: Then,
     grounds: Grounds,
@@ -281,6 +282,10 @@ impl State {
         visit.shown.iter().map(|index| listing.entries[*index].shown.as_str()).collect()
     }
 
+    pub(crate) fn places(&self) -> Vec<&str> {
+        self.visit.iter().flat_map(|visit| &visit.places).map(|place| place.name.as_str()).collect()
+    }
+
     pub(crate) fn picked(&self) -> Option<PathBuf> {
         self.visit.as_ref()?.picked().map(|(path, _)| path)
     }
@@ -299,8 +304,13 @@ impl State {
     }
 
     fn edited(&self, cx: &App) -> bool {
-        let text = self.path.read(cx).text().trim();
-        !text.is_empty() && self.visit.as_ref().is_some_and(|visit| text != visit.grounds.shown(&visit.at))
+        let text = self.path.read(cx).text();
+        let shown = self.visit.as_ref().map(|visit| visit.grounds.shown(&visit.at));
+        !text.trim().is_empty() && shown.is_some_and(|shown| text != shown && text.trim() != shown)
+    }
+
+    fn written(&self, cx: &App) -> Written {
+        Written { path: self.path.read(cx).text().to_owned(), filter: self.filter.read(cx).text().to_owned() }
     }
 
     fn settle(&mut self, cx: &mut App) {
@@ -316,18 +326,28 @@ impl State {
     }
 }
 
-struct Seat;
+#[derive(Default)]
+struct Written {
+    path: String,
+    filter: String,
+}
+
+struct Seat(PathBuf);
 
 impl Seat {
-    fn take() -> Option<Self> {
-        let seat = Self;
-        (READING.fetch_add(1, Ordering::Relaxed) < READERS).then_some(seat)
+    fn take(folder: &Path) -> Option<Self> {
+        let mut reading = lock(&READING);
+        if reading.len() >= READERS || reading.iter().any(|read| read == folder) {
+            return None;
+        }
+        reading.push(folder.to_owned());
+        Some(Self(folder.to_owned()))
     }
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        READING.fetch_sub(1, Ordering::Relaxed);
+        lock(&READING).retain(|read| *read != self.0);
     }
 }
 
@@ -402,7 +422,9 @@ fn show(tab: &mut Tab, ask: Ask, then: Then, grounds: Grounds, window: &mut Wind
     state.filter.update(cx, |field, cx| field.clear(cx));
     state.path.update(cx, |field, cx| field.clear(cx));
     state.focus_pending = true;
+    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
     state.visit = Some(Visit {
+        ticket,
         ask,
         then,
         grounds: grounds.clone(),
@@ -421,24 +443,22 @@ fn show(tab: &mut Tab, ask: Ask, then: Then, grounds: Grounds, window: &mut Wind
         waiting: None,
         restore,
     });
+    let (first, volumes, all) = (starts[0].clone(), grounds.volumes.clone(), grounds.clone());
     let work = move || {
         let at = folders::first_there(&starts);
         let found = look(&at, files, &grounds);
-        (at, found, folders::places(projects, &recents, &folders::volumes(&grounds), &grounds))
+        (at, found)
     };
-    apart(
-        tab,
-        false,
-        work,
-        |tab, (at, found, places), _, cx| {
-            if let Some(visit) = &mut tab.ui.chooser.visit {
-                visit.places = places;
-            }
-            arrived(tab, at, found, false, "", cx);
-        },
-        window,
-        cx,
-    );
+    let done = |tab: &mut Tab, (at, found), _: &mut Window, cx: &mut Context<Tab>| arrived(tab, at, found, false, &Written::default(), cx);
+    apart(tab, first, false, work, done, window, cx);
+    let same = move |state: &State| state.visit.as_ref().is_some_and(|visit| visit.ticket == ticket);
+    let work = move || folders::places(projects, &recents, &folders::volumes(&all), &all);
+    let done = |tab: &mut Tab, places: Option<Vec<Place>>, _: &mut Window, _: &mut Context<Tab>| {
+        if let (Some(visit), Some(places)) = (&mut tab.ui.chooser.visit, places) {
+            visit.places = places;
+        }
+    };
+    on_a_thread(volumes, same, work, done, window, cx);
     cx.notify();
 }
 
@@ -451,6 +471,7 @@ fn look(path: &Path, files: bool, grounds: &Grounds) -> Result<Found, String> {
 
 fn apart<R: Send + 'static>(
     tab: &mut Tab,
+    folder: PathBuf,
     checking: bool,
     work: impl FnOnce() -> R + Send + 'static,
     done: impl FnOnce(&mut Tab, R, &mut Window, &mut Context<Tab>) + 'static,
@@ -460,44 +481,18 @@ fn apart<R: Send + 'static>(
     let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
     let Some(visit) = &mut tab.ui.chooser.visit else { return };
     visit.waiting = Some(Waiting { ticket, checking, long: false });
-    let handle = cx.weak_entity();
-    window
-        .spawn(cx, async move |cx| {
-            let seat = loop {
-                if let Some(seat) = Seat::take() {
-                    break seat;
-                }
-                cx.background_executor().timer(PAUSE).await;
-                if !handle.read_with(cx, |tab, _| tab.ui.chooser.waits_for(ticket)).unwrap_or(false) {
-                    return;
-                }
-            };
-            let (say, heard) = async_channel::bounded(1);
-            let reader = std::thread::Builder::new().name("folders".into()).spawn(move || {
-                let _seat = seat;
-                say.send_blocking(work()).is_ok()
-            });
-            let result = heard.recv().await;
-            drop(reader);
-            let _ = cx.update(|window, cx| {
-                handle.update(cx, |tab, cx| {
-                    if !tab.ui.chooser.waits_for(ticket) {
-                        return;
-                    }
-                    if let Some(visit) = &mut tab.ui.chooser.visit {
-                        visit.waiting = None;
-                        if result.is_err() {
-                            visit.problem = Some("The folder could not be read. Try again.".to_owned());
-                        }
-                    }
-                    if let Ok(result) = result {
-                        done(tab, result, window, cx);
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
+    let done = move |tab: &mut Tab, result: Option<R>, window: &mut Window, cx: &mut Context<Tab>| {
+        if let Some(visit) = &mut tab.ui.chooser.visit {
+            visit.waiting = None;
+            if result.is_none() {
+                visit.problem = Some("The folder could not be read. Try again.".to_owned());
+            }
+        }
+        if let Some(result) = result {
+            done(tab, result, window, cx);
+        }
+    };
+    on_a_thread(folder, move |state| state.waits_for(ticket), work, done, window, cx);
     cx.spawn(async move |tab, cx| {
         cx.background_executor().timer(LONG).await;
         let _ = tab.update(cx, |tab, cx| {
@@ -511,16 +506,55 @@ fn apart<R: Send + 'static>(
     .detach();
 }
 
+fn on_a_thread<R: Send + 'static>(
+    folder: PathBuf,
+    wanted: impl Fn(&State) -> bool + 'static,
+    work: impl FnOnce() -> R + Send + 'static,
+    done: impl FnOnce(&mut Tab, Option<R>, &mut Window, &mut Context<Tab>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<Tab>,
+) {
+    let handle = cx.weak_entity();
+    window
+        .spawn(cx, async move |cx| {
+            let seat = loop {
+                if let Some(seat) = Seat::take(&folder) {
+                    break seat;
+                }
+                cx.background_executor().timer(PAUSE).await;
+                if !handle.read_with(cx, |tab, _| wanted(&tab.ui.chooser)).unwrap_or(false) {
+                    return;
+                }
+            };
+            let (say, heard) = async_channel::bounded(1);
+            let reader = std::thread::Builder::new().name("folders".into()).spawn(move || {
+                let _seat = seat;
+                say.send_blocking(work()).is_ok()
+            });
+            let result = heard.recv().await;
+            drop(reader);
+            let _ = cx.update(|window, cx| {
+                handle.update(cx, |tab, cx| {
+                    if wanted(&tab.ui.chooser) {
+                        done(tab, result.ok(), window, cx);
+                        cx.notify();
+                    }
+                })
+            });
+        })
+        .detach();
+}
+
 fn go(tab: &mut Tab, path: PathBuf, typed: bool, window: &mut Window, cx: &mut Context<Tab>) {
-    let before = tab.ui.chooser.filter.read(cx).text().to_owned();
+    let before = tab.ui.chooser.written(cx);
     let Some(visit) = &mut tab.ui.chooser.visit else { return };
     visit.misplaced = None;
     let (files, grounds, asked) = (visit.files(), visit.grounds.clone(), path.clone());
     let done = move |tab: &mut Tab, found, _: &mut Window, cx: &mut Context<Tab>| arrived(tab, path, found, typed, &before, cx);
-    apart(tab, false, move || look(&asked, files, &grounds), done, window, cx);
+    apart(tab, asked.clone(), false, move || look(&asked, files, &grounds), done, window, cx);
 }
 
-fn arrived(tab: &mut Tab, path: PathBuf, found: Result<Found, String>, typed: bool, before: &str, cx: &mut Context<Tab>) {
+fn arrived(tab: &mut Tab, path: PathBuf, found: Result<Found, String>, typed: bool, before: &Written, cx: &mut Context<Tab>) {
     let state = &mut tab.ui.chooser;
     let Some(visit) = &mut state.visit else { return };
     let left = visit.at.clone();
@@ -550,10 +584,12 @@ fn arrived(tab: &mut Tab, path: PathBuf, found: Result<Found, String>, typed: bo
         visit.settle();
     }
     let shown = visit.grounds.shown(&visit.at);
-    state.focus_pending |= typed;
     let filter = state.filter.read(cx).text().to_owned();
-    let rest = filter.strip_prefix(before).unwrap_or(&filter).to_owned();
-    state.path.update(cx, |field, cx| field.set_text(&shown, cx));
+    let rest = filter.strip_prefix(&before.filter).unwrap_or(&filter).to_owned();
+    if state.path.read(cx).text() == before.path {
+        state.focus_pending |= typed;
+        state.path.update(cx, |field, cx| field.set_text(&shown, cx));
+    }
     visit.filtered = String::new();
     visit.pick = chosen;
     visit.sift(&rest);
@@ -606,7 +642,7 @@ fn accept(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
             go(tab, at, false, window, cx);
         }
     };
-    apart(tab, true, move || folders::check(&asked, wanted, &grounds), done, window, cx);
+    apart(tab, asked.clone(), true, move || folders::check(&asked, wanted, &grounds), done, window, cx);
 }
 
 fn close(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) -> Option<Then> {
@@ -686,7 +722,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             close(tab, window, cx);
         }
     }
-    if browsing && !kit::keyboard_focus() {
+    if browsing {
         tab.ui.chooser.focus_pending = true;
     }
     cx.notify();
@@ -694,6 +730,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
 
 pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
     use navigate::Action as Key;
+    let edited = tab.ui.chooser.edited(cx);
     let Some(visit) = &mut tab.ui.chooser.visit else { return };
     let current = visit.pick.or(visit.near);
     match action {
@@ -706,6 +743,7 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
             }
             return;
         }
+        Key::Choose if edited => return dispatch(tab, Action::Typed, window, cx),
         Key::Choose => {
             let here = visit.ask.want == Want::Repository && visit.listing.as_ref().is_some_and(|listing| listing.repository);
             match visit.pick {
@@ -729,6 +767,7 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
     if let Some(row) = row {
         visit.pick = visit.shown.get(row).copied();
         tab.ui.chooser.settle(cx);
+        tab.ui.chooser.focus_pending = true;
         tab.ui.chooser.scroll.scroll_to_item(row, ScrollStrategy::Center);
         cx.notify();
     }
@@ -1085,6 +1124,7 @@ mod tests {
         let grounds = Grounds { home: Some(dir.to_owned()), volumes: dir.join("Volumes") };
         let found = folders::visit(dir, want == Want::File, &grounds).unwrap();
         let mut visit = Visit {
+            ticket: 0,
             ask: Ask { title: "Choose", button: "Use this folder", want, start: None },
             then: Box::new(|_, _, _, _| {}),
             grounds,
@@ -1164,12 +1204,15 @@ mod tests {
     }
 
     #[test]
-    fn at_most_four_folders_are_read_at_once() {
-        let seats: Vec<Seat> = std::iter::from_fn(Seat::take).collect();
-        assert_eq!(seats.len(), READERS);
-        assert!(Seat::take().is_none());
+    fn at_most_four_folders_are_read_at_once_and_none_of_them_twice() {
+        let mut seats: Vec<Seat> = ["a", "a", "b", "c", "d", "e"].iter().filter_map(|folder| Seat::take(Path::new(folder))).collect();
+        assert_eq!(seats.iter().map(|seat| seat.0.as_path()).collect::<Vec<_>>(), ["a", "b", "c", "d"].map(Path::new));
+        assert!(Seat::take(Path::new("e")).is_none());
+        seats.remove(0);
+        assert!(Seat::take(Path::new("b")).is_none());
+        assert!(Seat::take(Path::new("a")).is_some());
         drop(seats);
-        assert!(Seat::take().is_some());
+        assert_eq!(readers(), 0);
     }
 
     #[test]

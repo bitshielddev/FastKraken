@@ -184,6 +184,21 @@ impl Replay<'_> {
                 return Err("Tab leaves the window".into());
             }
         }
+        self.key("shift-tab")?;
+        self.action(act(Folders::Go(shelf.clone())))?;
+        self.listed(&shelf).await?;
+        self.during("the filter with the keyboard again", |_| true).await?;
+        if !self.focused(|tab| tab.ui.chooser.filter.clone())? {
+            return Err("After a place the filter does not have the keyboard".into());
+        }
+        self.key("tab")?;
+        self.key("down")?;
+        self.during("the window drawn again", |_| true).await?;
+        if self.picked()? != Some(compass.clone()) || !self.focused(|tab| tab.ui.chooser.filter.clone())? {
+            return Err("An arrow does not lead back to the list".into());
+        }
+        self.action(act(Folders::Go(work.clone())))?;
+        self.listed(&work).await?;
         self.key("escape")?;
         if self.chooser_open()? || self.tab.read_with(self.cx, |tab, _| tab.ui.repo != "tide 10")? {
             return Err("Escape did not just close the window".into());
@@ -209,6 +224,21 @@ impl Replay<'_> {
         self.listed(&shelf).await?;
         if !self.chooser_open()? {
             return Err("The button took the old folder for the typed one".into());
+        }
+        self.action(act(Folders::Row("compass".into(), 1)))?;
+        self.fill(path, "~/work")?;
+        self.key("enter")?;
+        self.listed(&work).await?;
+        if !self.chooser_open()? {
+            return Err("Enter took the selected row for the typed path".into());
+        }
+        chooser::hold(Some(shelf.clone()));
+        self.action(act(Folders::Go(shelf.clone())))?;
+        self.fill(path, "~/shelf/em")?;
+        chooser::hold(None);
+        self.listed(&shelf).await?;
+        if self.tab.read_with(self.cx, |tab, cx| path(tab).read(cx).text() != "~/shelf/em")? {
+            return Err("The reading that ended took the path being typed".into());
         }
         self.fill(path, &harbour.join("notes.txt").display().to_string())?;
         self.action(act(Folders::Typed))?;
@@ -388,8 +418,12 @@ impl Replay<'_> {
         chooser::hold(Some(work.clone()));
         self.action(act(Folders::Go(work.clone())))?;
         self.during("the word that it still reads", |tab| tab.ui.chooser.long()).await?;
-        self.action(act(Folders::Go(home.clone())))?;
-        self.listed(&home).await?;
+        for folder in [&home, &work, &home, &work, &home, &work, &home] {
+            self.action(act(Folders::Go(folder.clone())))?;
+            if folder == &home {
+                self.listed(&home).await?;
+            }
+        }
         chooser::hold(None);
         self.during("the end of the older reading", |_| chooser::readers() == 0).await?;
         if self.listed(&home).await?.len() != 4 {
@@ -400,7 +434,14 @@ impl Replay<'_> {
         self.action(act(Folders::Close))?;
         chooser::hold(None);
         self.during("the end of the reading nobody waits for", |tab| chooser::readers() == 0 && !tab.ui.chooser.open()).await?;
+        chooser::hold(Some(home.clone()));
         self.action(Action::Open)?;
+        self.action(act(Folders::Go(shelf.clone())))?;
+        self.listed(&shelf).await?;
+        self.during("the other volume among the places", |tab| tab.ui.chooser.places().contains(&"Archive")).await?;
+        chooser::hold(None);
+        self.during("the end of the first reading", |_| chooser::readers() == 0).await?;
+        self.action(act(Folders::Go(home.clone())))?;
         self.listed(&home).await?;
         self.pass();
 
@@ -427,11 +468,17 @@ impl Replay<'_> {
         }
         self.action(act(Folders::Up))?;
         self.listed(&shelf).await?;
+        let spaced = shelf.join("trailing ");
+        fs::create_dir(&spaced)?;
+        self.choose_here(&spaced).await?;
+        self.until("the offer for the plain folder", |tab| {
+            tab.ui.notices.newest().is_some_and(|notice| notice.title == "trailing  is not a Git repository")
+        })
+        .await?;
         self.pass();
 
         self.start("FLD13");
         let other = work.join("tide 2");
-        self.action(act(Folders::Close))?;
         self.cx.update(|cx| tabs::open_elsewhere(other.clone(), |_, _| {}, cx));
         self.until("another tab in front", |tab| tab.ui.repo == "tide 2").await?;
         let back = self.tab.read_with(self.cx, |_, cx| tabs::strip(cx).and_then(|strip| strip.tabs.iter().position(|tab| tab.root.as_ref() == Some(&harbour))))?;
@@ -439,7 +486,7 @@ impl Replay<'_> {
         self.action(back.clone())?;
         self.until("the first tab in front", |tab| tab.ui.repo == "harbour").await?;
         self.action(Action::Open)?;
-        self.listed(&shelf).await?;
+        self.listed(&spaced).await?;
         chooser::hold(Some(work.clone()));
         self.action(act(Folders::Go(work.clone())))?;
         self.cx.update(|cx| tabs::open_elsewhere(other, |_, _| {}, cx));
