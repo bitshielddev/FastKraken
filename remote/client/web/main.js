@@ -29,6 +29,7 @@ const page = {
   options,
   stage,
   stats,
+  notices,
   mac: /mac/i.test(agent),
   touch: matchMedia("(pointer: coarse)").matches || options.get("touch") === "1",
   view: { width: 0, height: 0, scale: 1, fit: 1, cssWidth: 0, cssHeight: 0, deviceWidth: 0, deviceHeight: 0 },
@@ -264,7 +265,7 @@ function connect() {
     sessionStorage.setItem(TOKEN_KEY, token);
     options.delete("token");
     const rest = options.toString();
-    history.replaceState(null, "", rest ? `${location.pathname}?${rest}` : location.pathname);
+    history.replaceState(history.state, "", rest ? `${location.pathname}?${rest}` : location.pathname);
     client.reset();
     const { width, height, scale } = page.view;
     send({ type: "hello", width, height, scale, mac: page.mac, touch: page.touch });

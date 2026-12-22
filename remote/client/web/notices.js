@@ -1,4 +1,5 @@
 const LINK_SCHEMES = ["http:", "https:"];
+const HINT_TIME = 3000;
 
 function link(text) {
   try {
@@ -17,6 +18,7 @@ export function createNotices() {
   const copyButton = document.getElementById("copy");
   const dismissButton = document.getElementById("dismiss");
   let unsaved = "";
+  let hinting = 0;
 
   function hideOffer() {
     offer.hidden = true;
@@ -36,8 +38,14 @@ export function createNotices() {
   dismissButton.addEventListener("click", hideOffer);
   offerLink.addEventListener("click", () => setTimeout(hideOffer));
 
+  function endHint() {
+    clearTimeout(hinting);
+    hinting = 0;
+  }
+
   return {
     show(text, label, action) {
+      endHint();
       noteText.textContent = text;
       noteButton.hidden = !label;
       noteButton.textContent = label ?? "";
@@ -45,7 +53,15 @@ export function createNotices() {
       note.hidden = false;
     },
     clear() {
-      note.hidden = true;
+      if (!hinting) note.hidden = true;
+    },
+    hint(text) {
+      if (!note.hidden && !hinting) return;
+      this.show(text);
+      hinting = setTimeout(() => {
+        hinting = 0;
+        note.hidden = true;
+      }, HINT_TIME);
     },
     async copy(text) {
       try {

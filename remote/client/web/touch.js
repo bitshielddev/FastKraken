@@ -18,7 +18,7 @@ function characters(text) {
   return Array.from(graphemes.segment(text), ({ segment }) => segment);
 }
 
-function press(page, key) {
+export function press(page, key) {
   page.input({ type: "key_down", key, key_char: null, held: false, mods: NO_MODIFIERS });
   page.input({ type: "key_up", key, mods: NO_MODIFIERS });
 }
@@ -27,6 +27,26 @@ export function listenToTouch(page) {
   const typing = createTyping(page);
   listenToFingers(page, typing);
   listenToButtons(page, typing);
+  if (page.touch) listenToBack(page);
+}
+
+function listenToBack(page) {
+  let guarded = history.state?.guard === true;
+
+  function guard() {
+    if (guarded || page.options.has("token") || !navigator.userActivation?.isActive) return;
+    history.pushState({ guard: true }, "");
+    guarded = true;
+  }
+
+  document.addEventListener("click", guard);
+  document.addEventListener("pointerup", guard);
+  window.addEventListener("popstate", () => {
+    if (!guarded) return;
+    guarded = false;
+    press(page, "escape");
+    page.notices.hint("Go back again to leave");
+  });
 }
 
 function listenToFingers(page, typing) {
