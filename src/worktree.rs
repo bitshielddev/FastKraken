@@ -970,7 +970,9 @@ fn new(tab: &mut Tab, start: Start, cx: &mut Context<Tab>) {
 
 fn choose_folder(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     let Some(prompt::Kind::Worktree(Ask::Add { folder, .. })) = tab.ui.prompt.asked() else { return };
-    let name = named(folder);
+    let written = tab.ui.prompt.field().map(|field| field.read(cx).text().to_owned()).unwrap_or_default();
+    let folder = typed_folder(&written).ok().filter(|written| written.file_name().is_some()).unwrap_or_else(|| folder.clone());
+    let name = named(&folder);
     let start = folder.parent().map(Path::to_owned);
     let ask = chooser::Ask { title: "Put the worktree in", button: "Put the worktree here", want: chooser::Want::Folder, start };
     let then = move |tab: &mut Tab, parent: PathBuf, _: &mut Window, cx: &mut Context<Tab>| {

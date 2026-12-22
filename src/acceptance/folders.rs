@@ -278,6 +278,13 @@ impl Replay<'_> {
         if written != wanted || !self.focused(field)? {
             return Err(format!("The prompt holds {written:?}, not {wanted:?}, or lost the keyboard").into());
         }
+        self.fill(field, &home.join("Documents/mine").display().to_string())?;
+        self.action(Action::Worktree(worktree::Action::ChooseFolder))?;
+        self.listed(&home.join("Documents")).await?;
+        self.choose_here(&shelf).await?;
+        if self.tab.read_with(self.cx, |tab, cx| field(tab).read(cx).text() != shelf.join("mine").display().to_string())? {
+            return Err("The name that was typed for the worktree is lost".into());
+        }
         self.action(Action::Prompt(prompt::Action::Cancel))?;
         self.pass();
 
