@@ -30,8 +30,12 @@ previous=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true
 
 echo "Checking FastKraken $version at $(git rev-parse --short HEAD)"
 scripts/package-macos.sh
+export FASTKRAKEN_GIT_ROOT="$project/dist/FastKraken.app/Contents/Helpers/git"
 cargo test --locked --release
+cargo test --locked --release --features remote
+cargo test --locked --manifest-path remote/Cargo.toml
 python3 scripts/test-bundled-git.py
+python3 scripts/test-serve.py
 python3 scripts/check-acceptance.py
 
 app=dist/FastKraken.app
@@ -53,6 +57,9 @@ mkdir "$out/unpacked"
 ditto -x -k "$out/$app_zip" "$out/unpacked"
 codesign --verify --deep --strict "$out/unpacked/FastKraken.app" || fail "The zipped app fails signature checks."
 cmp -s LICENSE "$out/unpacked/FastKraken.app/Contents/Resources/Licenses/FastKraken-LICENSE" || fail "The zipped app lacks FastKraken's licence."
+for page in index.html main.js pkg/fk_remote_client.js pkg/fk_remote_client_bg.wasm; do
+    [[ -s "$out/unpacked/FastKraken.app/Contents/Resources/Browser/$page" ]] || fail "The zipped app lacks $page of the browser page."
+done
 (cd "$out" && shasum -a 256 "$app_zip" "$sources_zip" > SHA256SUMS)
 
 git_version=$("$app/Contents/Helpers/git/bin/git" --version)
