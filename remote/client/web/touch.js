@@ -7,6 +7,7 @@ const DOUBLE_TAP_DISTANCE = 24;
 const TAP_ANSWER_TIME = 700;
 const REOPEN_DELAY = 250;
 const KEYBOARD_HEIGHT = 80;
+const KEYBOARD_ROOM = 480;
 const CARET_MARGIN = 12;
 const FILLER = " ".repeat(32);
 const FILLER_LEAST = 8;
@@ -112,6 +113,7 @@ function listenToFingers(page, typing) {
 
   function hold(finger) {
     finger.held = true;
+    typing.held();
     touch(finger, "cancelled", finger.start);
     const at = { ...place(page, finger.start), mods: NO_MODIFIERS };
     page.input({ type: "mouse_move", pressed: null, ...at });
@@ -196,6 +198,7 @@ function createTyping(page) {
   let composing = false;
   let enterSent = false;
   let tap = null;
+  let heldAt = -TAP_ANSWER_TIME;
   let reopening = 0;
 
   function fill() {
@@ -261,6 +264,13 @@ function createTyping(page) {
     stage.focus({ preventScroll: true });
   }
 
+  function opensFor(began) {
+    if (performance.now() - heldAt < TAP_ANSWER_TIME) return false;
+    const answersTap = tap !== null && performance.now() - tap.time < TAP_ANSWER_TIME;
+    if (answersTap && page.cursor === "text") return began || !onScreen();
+    return began && window.innerHeight >= KEYBOARD_ROOM;
+  }
+
   function reopen() {
     if (page.touch && active && page.cursor === "text" && !onScreen()) open();
   }
@@ -275,7 +285,7 @@ function createTyping(page) {
     if (!page.touch) return;
     if (!wanted) {
       close();
-    } else if (began || (answersTap && !onScreen())) {
+    } else if (opensFor(began)) {
       open();
       tap = null;
     } else {
@@ -363,6 +373,9 @@ function createTyping(page) {
       tap = { time: performance.now(), place };
       clearTimeout(reopening);
       reopening = setTimeout(reopen, REOPEN_DELAY);
+    },
+    held() {
+      heldAt = performance.now();
     },
     toggle() {
       if (armed() && document.activeElement === area && onScreen()) close();
