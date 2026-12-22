@@ -53,6 +53,14 @@ export function createNotices() {
     hinting = 0;
   }
 
+  function follow() {
+    const { offsetTop, height } = window.visualViewport;
+    document.body.style.setProperty("--above", `${offsetTop}px`);
+    document.body.style.setProperty("--below", `${Math.max(0, window.innerHeight - offsetTop - height)}px`);
+  }
+
+  for (const type of ["resize", "scroll"]) window.visualViewport?.addEventListener(type, follow);
+
   return {
     show(text, label, action) {
       endHint();

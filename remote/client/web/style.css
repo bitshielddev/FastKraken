@@ -101,20 +101,20 @@ button svg {
 
 #note, #offers {
   position: absolute;
-  top: calc(12px + env(safe-area-inset-top));
+  top: calc(12px + env(safe-area-inset-top) + var(--above, 0px));
   left: 50%;
   box-sizing: border-box;
+  width: max-content;
   max-width: calc(100% - 24px);
   transform: translateX(-50%);
 }
 
 #offers {
   top: auto;
-  bottom: calc(12px + env(safe-area-inset-bottom));
+  bottom: calc(12px + env(safe-area-inset-bottom) + var(--below, 0px));
   display: grid;
   justify-items: center;
   gap: 8px;
-  width: max-content;
 }
 
 #note, #offers div {
