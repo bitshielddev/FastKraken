@@ -165,7 +165,7 @@ pub(crate) fn pretend(tab: &mut Tab, what: &str, cx: &mut Context<Tab>) {
         "stopping" => State::Stopping,
         "taken" => State::Failed(Failure::PortTaken { port, free: Some(port + 1) }),
         "missing" => State::Failed(Failure::PageMissing),
-        "failed" => State::Failed(Failure::Other("The server ended (exit status: 1).".to_owned())),
+        "failed" => State::Failed(Failure::Other("The server ended (exit status: 1).\nThe settings folder cannot be read: Permission denied (os error 13)".to_owned())),
         "ended" => State::Ended("The server ended (signal: 9 (SIGKILL)).".to_owned()),
         _ => State::Off,
     };
