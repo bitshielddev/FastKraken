@@ -967,9 +967,7 @@ impl CommitInput {
             let max_scroll = (line_height * layout.lines.len() - bounds.size.height).max(px(0.));
             if self.reveal_caret {
                 let row_top = caret.y - bounds.top();
-                let first_visible = (row_top + line_height - bounds.size.height).max(px(0.));
-                #[cfg(feature = "remote")]
-                let first_visible = first_visible.min(row_top);
+                let first_visible = (row_top + line_height - bounds.size.height).max(px(0.)).min(row_top);
                 self.scroll_top = self.scroll_top.clamp(first_visible, row_top);
                 self.reveal_caret = false;
             }

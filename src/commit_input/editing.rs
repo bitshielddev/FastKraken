@@ -188,7 +188,6 @@ impl Editor {
     }
 
     pub(crate) fn select(&mut self, anchor: usize, caret: usize) {
-        #[cfg(feature = "remote")]
         let (anchor, caret) = (self.value.floor_char_boundary(anchor), self.value.floor_char_boundary(caret));
         self.anchor = anchor.min(self.value.len());
         self.caret = caret.min(self.value.len());
@@ -389,7 +388,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "remote")]
     #[test]
     fn a_drag_that_began_before_the_text_changed_selects_whole_characters() {
         let now = Instant::now();
