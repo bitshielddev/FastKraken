@@ -534,12 +534,31 @@ impl Btn {
         if !enabled {
             return base;
         }
+        let corner = Rc::new(Cell::new(point(px(0.), px(0.))));
+        let (placed, open) = (corner.clone(), Rc::new(open));
+        let pressed = open.clone();
         base.focusable()
             .focus(if opaque { ring } else { ring_clear })
             .tab_stop(true)
+            .child(
+                canvas(move |bounds, _, _| placed.set(bounds.bottom_left()), |_, _, _, _| ())
+                    .absolute()
+                    .top(gpui::px(1.))
+                    .left(gpui::px(-1.))
+                    .size_full(),
+            )
             .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
                 cx.stop_propagation();
-                app.dispatch(open(event.position()), w, cx)
+                if !event.is_keyboard() {
+                    app.dispatch(open(event.position()), w, cx)
+                }
+            }))
+            .on_key_up(cx.listener(move |app, event: &gpui::KeyUpEvent, w, cx| {
+                let stroke = &event.keystroke;
+                if matches!(stroke.key.as_str(), "enter" | "space") && !stroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    app.dispatch(pressed(corner.get()), w, cx)
+                }
             }))
     }
 
