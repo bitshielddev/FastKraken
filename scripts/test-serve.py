@@ -78,7 +78,7 @@ class Serving:
         self.state = base / "state"
         if not self.state.exists():
             self.state.mkdir(parents=True)
-            self.write("settings.json", {"login_path": False})
+            self.write("settings.json", {"login_path": False, "reopen_last": False})
             self.write("state.json", state or {})
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("GIT_", "FASTKRAKEN_")) and key != "SSH_AUTH_SOCK"}
@@ -344,19 +344,64 @@ def the_terminal_way_ignores_the_end_of_its_input(app, base, port):
         assert code == 0, (code, serving.errors)
 
 
-def repository(app, folder):
-    git = [app / "Contents/Helpers/git/bin/git", "-C", folder, "-c", "user.name=Probe", "-c", "user.email=nobody@example.invalid"]
-    folder.mkdir()
+def git(app, folder, *args):
+    command = [app / "Contents/Helpers/git/bin/git", "-C", folder, "-c", "user.name=Probe", "-c", "user.email=nobody@example.invalid"]
     env = {"HOME": str(folder.parent), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    for args in (["init", "-qb", "main", "--template="], ["commit", "-qm", "First step", "--allow-empty"]):
-        subprocess.run(git + args, env=env, check=True)
-    return list(os.fsencode(folder))
+    return subprocess.run([*command, *args], env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def repository(app, folder):
+    folder.mkdir(parents=True)
+    git(app, folder, "init", "-qb", "main", "--template=")
+    git(app, folder, "commit", "-qm", "First step", "--allow-empty")
+    return folder
+
+
+def opening(folder):
+    place = list(os.fsencode(folder))
+    return {"session": [place], "last_repository": place}
+
+
+def undo_space(settings):
+    place = 0xCBF29CE484222325
+    for byte in os.fsencode(settings):
+        place = (place ^ byte) * 0x100000001B3 % 2**64
+    return f"browser/{place:016x}/main"
+
+
+def two_servers_keep_out_of_each_other_s_way(app, base, port):
+    trail = repository(app, base / "trail")
+    tip = git(app, trail, "rev-parse", "HEAD")
+    first_space, second_space = (undo_space(base / name / "state") for name in ("first", "second"))
+    entry = {"id": 0, "title": "Delete branch lake", "at": 5, "head": None, "was": None,
+             "changes": [{"delete-ref": {"reference": "refs/heads/lake", "oid": tip, "upstream": None}}]}
+    journals = {first_space: {"undo": [entry], "redo": [], "next": 1}}
+    kept, *stale = (f"refs/fastkraken/undo/{name}" for name in (f"{first_space}/0/0", f"{first_space}/9/0", f"{second_space}/9/0"))
+    for name in (kept, *stale):
+        git(app, trail, "update-ref", name, tip)
+    def refs():
+        return git(app, trail, "for-each-ref", "--format=%(refname)", "refs/fastkraken").split()
+    known = {**opening(trail), "repositories": [{"directory": list(os.fsencode(trail / ".git")), "journals": journals}]}
+    other_port, = free_ports(1)
+    with Serving(app, base / "first", port, state=known) as first:
+        first.ready()
+        until("the first server's tidying", lambda: refs() == [kept, stale[1]] or refs() == [stale[1], kept])
+        with Serving(app, base / "second", other_port, state=opening(trail)) as second:
+            second.ready()
+            until("the second server's tidying", lambda: stale[1] not in refs())
+            assert refs() == [kept], refs()
+            second.stop("stopping")
+        with Serving(app, base / "first", other_port) as twin:
+            assert "same settings" in twin.expect("failed", kind="other")["text"]
+            assert twin.finish() != 0
+        first.stop("stopping")
+    with Serving(app, base / "first", other_port) as successor:
+        successor.ready().stop("stopping")
+    assert refs() == [kept], refs()
 
 
 def both_sides_keep_their_settings(app, base, port):
-    base.mkdir()
-    trail = repository(app, base / "trail")
-    before = {**WINDOW_STATE, "session": [trail], "last_repository": trail}
+    before = {**WINDOW_STATE, **opening(repository(app, base / "trail"))}
     window = {"default_branch": "trunk", "zoom": 110}
     with Serving(app, base, port, state=before) as serving:
         page = connected(serving.ready())
@@ -385,6 +430,7 @@ CHECKS = {
     "killed parent, pipe held elsewhere": lambda *place: nothing_stays_when_the_parent_is_killed(*place, "shared"),
     "terminal": the_terminal_way_ignores_the_end_of_its_input,
     "settings": both_sides_keep_their_settings,
+    "two servers": two_servers_keep_out_of_each_other_s_way,
 }
 
 
