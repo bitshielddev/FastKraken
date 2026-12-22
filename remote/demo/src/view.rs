@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -200,7 +201,10 @@ pub fn open(cx: &mut App, watch: Watch) -> Task<()> {
     field::bind_keys(cx);
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_app_quit(|_| async { eprintln!("{GOODBYE}") }).detach();
+    cx.on_app_quit(|_| async {
+        writeln!(std::io::stderr(), "{GOODBYE}").ok();
+    })
+    .detach();
     let bounds = Bounds::new(point(px(0.), px(0.)), size(px(WIDTH), px(HEIGHT)));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),

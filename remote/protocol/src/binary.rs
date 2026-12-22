@@ -1,14 +1,21 @@
+use std::borrow::Cow;
 use std::fmt;
+
+use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 
 use crate::SIZES;
 
 const TILE: u8 = 1;
 const REMOVE_TILE: u8 = 2;
 const FRAME: u8 = 3;
+const PACKED_FRAME: u8 = 4;
+
+pub const LARGEST_MESSAGE: usize = 32 * 1024 * 1024;
 
 pub const TILE_HEADER_BYTES: usize = 20;
 pub const REMOVE_TILE_BYTES: usize = 8;
 pub const FRAME_HEADER_BYTES: usize = 28;
+pub const PACKED_FRAME_HEADER_BYTES: usize = 16;
 pub const BATCH_HEADER_BYTES: usize = 12;
 
 pub const FRAME_NUMBER_AT: usize = 4;
@@ -115,6 +122,8 @@ pub enum DecodeError {
     InvalidFlag(u8),
     TileSize { width: i32, height: i32, bytes: usize },
     BatchSize { kind: BatchKind, count: u32, bytes: usize },
+    TooLarge(usize),
+    Packing,
 }
 
 impl fmt::Display for DecodeError {
@@ -133,6 +142,8 @@ impl fmt::Display for DecodeError {
             Self::BatchSize { kind, count, bytes } => {
                 write!(formatter, "a batch of {count} {kind:?} cannot have {bytes} bytes")
             }
+            Self::TooLarge(bytes) => write!(formatter, "a frame of {bytes} bytes is too large"),
+            Self::Packing => write!(formatter, "a packed frame cannot be unpacked"),
         }
     }
 }
@@ -186,6 +197,44 @@ impl FrameEncoder {
     pub fn finish(mut self) -> Vec<u8> {
         self.bytes[FRAME_BATCHES_AT..FRAME_HEADER_BYTES].copy_from_slice(&self.batches.to_le_bytes());
         self.bytes
+    }
+}
+
+pub fn pack_frame(frame: &[u8]) -> Vec<u8> {
+    let (head, rest) = frame.split_at(FRAME_WIDTH_AT);
+    let mut packed = vec![0; PACKED_FRAME_HEADER_BYTES + get_maximum_output_size(rest.len())];
+    packed[..FRAME_WIDTH_AT].copy_from_slice(head);
+    packed[0] = PACKED_FRAME;
+    packed[FRAME_WIDTH_AT..PACKED_FRAME_HEADER_BYTES].copy_from_slice(&(rest.len() as u32).to_le_bytes());
+    let written = compress_into(rest, &mut packed[PACKED_FRAME_HEADER_BYTES..]).unwrap_or_default();
+    packed.truncate(PACKED_FRAME_HEADER_BYTES + written);
+    packed
+}
+
+pub fn frame_seq(message: &[u8]) -> Option<u32> {
+    let is_frame = matches!(message.first(), Some(&(FRAME | PACKED_FRAME)));
+    let seq = message.get(FRAME_SEQ_AT..FRAME_WIDTH_AT).filter(|_| is_frame)?;
+    Some(u32::from_le_bytes(seq.try_into().ok()?))
+}
+
+pub fn unpack(message: &[u8]) -> Result<Cow<'_, [u8]>, DecodeError> {
+    if message.first() != Some(&PACKED_FRAME) {
+        return Ok(Cow::Borrowed(message));
+    }
+    let (head, packed) = message
+        .split_at_checked(PACKED_FRAME_HEADER_BYTES)
+        .ok_or(DecodeError::Truncated { needed: PACKED_FRAME_HEADER_BYTES, left: message.len() })?;
+    let mut reader = Reader { bytes: &head[FRAME_WIDTH_AT..] };
+    let length = (reader.u32()? as usize).saturating_add(FRAME_WIDTH_AT);
+    if length > LARGEST_MESSAGE {
+        return Err(DecodeError::TooLarge(length));
+    }
+    let mut frame = vec![0; length];
+    frame[..FRAME_WIDTH_AT].copy_from_slice(&head[..FRAME_WIDTH_AT]);
+    frame[0] = FRAME;
+    match decompress_into(packed, &mut frame[FRAME_WIDTH_AT..]) {
+        Ok(written) if written + FRAME_WIDTH_AT == length => Ok(Cow::Owned(frame)),
+        _ => Err(DecodeError::Packing),
     }
 }
 
@@ -473,6 +522,61 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_frame_has_the_agreed_layout_and_comes_back_whole() {
+        let frame = whole_frame();
+        let packed = pack_frame(&frame);
+        assert_eq!(packed[..4], [4, 0, 0, 0]);
+        assert_eq!(packed[FRAME_NUMBER_AT..8], 7u32.to_le_bytes());
+        assert_eq!(packed[FRAME_SEQ_AT..12], 41u32.to_le_bytes());
+        assert_eq!(packed[12..PACKED_FRAME_HEADER_BYTES], (frame.len() as u32 - 12).to_le_bytes());
+        assert_eq!(unpack(&packed).unwrap(), frame);
+        assert_eq!(unpack(&frame).unwrap(), frame);
+        assert_eq!([frame_seq(&frame), frame_seq(&packed), frame_seq(&packed[..11])], [Some(41), Some(41), None]);
+        assert!(messages()[..3].iter().all(|message| frame_seq(message).is_none()));
+        let mut repeated = FrameEncoder::new(HEADER);
+        repeated.batch(BatchKind::Quad, 1000, &[7; 160_000]);
+        let repeated = repeated.finish();
+        assert!(pack_frame(&repeated).len() * 100 < repeated.len());
+        assert_eq!(unpack(&pack_frame(&repeated)).unwrap(), repeated);
+    }
+
+    #[test]
+    fn a_packed_frame_cannot_unpack_to_more_or_less_than_it_says() {
+        let packed = pack_frame(&whole_frame());
+        let length = u32::from_le_bytes(packed[12..16].try_into().unwrap());
+        let saying = |length: u32| {
+            let mut packed = packed.clone();
+            packed[12..16].copy_from_slice(&length.to_le_bytes());
+            unpack(&packed).map(|_| ())
+        };
+        assert_eq!(saying(length), Ok(()));
+        assert_eq!(saying(length - 1), Err(DecodeError::Packing));
+        assert_eq!(saying(length + 1), Err(DecodeError::Packing));
+        assert_eq!(saying(0), Err(DecodeError::Packing));
+        let most = (LARGEST_MESSAGE - FRAME_WIDTH_AT) as u32;
+        assert_eq!(saying(most), Err(DecodeError::Packing));
+        assert_eq!(saying(most + 1), Err(DecodeError::TooLarge(LARGEST_MESSAGE + 1)));
+        assert!(matches!(saying(u32::MAX), Err(DecodeError::TooLarge(_))));
+    }
+
+    #[test]
+    fn a_damaged_packed_frame_is_an_error_or_another_frame_but_never_a_panic() {
+        let packed = pack_frame(&whole_frame());
+        for length in 1..packed.len() {
+            assert!(unpack(&packed[..length]).is_err(), "{length}");
+        }
+        for at in 0..packed.len() {
+            for value in [0, 1, 0x7f, 0xf0, 0xff] {
+                let mut damaged = packed.clone();
+                damaged[at] = value;
+                if let Ok(frame) = unpack(&damaged) {
+                    decode(&frame).ok();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_truncated_message_is_an_error() {
         for message in messages() {
             assert!(decode(&message).is_ok());
@@ -505,6 +609,7 @@ mod tests {
         };
         assert_eq!(changed(&tile, 0, 0), DecodeError::UnknownMessage(0));
         assert_eq!(changed(&tile, 0, 4), DecodeError::UnknownMessage(4));
+        assert_eq!(changed(&tile, 0, 5), DecodeError::UnknownMessage(5));
         assert_eq!(changed(&tile, 1, 2), DecodeError::UnknownTexture(2));
         assert_eq!(changed(&tile, 2, 2), DecodeError::InvalidFlag(2));
         assert_eq!(changed(&tile, 3, 1), DecodeError::Reserved);

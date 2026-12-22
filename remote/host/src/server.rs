@@ -12,7 +12,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::extract::{FromRequestParts, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fk_remote_protocol::ClientMessage;
+use fk_remote_protocol::{ClientMessage, LARGEST_MESSAGE};
 use futures::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -27,8 +27,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
 
 use crate::files::StaticFiles;
-use crate::guard::{self, Token};
+use crate::guard::{self, Challenge, Challenges, Token};
+use crate::notes::note;
 use crate::sink::{Outgoing, Sink};
+use crate::stream::{Watched, Written};
 
 pub const DEFAULT_PORT: u16 = 8137;
 pub const SHOTS_VARIABLE: &str = "FASTKRAKEN_REMOTE_SHOTS";
@@ -37,11 +39,21 @@ const MOST_CONNECTIONS: usize = 64;
 const LARGEST_HEAD: usize = 16 * 1024;
 const LONGEST_HEAD: Duration = Duration::from_secs(10);
 const PAUSE_WITHOUT_FILES: Duration = Duration::from_millis(250);
-const LARGEST_MESSAGE: usize = 32 * 1024 * 1024;
 const QUEUED_EVENTS: usize = 1024;
-const PING_EVERY: Duration = Duration::from_secs(10);
-const LONGEST_SILENCE: Duration = Duration::from_secs(30);
 const LONGEST_FAREWELL: Duration = Duration::from_secs(1);
+const LEAST_PROGRESS: u64 = 1024;
+const LIMITS: Limits = Limits {
+    ping_every: Duration::from_secs(10),
+    silence: Duration::from_secs(30),
+    stall: Duration::from_secs(10),
+};
+
+#[derive(Clone, Copy)]
+struct Limits {
+    ping_every: Duration,
+    silence: Duration,
+    stall: Duration,
+}
 
 pub struct Options {
     pub port: u16,
@@ -70,7 +82,8 @@ struct Shots {
 }
 
 struct Context {
-    token: Arc<Token>,
+    challenges: Challenges,
+    limits: Limits,
     files: StaticFiles,
     shots: Option<Shots>,
     events: async_channel::Sender<Event>,
@@ -85,6 +98,10 @@ pub struct Server {
 
 impl Server {
     pub fn start(options: Options) -> Result<Self> {
+        Self::start_with(options, LIMITS)
+    }
+
+    fn start_with(options: Options, limits: Limits) -> Result<Self> {
         let files = StaticFiles::read(&options.client)?;
         if let Some(folder) = &options.shots {
             ensure!(folder.is_dir(), "{SHOTS_VARIABLE} does not name a folder: {}", folder.display());
@@ -96,17 +113,19 @@ impl Server {
         let token = Arc::new(Token::random()?);
         let (sender, events) = async_channel::bounded(QUEUED_EVENTS);
         let context = Arc::new(Context {
-            token: token.clone(),
+            challenges: Challenges::new(token.clone(), std::time::Instant::now()),
+            limits,
             files,
             shots: options.shots.map(|folder| Shots { folder, count: AtomicU32::new(0) }),
             events: sender,
             connections: AtomicU64::new(0),
         });
+        std::thread::Builder::new().name("remote files".into()).spawn(context.files.pack())?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let stop = context.events.clone();
         std::thread::Builder::new().name("remote server".into()).spawn(move || {
             if let Err(error) = runtime.block_on(run(listener, context)) {
-                eprintln!("remote: the server has stopped: {error}");
+                note!("remote: the server has stopped: {error}");
             }
             stop.send_blocking(Event::Stop).ok();
         })?;
@@ -119,17 +138,17 @@ impl Server {
 
     pub fn announce(&self) {
         let url = self.url();
-        eprintln!("{url}\n");
+        note!("{url}\n");
         if let Ok(code) = QrCode::with_error_correction_level(&url, EcLevel::L) {
             let coloured = std::io::stderr().is_terminal();
             for line in code.render::<Dense1x2>().build().lines() {
                 if coloured {
-                    eprintln!("\x1b[38;5;16;48;5;231m{line}\x1b[0m");
+                    note!("\x1b[38;5;16;48;5;231m{line}\x1b[0m");
                 } else {
-                    eprintln!("{line}");
+                    note!("{line}");
                 }
             }
-            eprintln!();
+            note!("");
         }
     }
 }
@@ -151,9 +170,11 @@ async fn run(listener: std::net::TcpListener, context: Arc<Context>) -> std::io:
 }
 
 async fn serve_connection(connection: TcpStream, context: Arc<Context>, _place: OwnedSemaphorePermit) {
+    let connection = Watched::new(connection, context.limits.stall);
+    let written = connection.written();
     let service = service_fn(move |request: Request<Incoming>| {
-        let context = context.clone();
-        async move { Ok::<_, Infallible>(answer(context, request.map(Body::new)).await) }
+        let (context, written) = (context.clone(), written.clone());
+        async move { Ok::<_, Infallible>(answer(context, request.map(Body::new), written).await) }
     });
     http1::Builder::new()
         .timer(TokioTimer::new())
@@ -184,8 +205,8 @@ async fn stop_on_signal(events: async_channel::Sender<Event>) {
     std::process::exit(1);
 }
 
-async fn answer(context: Arc<Context>, request: Request) -> Response {
-    let mut response = respond(context, request).await;
+async fn answer(context: Arc<Context>, request: Request, written: Written) -> Response {
+    let mut response = respond(context, request, written).await;
     let headers = response.headers_mut();
     for (name, value) in [
         (header::CACHE_CONTROL, "no-store"),
@@ -207,28 +228,50 @@ fn refuse(status: StatusCode) -> Response {
     (status, status.canonical_reason().unwrap_or_default()).into_response()
 }
 
-async fn respond(context: Arc<Context>, request: Request) -> Response {
+async fn respond(context: Arc<Context>, request: Request, written: Written) -> Response {
     if !guard::host_is_local(request.headers(), request.uri()) {
         return refuse(StatusCode::FORBIDDEN);
     }
     let path = request.uri().path();
     let is_debug = context.shots.is_some() && matches!(path, "/debug/shot" | "/debug/result");
-    if path != "/ws" && !is_debug {
+    let is_challenge = path == "/challenge";
+    if path != "/ws" && !is_challenge && !is_debug {
         return match context.files.get(path) {
             None => refuse(StatusCode::NOT_FOUND),
             Some(_) if !matches!(*request.method(), Method::GET | Method::HEAD) => {
                 refuse(StatusCode::METHOD_NOT_ALLOWED)
             }
-            Some(file) => ([(header::CONTENT_TYPE, file.kind)], file.bytes.clone()).into_response(),
+            Some(file) => match file.packed_for(request.headers()) {
+                Some(packed) => {
+                    ([(header::CONTENT_TYPE, file.kind), (header::CONTENT_ENCODING, "gzip")], packed.clone()).into_response()
+                }
+                None => ([(header::CONTENT_TYPE, file.kind)], file.bytes.clone()).into_response(),
+            },
         };
     }
     if !guard::origin_is_local(request.headers()) {
         return refuse(StatusCode::FORBIDDEN);
     }
-    if !guard::has_token(request.uri(), &context.token) {
+    if is_challenge {
+        return prove(&context, &request);
+    }
+    if !context.challenges.accepts(request.uri(), Instant::now().into()) {
         return refuse(StatusCode::UNAUTHORIZED);
     }
-    if is_debug { save_shot(&context, request).await } else { upgrade(context, request).await }
+    if is_debug { save_shot(&context, request).await } else { upgrade(context, request, written).await }
+}
+
+fn prove(context: &Context, request: &Request) -> Response {
+    if request.method() != Method::POST {
+        return refuse(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    match context.challenges.answer(request.uri(), Instant::now().into()) {
+        Some(Challenge { nonce, proof }) => {
+            let answer = format!(r#"{{"nonce":"{nonce}","proof":"{proof}"}}"#);
+            ([(header::CONTENT_TYPE, "application/json")], answer).into_response()
+        }
+        None => refuse(StatusCode::BAD_REQUEST),
+    }
 }
 
 async fn save_shot(context: &Context, request: Request) -> Response {
@@ -244,44 +287,51 @@ async fn save_shot(context: &Context, request: Request) -> Response {
     let name = if is_picture { format!("shot-{number}.png") } else { format!("result-{number}.json") };
     match std::fs::write(shots.folder.join(&name), &bytes) {
         Ok(()) => {
-            eprintln!("remote: {name} saved, {} bytes", bytes.len());
+            note!("remote: {name} saved, {} bytes", bytes.len());
             (StatusCode::CREATED, Body::from(name)).into_response()
         }
         Err(error) => {
-            eprintln!("remote: {name} was not saved: {error}");
+            note!("remote: {name} was not saved: {error}");
             refuse(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
 
-async fn upgrade(context: Arc<Context>, request: Request) -> Response {
+async fn upgrade(context: Arc<Context>, request: Request, written: Written) -> Response {
     let (mut parts, _) = request.into_parts();
     match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(upgrade) => upgrade
             .max_message_size(LARGEST_MESSAGE)
             .max_frame_size(LARGEST_MESSAGE)
-            .on_upgrade(move |socket| serve_browser(socket, context)),
+            .on_upgrade(move |socket| serve_browser(socket, context, written)),
         Err(rejection) => rejection.into_response(),
     }
 }
 
-async fn serve_browser(socket: WebSocket, context: Arc<Context>) {
+async fn serve_browser(socket: WebSocket, context: Arc<Context>, written: Written) {
     let id = context.connections.fetch_add(1, Ordering::Relaxed) + 1;
     let (sender, queue) = unbounded_channel();
     if context.events.send(Event::Connected { id, sink: SocketSink(sender) }).await.is_err() {
         return;
     }
     let (mut outgoing, mut incoming) = socket.split();
-    let mut heard = Instant::now();
+    let mut alive = Instant::now();
+    let mut counted = written.bytes();
     let is_leaving = {
-        let writing = write_all(&mut outgoing, queue);
+        let writing = write_all(&mut outgoing, queue, context.limits.ping_every);
         tokio::pin!(writing);
         loop {
             tokio::select! {
                 finished = &mut writing => break finished,
-                _ = sleep_until(heard + LONGEST_SILENCE) => break false,
+                _ = sleep_until(alive + context.limits.silence) => {
+                    let total = written.bytes();
+                    if total - counted < LEAST_PROGRESS {
+                        break false;
+                    }
+                    (alive, counted) = (Instant::now(), total);
+                }
                 message = incoming.next() => {
-                    heard = Instant::now();
+                    (alive, counted) = (Instant::now(), written.bytes());
                     match message {
                         Some(Ok(message)) => read_message(id, message, &context.events).await,
                         _ => break false,
@@ -302,9 +352,9 @@ async fn read_message(id: u64, message: Message, events: &async_channel::Sender<
             Ok(message) => {
                 events.send(Event::Message { id, message }).await.ok();
             }
-            Err(_) => eprintln!("remote: a message of {} bytes could not be understood", text.len()),
+            Err(_) => note!("remote: a message of {} bytes could not be understood", text.len()),
         },
-        Message::Binary(bytes) => eprintln!("remote: a binary message of {} bytes is ignored", bytes.len()),
+        Message::Binary(bytes) => note!("remote: a binary message of {} bytes is ignored", bytes.len()),
         Message::Ping(_) | Message::Pong(_) | Message::Close(_) => {}
     }
 }
@@ -312,8 +362,9 @@ async fn read_message(id: u64, message: Message, events: &async_channel::Sender<
 async fn write_all(
     outgoing: &mut (impl futures::Sink<Message> + Unpin),
     mut queue: UnboundedReceiver<Outgoing>,
+    ping_every: Duration,
 ) -> bool {
-    let mut ping = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    let mut ping = interval_at(Instant::now() + ping_every, ping_every);
     loop {
         let message = tokio::select! {
             message = queue.recv() => message,
@@ -335,5 +386,107 @@ async fn write_all(
         if outgoing.send(message).await.is_err() {
             return false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use fk_remote_protocol::page_proof;
+
+    use super::*;
+
+    const LARGE: usize = 24 * 1024 * 1024;
+    const PATIENCE: Duration = Duration::from_secs(20);
+    const SHORT: Limits = Limits {
+        ping_every: Duration::from_millis(100),
+        silence: Duration::from_millis(600),
+        stall: Duration::from_millis(500),
+    };
+
+    fn start(name: &str) -> Server {
+        let client = std::env::temp_dir().join(format!("fk-remote-server-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&client).unwrap();
+        std::fs::write(client.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(client.join("large.bin"), vec![0; LARGE]).unwrap();
+        let server = Server::start_with(Options { port: 0, client: client.clone(), shots: None }, SHORT).unwrap();
+        std::fs::remove_dir_all(client).unwrap();
+        server
+    }
+
+    fn request(server: &Server, line: &str, headers: &str) -> std::net::TcpStream {
+        let port = server.port;
+        let mut stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let head = format!("{line} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n{headers}\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+    }
+
+    fn connect(server: &Server) -> std::net::TcpStream {
+        let mut answer = String::new();
+        let target = format!("POST /challenge?page={}", "0".repeat(64));
+        request(server, &target, "Content-Length: 0\r\nConnection: close\r\n").read_to_string(&mut answer).unwrap();
+        let nonce = answer.split("\"nonce\":\"").nth(1).unwrap().split('"').next().unwrap();
+        let proof = page_proof(server.token.reveal(), "/ws", nonce);
+        let headers = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let mut stream = request(server, &format!("GET /ws?nonce={nonce}&proof={proof}"), headers);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+        stream
+    }
+
+    #[test]
+    fn answers_that_nobody_reads_do_not_keep_their_places() {
+        let server = start("unread");
+        let unread: Vec<_> = (0..2 * MOST_CONNECTIONS).map(|_| request(&server, "GET /large.bin", "")).collect();
+        let mut answer = String::new();
+        request(&server, "GET /", "Connection: close\r\n").read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        drop(unread);
+    }
+
+    #[test]
+    fn a_large_message_arrives_whole_over_a_slow_link() {
+        let server = start("large");
+        let mut stream = connect(&server);
+        let Ok(Event::Connected { sink, .. }) = server.events.recv_blocking() else { panic!("no connection") };
+        sink.send(Outgoing::Binary(vec![1; LARGE]));
+        let started = Instant::now();
+        let (mut part, mut arrived) = (vec![0; 64 * 1024], 0);
+        while arrived < LARGE {
+            let count = stream.read(&mut part).unwrap();
+            assert!(count > 0, "the connection ended after {arrived} bytes and {:?}", started.elapsed());
+            arrived += part[..count].iter().filter(|byte| **byte == 1).count();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.elapsed() > 2 * SHORT.silence, "the link was not slow: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_browser_that_says_nothing_is_let_go() {
+        let server = start("silent");
+        let mut stream = connect(&server);
+        let started = Instant::now();
+        assert!(matches!(server.events.recv_blocking(), Ok(Event::Connected { id: 1, .. })));
+        assert!(matches!(server.events.recv_blocking(), Ok(Event::Disconnected { id: 1 })));
+        let waited = started.elapsed();
+        assert!(waited >= SHORT.silence.mul_f32(0.9) && waited < 4 * SHORT.silence, "{waited:?}");
+        stream.read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn a_browser_that_reads_nothing_is_let_go() {
+        let server = start("stuck");
+        let _stream = connect(&server);
+        let Ok(Event::Connected { sink, .. }) = server.events.recv_blocking() else { panic!("no connection") };
+        sink.send(Outgoing::Binary(vec![1; LARGE]));
+        assert!(matches!(server.events.recv_blocking(), Ok(Event::Disconnected { id: 1 })));
     }
 }

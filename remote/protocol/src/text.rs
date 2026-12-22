@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 pub const SIZES: Sizes = Sizes {
     quad: 160,
@@ -160,7 +160,7 @@ mod tests {
     fn host_messages_have_the_agreed_form() {
         host(
             HostMessage::Hello { protocol: PROTOCOL, gpui: crate::GPUI.into(), sizes: SIZES },
-            r#"{"type":"hello","protocol":1,"gpui":"0.3.0","sizes":{"quad":160,"shadow":112,"underline":64,"mono":112,"poly":96,"path_curve":40,"path_paint":112}}"#,
+            r#"{"type":"hello","protocol":2,"gpui":"0.3.0","sizes":{"quad":160,"shadow":112,"underline":64,"mono":112,"poly":96,"path_curve":40,"path_paint":112}}"#,
         );
         host(HostMessage::Cursor { style: "text".into() }, r#"{"type":"cursor","style":"text"}"#);
         host(HostMessage::Title { text: "a \"b\" é".into() }, r#"{"type":"title","text":"a \"b\" é"}"#);

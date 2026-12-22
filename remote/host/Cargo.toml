@@ -12,6 +12,7 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["fon
 anyhow = "1"
 async-channel = "2"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+flate2 = "1"
 futures = "0.3"
 getrandom = "0.4"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }

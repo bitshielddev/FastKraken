@@ -9,6 +9,7 @@ use fk_remote_host::session::{Session, TICK};
 use fk_remote_host::sink::{Outgoing, Sink};
 use fk_remote_protocol::{
     Batch, BatchKind, Binary, ClientMessage, Frame, Modifiers, MouseButton, TextureKind, decode,
+    unpack,
 };
 use gpui::{App, Application, AtlasTile, MonochromeSprite, PolychromeSprite, Quad, Shadow, Underline};
 
@@ -24,8 +25,10 @@ struct Collected(RefCell<Vec<Vec<u8>>>);
 
 impl Sink for Collected {
     fn send(&self, message: Outgoing) {
-        if let Outgoing::Binary(bytes) = message {
-            self.0.borrow_mut().push(bytes);
+        if let Outgoing::Binary(bytes) = message
+            && let Ok(message) = unpack(&bytes)
+        {
+            self.0.borrow_mut().push(message.into_owned());
         }
     }
 }

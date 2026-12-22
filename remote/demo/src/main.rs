@@ -15,7 +15,7 @@ use fk_remote_host::platform::RemotePlatform;
 use fk_remote_host::server::{self, SHOTS_VARIABLE, Server};
 use fk_remote_host::session::TICK;
 use fk_remote_host::sink::{Outgoing, Sink};
-use fk_remote_protocol::{Binary, ClientMessage, decode};
+use fk_remote_protocol::{Binary, ClientMessage, decode, unpack};
 use gpui::{App, Application, QuitMode};
 use options::{Mode, USAGE};
 
@@ -29,7 +29,7 @@ struct Printer {
 impl Sink for Printer {
     fn send(&self, message: Outgoing) {
         let Outgoing::Binary(bytes) = message else { return };
-        match decode(&bytes) {
+        match decode(&unpack(&bytes).unwrap_or_default()) {
             Ok(Binary::Tile(_)) => self.tiles.set(self.tiles.get() + 1),
             Ok(Binary::RemoveTile(_)) => self.removed.set(self.removed.get() + 1),
             Ok(Binary::Frame(frame)) => {

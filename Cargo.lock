@@ -1516,6 +1516,7 @@ dependencies = [
  "async-channel",
  "axum",
  "fk_remote_protocol",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "gpui",
@@ -1533,8 +1534,11 @@ dependencies = [
 name = "fk_remote_protocol"
 version = "0.0.0"
 dependencies = [
+ "hmac",
+ "lz4_flex",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -3216,6 +3220,12 @@ dependencies = [
  "lyon_geom",
  "num-traits",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "mac-notification-sys"

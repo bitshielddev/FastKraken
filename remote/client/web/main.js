@@ -1,4 +1,4 @@
-import load, { start } from "./pkg/fk_remote_client.js";
+import load, { host_proof, page_proof, start } from "./pkg/fk_remote_client.js";
 import { createNotices } from "./notices.js";
 import { createStats } from "./stats.js";
 import { listenToKeyboard, listenToPointer } from "./input.js";
@@ -17,6 +17,7 @@ const LONGEST_SILENCE = 4000;
 const LONGEST_ANSWER = 4000;
 const LONGEST_GREETING = 10000;
 const CURSOR = /^[a-z-]{1,20}$/;
+const STRANGER = "This address is no longer valid. Open the address the app printed when it started.";
 
 const options = new URLSearchParams(location.search);
 const token = options.get("token") ?? sessionStorage.getItem(TOKEN_KEY) ?? history.state?.token ?? "";
@@ -47,7 +48,9 @@ const page = {
 let canvas = document.getElementById("screen");
 let client = null;
 let socket = null;
+let connecting = null;
 let greeted = false;
+let told = {};
 let farewell = null;
 let attempts = 0;
 let unanswered = 0;
@@ -109,8 +112,26 @@ function measure(entry) {
   };
   if (old.scale === scale && old.deviceWidth === deviceWidth && old.deviceHeight === deviceHeight) return;
   client?.resize(deviceWidth, deviceHeight);
-  if (greeted) send({ type: "resize", width: page.view.width, height: page.view.height, scale });
+  if (greeted) tellSize();
   tell("view", page.view);
+}
+
+function size() {
+  const { width, height, scale } = page.view;
+  return { width, height, scale };
+}
+
+function greet() {
+  client.reset();
+  told = size();
+  send({ type: "hello", ...told, mac: page.mac, touch: page.touch });
+}
+
+function tellSize() {
+  const now = size();
+  if (Object.entries(now).every(([name, value]) => told[name] === value)) return;
+  told = now;
+  send({ type: "resize", ...now });
 }
 
 function watchScale() {
@@ -161,6 +182,7 @@ function tick() {
     rebuild();
     return;
   }
+  if (client.take_emptied()) greet();
   if (frame !== undefined) {
     send({ type: "ack", frame });
     const totals = client.totals();
@@ -188,8 +210,9 @@ async function shot() {
 }
 
 async function post(kind, body) {
-  const response = await fetch(`/debug/${kind}?token=${encodeURIComponent(token)}`, { method: "POST", body });
-  return response.ok;
+  const path = `/debug/${kind}`;
+  const query = await prove(path);
+  return Boolean(query) && (await fetch(`${path}?${query}`, { method: "POST", body })).ok;
 }
 
 async function afterFirstFrame() {
@@ -226,6 +249,7 @@ function receive(message) {
       }
       greeted = true;
       attempts = 0;
+      tellSize();
       break;
     case "cursor":
       page.cursor = CURSOR.test(message.style) ? message.style : "default";
@@ -246,29 +270,59 @@ function receive(message) {
   }
 }
 
-function connect() {
+async function ask(address) {
+  try {
+    const answer = await fetch(address, { method: "POST", cache: "no-store", signal: AbortSignal.timeout(LONGEST_ANSWER) });
+    return answer.ok ? await answer.json().catch(() => ({})) : {};
+  } catch {
+    return null;
+  }
+}
+
+async function prove(path) {
+  const number = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const answer = await ask(`/challenge?page=${number}`);
+  if (!answer) return null;
+  const nonce = String(answer.nonce);
+  if (answer.proof !== host_proof(token, number, nonce)) return false;
+  return new URLSearchParams({ nonce, proof: page_proof(token, path, nonce) });
+}
+
+async function connect() {
   clearTimeout(retry);
-  if (socket || !client) return;
+  if (socket || connecting || !client || document.hidden) return;
   farewell = null;
+  const turn = Symbol("connecting");
+  connecting = turn;
+  const query = await prove("/ws");
+  if (connecting !== turn) return;
+  connecting = null;
+  if (query) {
+    open(query);
+  } else if (query === null) {
+    reconnect();
+  } else {
+    farewell = STRANGER;
+    notices.show(farewell, "Connect", connectNow);
+  }
+}
+
+function open(query) {
   const address = new URL("/ws", location.href);
   address.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  address.search = new URLSearchParams({ token }).toString();
+  address.search = query.toString();
   const opening = new WebSocket(address);
-  let opened = false;
   socket = opening;
   opening.binaryType = "arraybuffer";
   setTimeout(() => {
-    if (socket === opening && !greeted) lose(false);
+    if (socket === opening && !greeted) lose();
   }, LONGEST_GREETING);
   opening.onopen = () => {
-    opened = true;
     sessionStorage.setItem(TOKEN_KEY, token);
     options.delete("token");
     const rest = options.toString();
     history.replaceState({ ...history.state, token }, "", rest ? `${location.pathname}?${rest}` : location.pathname);
-    client.reset();
-    const { width, height, scale } = page.view;
-    send({ type: "hello", width, height, scale, mac: page.mac, touch: page.touch });
+    greet();
   };
   opening.onmessage = ({ data }) => {
     if (socket !== opening) return;
@@ -294,7 +348,7 @@ function connect() {
     if (farewell !== null) {
       notices.show(farewell, "Connect", connectNow);
     } else {
-      reconnect(opened);
+      reconnect();
     }
   };
 }
@@ -306,48 +360,34 @@ function connectNow() {
   connect();
 }
 
-async function reconnect(opened) {
-  const status = opened ? null : await ask("POST", `/ws?token=${encodeURIComponent(token)}`);
-  if (socket || !client) return;
-  if (status === 401) {
-    farewell = "This address is no longer valid. Open the address the app printed when it started.";
-    notices.show(farewell, "Connect", connectNow);
-    return;
-  }
+function reconnect() {
   notices.show(framesDrawn > 0 ? "Reconnecting" : "Connecting");
   const delay = RETRY_DELAYS[Math.min(attempts, RETRY_DELAYS.length - 1)];
   attempts += 1;
   retry = setTimeout(connect, delay);
 }
 
-async function ask(method, address) {
-  try {
-    return (await fetch(address, { method, cache: "no-store", signal: AbortSignal.timeout(LONGEST_ANSWER) })).status;
-  } catch {
-    return null;
-  }
-}
-
-function lose(opened) {
+function lose() {
   disconnect();
-  reconnect(opened);
+  reconnect();
 }
 
 async function testLink() {
   if (testing || !greeted) return;
   const tested = socket;
   testing = true;
-  const status = await ask("HEAD", "/");
+  const answered = await prove("/ws");
   testing = false;
   if (socket !== tested || !greeted) return;
-  if (status === null) lose(true);
-  else unanswered = 0;
+  if (answered) unanswered = 0;
+  else lose();
 }
 
 function disconnect() {
   clearTimeout(retry);
   const closing = socket;
   socket = null;
+  connecting = null;
   greeted = false;
   unanswered = 0;
   closing?.close();
@@ -432,7 +472,7 @@ async function main() {
     if (document.hidden) return;
     check();
     if (greeted) testLink();
-    else if (!socket && !rebuilding && farewell === null) connect();
+    else if (!rebuilding && farewell === null) connect();
   });
   setInterval(check, 2000);
   stage.focus({ preventScroll: true });

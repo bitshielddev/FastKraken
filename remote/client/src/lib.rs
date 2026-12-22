@@ -6,7 +6,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::{align_of, offset_of, size_of};
 
-use fk_remote_protocol::{Batch, BatchKind, Binary, Frame, FrameHeader, SIZES, TextureKind, Tile, decode};
+use fk_remote_protocol::{
+    Batch, BatchKind, Binary, Frame, FrameHeader, SIZES, TextureKind, Tile, decode, frame_seq,
+    unpack,
+};
 use gpui::{
     AtlasKey, AtlasTile, DevicePixels, FontId, GlyphId, ImageId, MonochromeSprite, PaintedPath,
     PathCurve, PathPaint, PlatformAtlas, Point, PolychromeSprite, Primitive, Quad, RenderGlyphParams,
@@ -42,6 +45,7 @@ const _: () = {
 };
 
 const DRAW_ATTEMPTS: u32 = 30;
+const FRESH_STARTS: u32 = 3;
 
 type DeviceSize = Size<DevicePixels>;
 
@@ -86,10 +90,17 @@ pub struct Client {
     tiles: HashMap<u32, Option<KnownTile>>,
     pending: Option<Pending>,
     totals: Totals,
+    emptied: bool,
+    fresh_starts: u32,
+    largest_picture: usize,
 }
 
 fn device_size(width: i32, height: i32) -> DeviceSize {
     Size { width: DevicePixels(width), height: DevicePixels(height) }
+}
+
+fn area(size: DeviceSize) -> usize {
+    size.width.0.max(0) as usize * size.height.0.max(0) as usize
 }
 
 fn error_text(error: impl std::fmt::Display) -> JsValue {
@@ -157,6 +168,10 @@ impl Client {
         self.pending.is_some()
     }
 
+    pub fn take_emptied(&mut self) -> bool {
+        std::mem::take(&mut self.emptied)
+    }
+
     pub fn lost(&self) -> bool {
         self.renderer.device_lost()
     }
@@ -172,29 +187,27 @@ impl Client {
     }
 
     pub fn message(&mut self, bytes: Vec<u8>) -> Result<(), JsValue> {
+        if let Some(seq) = frame_seq(&bytes) {
+            let replaced = self.pending.as_ref().map_or(0, |pending| pending.seq);
+            self.pending = Some(Pending { bytes, seq: seq.max(replaced), attempts: 0 });
+            return Ok(());
+        }
         match decode(&bytes).map_err(error_text)? {
-            Binary::Tile(tile) => {
-                self.add_tile(&tile);
-                Ok(())
-            }
+            Binary::Tile(tile) => self.add_tile(&tile),
             Binary::RemoveTile(id) => {
                 if let Some(known) = self.tiles.remove(&id).flatten() {
                     self.renderer.sprite_atlas().remove(&known.key);
                 }
-                Ok(())
             }
-            Binary::Frame(frame) => {
-                let replaced = self.pending.as_ref().map_or(0, |pending| pending.seq);
-                let seq = frame.header.seq.max(replaced);
-                self.pending = Some(Pending { bytes, seq, attempts: 0 });
-                Ok(())
-            }
+            Binary::Frame(_) => {}
         }
+        Ok(())
     }
 
     pub fn draw(&mut self) -> Result<Option<u32>, JsValue> {
         let Some(mut pending) = self.pending.take() else { return Ok(None) };
-        let Binary::Frame(frame) = decode(&pending.bytes).map_err(error_text)? else { return Ok(None) };
+        let unpacked = unpack(&pending.bytes).map_err(error_text)?;
+        let Binary::Frame(frame) = decode(&unpacked).map_err(error_text)? else { return Ok(None) };
         let number = frame.header.number;
         self.totals.seq = 0;
         self.totals.frame_bytes = pending.bytes.len() as u32;
@@ -208,7 +221,12 @@ impl Client {
         }
         self.scene.finish();
         self.fit_canvas();
-        if !self.renderer.draw(&self.scene) && !self.lost() {
+        self.renderer.sprite_atlas().take_glyphs_invalidated();
+        let is_drawn = self.renderer.draw(&self.scene);
+        if self.renderer.sprite_atlas().take_glyphs_invalidated() {
+            return self.start_afresh();
+        }
+        if !is_drawn && !self.lost() {
             pending.attempts += 1;
             if pending.attempts >= DRAW_ATTEMPTS {
                 return Err(JsValue::from_str("the browser refused to draw"));
@@ -226,9 +244,30 @@ impl Client {
 }
 
 impl Client {
+    fn start_afresh(&mut self) -> Result<Option<u32>, JsValue> {
+        let pictures = self.tiles.values().flatten().filter(|known| matches!(known.key, AtlasKey::Image(_)));
+        let largest = pictures.map(|known| area(known.tile.bounds.size)).max();
+        match largest {
+            Some(largest) => {
+                self.largest_picture = largest.saturating_sub(1);
+                log::warn!("the graphics refuse a picture; pictures of {largest} pixels or more are left out");
+            }
+            None => self.fresh_starts += 1,
+        }
+        if self.fresh_starts > FRESH_STARTS {
+            return Err(JsValue::from_str("the graphics refuse every picture"));
+        }
+        self.emptied = true;
+        Ok(None)
+    }
+
     fn add_tile(&mut self, tile: &Tile) {
         let key = key(tile);
         let size = device_size(tile.width, tile.height);
+        if tile.is_image && area(size) > self.largest_picture {
+            self.tiles.insert(tile.id, None);
+            return;
+        }
         let stored = self
             .renderer
             .sprite_atlas()
@@ -328,6 +367,16 @@ pub fn prepare() {
 }
 
 #[wasm_bindgen]
+pub fn host_proof(token: &str, number: &str, nonce: &str) -> String {
+    fk_remote_protocol::host_proof(token, number, nonce)
+}
+
+#[wasm_bindgen]
+pub fn page_proof(token: &str, path: &str, nonce: &str) -> String {
+    fk_remote_protocol::page_proof(token, path, nonce)
+}
+
+#[wasm_bindgen]
 pub async fn start(canvas: HtmlCanvasElement, backend: String) -> Result<Client, JsValue> {
     let preference = match backend.as_str() {
         "webgpu" => WebBackendPreference::WebGpu,
@@ -348,5 +397,8 @@ pub async fn start(canvas: HtmlCanvasElement, backend: String) -> Result<Client,
         tiles: HashMap::new(),
         pending: None,
         totals: Totals::default(),
+        emptied: false,
+        fresh_starts: 0,
+        largest_picture: usize::MAX,
     })
 }

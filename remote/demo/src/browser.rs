@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use fk_remote_protocol::{
-    BatchKind, Binary, ClientMessage, FrameHeader, HostMessage, Modifiers, MouseButton, TextureKind,
-    TouchPhase, decode,
+    BatchKind, Binary, ClientMessage, FrameHeader, HostMessage, LARGEST_MESSAGE, Modifiers, MouseButton, TextureKind,
+    TouchPhase, decode, frame_seq, host_proof, page_proof, unpack,
 };
 use futures::{SinkExt, StreamExt};
 use gpui::{Hsla, rgb};
@@ -19,8 +19,9 @@ use crate::view::{HOVER_COLOR, Place};
 
 pub const PATIENCE: Duration = Duration::from_secs(5);
 
+pub const PAGE_NUMBER: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
 const GLANCE: Duration = Duration::from_millis(10);
-const LARGEST_MESSAGE: usize = 32 * 1024 * 1024;
 
 pub const PLAIN: Modifiers = Modifiers { control: false, alt: false, shift: false, platform: false };
 pub const COMMAND: Modifiers = Modifiers { platform: true, ..PLAIN };
@@ -87,11 +88,32 @@ pub async fn ask(port: u16, request: &str) -> Result<(u16, String), String> {
     Ok((status.ok_or("the answer is not HTTP")?, answer))
 }
 
+pub async fn challenge(port: u16) -> Result<(String, String), String> {
+    let request = format!(
+        "POST /challenge?page={PAGE_NUMBER} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let (status, answer) = ask(port, &request).await?;
+    let words: Vec<&str> = answer.split_once("\r\n\r\n").map(|(_, body)| body.split('"').collect()).unwrap_or_default();
+    match words[..] {
+        [_, "nonce", _, nonce, _, "proof", _, proof, _] => Ok((nonce.into(), proof.into())),
+        _ => Err(format!("HTTP {status} for a challenge")),
+    }
+}
+
+pub async fn admission(port: u16, token: &str, path: &str) -> Result<String, String> {
+    let (nonce, proof) = challenge(port).await?;
+    if proof != host_proof(token, PAGE_NUMBER, &nonce) {
+        return Err("the host does not know the token".into());
+    }
+    Ok(format!("nonce={nonce}&proof={}", page_proof(token, path, &nonce)))
+}
+
 impl Browser {
     pub async fn join(port: u16, token: &str) -> Result<Self, String> {
         let address = format!("127.0.0.1:{port}");
+        let admission = admission(port, token, "/ws").await?;
         let request = Request::builder()
-            .uri(format!("ws://{address}/ws?token={token}"))
+            .uri(format!("ws://{address}/ws?{admission}"))
             .header("Host", &address)
             .header("Origin", format!("http://{address}"))
             .header("Connection", "Upgrade")
@@ -265,7 +287,7 @@ impl Browser {
                 if let Err(problem) = self.accept(&bytes) {
                     self.problem.get_or_insert(problem);
                 }
-                if let (true, Some(3), Some(picture)) = (self.acknowledges, bytes.first(), self.pictures.last()) {
+                if let (true, Some(_), Some(picture)) = (self.acknowledges, frame_seq(&bytes), self.pictures.last()) {
                     let frame = picture.header.number;
                     self.send(ClientMessage::Ack { frame }).await;
                 }
@@ -282,7 +304,8 @@ impl Browser {
     }
 
     fn accept(&mut self, bytes: &[u8]) -> Result<(), String> {
-        match decode(bytes).map_err(|error| error.to_string())? {
+        let message = unpack(bytes).map_err(|error| error.to_string())?;
+        match decode(&message).map_err(|error| error.to_string())? {
             Binary::Tile(tile) => {
                 self.tiles_announced += 1;
                 self.tile_bytes += bytes.len();

@@ -1,3 +1,4 @@
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -8,14 +9,16 @@ use std::time::Duration;
 use fk_remote_host::atlas::RemoteAtlas;
 use fk_remote_host::platform::RemotePlatform;
 use fk_remote_host::server::{self, SHOTS_VARIABLE, Server};
-use fk_remote_protocol::{ClientMessage, HostMessage, Modifiers, MouseButton, SIZES, TouchPhase};
+use fk_remote_protocol::{
+    ClientMessage, HostMessage, Modifiers, MouseButton, PROTOCOL, SIZES, TouchPhase, host_proof, page_proof,
+};
 use gpui::{App, Application};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::browser::{Browser, COMMAND, PAGE, PATIENCE, PLAIN, Page, ask};
+use crate::browser::{Browser, COMMAND, PAGE, PAGE_NUMBER, PATIENCE, PLAIN, Page, admission, ask, challenge};
 use crate::view::{
     self, FIELD_PLACE, GOODBYE, HOVER_COLOR, LINK, LINK_PLACE, LIST_PLACE, ROW_HEIGHT, Seen, TARGET_PLACE, TITLE, Watch,
 };
@@ -25,6 +28,7 @@ type Outcome = Result<String, String>;
 const MOMENT: Duration = Duration::from_millis(300);
 const EMPTY_PLACE: (f32, f32) = (300., 560.);
 const FAST_INPUTS: u32 = 40_000;
+const MOST_UNANSWERED: usize = 4;
 const UNFINISHED: usize = 80;
 const UNFINISHED_BYTES: usize = 64 * 1024;
 const UNFINISHED_PATIENCE: Duration = Duration::from_secs(25);
@@ -214,7 +218,8 @@ impl Probe {
             "the page is served" => page,
             "another Host is refused with 403" => hosts,
             "another Origin is refused with 403" => origins,
-            "a wrong or missing token is refused with 401" => tokens,
+            "a challenge is answered with a proof and never with the token" => challenges,
+            "whoever does not prove to know the token is refused with 401" => tokens,
             "paths outside the client are refused with 404" => paths,
             "requests that are never finished do not pile up" => unfinished_requests,
             "the debug endpoints save what they are sent" => debug_endpoints,
@@ -238,7 +243,7 @@ impl Probe {
             "a new size and scale give a new picture" => resizing,
             "a second hello brings the whole picture again" => second_hello,
             "unusable messages change nothing" => unusable_messages,
-            "a slow browser gets the newest picture and no queue" => pacing,
+            "a browser that does not answer gets no queue and then the newest picture" => pacing,
             "fast input does not hold the picture back" => fast_input,
             "an unchanged picture is not sent again" => repeats,
             "a new connection replaces the old one" => replacement,
@@ -247,6 +252,7 @@ impl Probe {
             "the window is active while a browser is connected" => activity,
             "another start has another token and keeps secrets out of its output" => second_process,
             "the application's own quit finishes its work" => own_quit,
+            "the application outlives its standard error" => closed_output,
         }
     }
 
@@ -311,9 +317,10 @@ impl Probe {
     }
 
     async fn hosts(&mut self) -> Outcome {
-        let (_, origin) = self.local();
-        let query = format!("?token={}", self.token);
+        let (own, origin) = self.local();
         let port = self.port;
+        let socket = format!("/ws?{}", admission(port, &self.token, "/ws").await?);
+        let result = format!("/debug/result?{}", admission(port, &self.token, "/debug/result").await?);
         let refused = [
             "example.com".to_owned(),
             format!("example.com:{port}"),
@@ -324,8 +331,9 @@ impl Probe {
             let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
             for request in [
                 request("GET", "/", &headers, ""),
-                socket_request(&format!("/ws{query}"), &headers),
-                request("POST", &format!("/debug/result{query}"), &headers, "{}"),
+                request("POST", &format!("/challenge?page={PAGE_NUMBER}"), &headers, ""),
+                socket_request(&socket, &headers),
+                request("POST", &result, &headers, "{}"),
             ] {
                 let status = self.status(request).await?;
                 ensure!(status == 403, "HTTP {status} for {host}");
@@ -337,27 +345,59 @@ impl Probe {
             let status = self.status(request("GET", "/", &[("Host", &host)], "")).await?;
             ensure!(status == 200, "HTTP {status} for {host}");
         }
+        let headers = [("Host", own.as_str()), ("Origin", origin.as_str())];
+        let status = self.status(socket_request(&socket, &headers)).await?;
+        ensure!(status == 101, "HTTP {status} for the right Host and the same proof");
         Ok(String::new())
     }
 
     async fn origins(&mut self) -> Outcome {
         let (host, own) = self.local();
-        let query = format!("?token={}", self.token);
+        let mut targets = Vec::new();
+        for path in ["/ws", "/debug/shot", "/debug/result"] {
+            targets.push(format!("{path}?{}", admission(self.port, &self.token, path).await?));
+        }
         for origin in ["http://example.com", "http://127.0.0.1.example.com", "null", ""] {
             let headers = [("Host", host.as_str()), ("Origin", origin)];
             let headers = if origin.is_empty() { &headers[..1] } else { &headers[..] };
             for request in [
-                socket_request(&format!("/ws{query}"), headers),
-                request("POST", &format!("/debug/shot{query}"), headers, "picture"),
-                request("POST", &format!("/debug/result{query}"), headers, "{}"),
+                request("POST", &format!("/challenge?page={PAGE_NUMBER}"), headers, ""),
+                socket_request(&targets[0], headers),
+                request("POST", &targets[1], headers, "picture"),
+                request("POST", &targets[2], headers, "{}"),
             ] {
                 let status = self.status(request).await?;
                 ensure!(status == 403, "HTTP {status} for {origin:?}");
             }
         }
         let headers = [("Host", host.as_str()), ("Origin", own.as_str())];
-        let status = self.status(socket_request(&format!("/ws{query}"), &headers)).await?;
+        let status = self.status(socket_request(&targets[0], &headers)).await?;
         ensure!(status == 101, "HTTP {status} for the page's own origin");
+        Ok(String::new())
+    }
+
+    async fn challenges(&mut self) -> Outcome {
+        let (host, origin) = self.local();
+        let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
+        for page in [
+            String::new(),
+            "?page=".into(),
+            format!("?page={}", &PAGE_NUMBER[1..]),
+            format!("?page={PAGE_NUMBER}0"),
+            format!("?page={}", PAGE_NUMBER.to_uppercase()),
+            format!("?page={PAGE_NUMBER}&page={PAGE_NUMBER}"),
+        ] {
+            let status = self.status(request("POST", &format!("/challenge{page}"), &headers, "")).await?;
+            ensure!(status == 400, "HTTP {status} for a page number of {} characters", page.len().saturating_sub(6));
+        }
+        let target = format!("/challenge?page={PAGE_NUMBER}");
+        let status = self.status(request("GET", &target, &headers, "")).await?;
+        ensure!(status == 405, "HTTP {status} for GET");
+        let (status, answer) = ask(self.port, &request("POST", &target, &headers, "")).await?;
+        ensure!(status == 200 && !answer.contains(&self.token), "HTTP {status}, or the token is in the answer");
+        let (first, second) = (challenge(self.port).await?, challenge(self.port).await?);
+        ensure!(first.0 != second.0, "two challenges have the same number");
+        ensure!(first.1 == host_proof(&self.token, PAGE_NUMBER, &first.0), "the proof is wrong");
         Ok(String::new())
     }
 
@@ -365,30 +405,48 @@ impl Probe {
         let (host, origin) = self.local();
         let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
         ensure!(self.token.len() == 64 && self.token.bytes().all(|byte| byte.is_ascii_hexdigit()), "not 64 hex digits");
-        let last = if self.token.ends_with('0') { '1' } else { '0' };
-        let nearly = format!("{}{last}", &self.token[..63]);
-        for query in [
-            String::new(),
-            "?token=".into(),
-            format!("?token={}", "0".repeat(64)),
-            format!("?token={nearly}"),
-            format!("?token={}", &self.token[..63]),
-            format!("?token={}0", self.token),
-            format!("?other={}", self.token),
-        ] {
-            for request in [
-                socket_request(&format!("/ws{query}"), &headers),
-                request("POST", &format!("/debug/shot{query}"), &headers, "picture"),
-                request("POST", &format!("/debug/result{query}"), &headers, "{}"),
-                request("POST", &format!("/ws{query}"), &headers, ""),
+        for (path, method) in [("/ws", "GET"), ("/ws", "POST"), ("/debug/shot", "POST"), ("/debug/result", "POST")] {
+            let (nonce, proof) = challenge(self.port).await?;
+            let right = page_proof(&self.token, path, &nonce);
+            let nearly = format!("{}{}", &right[..63], if right.ends_with('0') { '1' } else { '0' });
+            let elsewhere = page_proof(&self.token, if path == "/ws" { "/debug/shot" } else { "/ws" }, &nonce);
+            let send = |query: &str| {
+                let target = format!("{path}?{query}");
+                self.status(match method {
+                    "GET" => socket_request(&target, &headers),
+                    _ => request(method, &target, &headers, "{}"),
+                })
+            };
+            for (what, query) in [
+                ("nothing", String::new()),
+                ("the token itself", format!("token={}", self.token)),
+                ("no proof", format!("nonce={nonce}")),
+                ("no number", format!("proof={right}")),
+                ("an empty proof", format!("nonce={nonce}&proof=")),
+                ("a proof with one wrong digit", format!("nonce={nonce}&proof={nearly}")),
+                ("a short proof", format!("nonce={nonce}&proof={}", &right[..63])),
+                ("a long proof", format!("nonce={nonce}&proof={right}0")),
+                ("the host's own proof", format!("nonce={nonce}&proof={proof}")),
+                ("the token as proof", format!("nonce={nonce}&proof={}", self.token)),
+                ("a proof for another path", format!("nonce={nonce}&proof={elsewhere}")),
+                ("a proof with another token", format!("nonce={nonce}&proof={}", page_proof(&"0".repeat(64), path, &nonce))),
+                ("a proof for another number", format!("nonce={}&proof={right}", challenge(self.port).await?.0)),
+                ("two proofs", format!("nonce={nonce}&proof={right}&proof={right}")),
             ] {
-                let status = self.status(request).await?;
-                ensure!(status == 401, "HTTP {status} for a token of {} characters", query.len().saturating_sub(7));
+                let status = send(&query).await?;
+                ensure!(status == 401, "HTTP {status} for {what} at {method} {path}");
             }
+            let query = format!("nonce={nonce}&proof={right}");
+            let expected = match (path, method) {
+                ("/ws", "GET") => 101,
+                ("/ws", _) => 405,
+                _ => 201,
+            };
+            let status = send(&query).await?;
+            ensure!(status == expected, "HTTP {status} for the right proof at {method} {path}");
+            let status = send(&query).await?;
+            ensure!(status == 401, "HTTP {status} for a proof used twice at {method} {path}");
         }
-        let target = format!("/ws?token={}", self.token);
-        let status = self.status(request("POST", &target, &headers, "")).await?;
-        ensure!(status == 405, "HTTP {status} for POST with the right token");
         Ok(String::new())
     }
 
@@ -451,13 +509,15 @@ impl Probe {
         let (host, origin) = self.local();
         let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
         let before = std::fs::read_dir(&self.shots).map_err(anyhow_text)?.count();
-        ensure!(before == 0, "{before} files came from refused requests");
-        for (path, body, name) in [("shot", "a picture", "shot-1.png"), ("result", r#"{"a":1}"#, "result-2.json")] {
-            let target = format!("/debug/{path}?token={}", self.token);
+        ensure!(before == 2, "{before} files came from two accepted requests");
+        for (path, body, name) in [("shot", "a picture", "shot-3.png"), ("result", r#"{"a":1}"#, "result-4.json")] {
+            let path = format!("/debug/{path}");
+            let target = format!("{path}?{}", admission(self.port, &self.token, &path).await?);
             let (status, answer) = ask(self.port, &request("POST", &target, &headers, body)).await?;
             ensure!(status == 201 && answer.ends_with(name), "HTTP {status} for {path}");
             let saved = std::fs::read_to_string(self.shots.join(name)).map_err(anyhow_text)?;
             ensure!(saved == body, "{name} holds something else");
+            let target = format!("{path}?{}", admission(self.port, &self.token, &path).await?);
             let status = self.status(request("GET", &target, &headers, "")).await?;
             ensure!(status == 405, "HTTP {status} for GET");
         }
@@ -472,7 +532,7 @@ impl Probe {
         browser.wait("a first frame", |browser| !browser.pictures.is_empty()).await?;
         browser.watch(MOMENT).await;
         ensure!(
-            matches!(browser.messages.first(), Some(HostMessage::Hello { protocol: 1, gpui, sizes })
+            matches!(browser.messages.first(), Some(HostMessage::Hello { protocol: PROTOCOL, gpui, sizes })
                 if gpui == "0.3.0" && *sizes == SIZES),
             "the first message is not hello"
         );
@@ -852,35 +912,40 @@ impl Probe {
     }
 
     async fn pacing(&mut self) -> Outcome {
+        let mut mute = Browser::join(self.port, &self.token).await?;
+        mute.acknowledges = false;
+        mute.greet(PAGE).await;
+        mute.watch(MOMENT).await;
+        mute.click(TARGET_PLACE, MouseButton::Left).await;
+        mute.watch(Duration::from_millis(1500)).await;
+        ensure!(mute.pictures.len() == 1, "{} frames came before the first answer", mute.pictures.len());
         let mut browser = self.open().await?;
         browser.click(TARGET_PLACE, MouseButton::Left).await;
+        for _ in 0..30 {
+            browser.key("j", Some("j"), PLAIN).await;
+            browser.watch(Duration::from_millis(20)).await;
+        }
         browser.watch(MOMENT).await;
         browser.acknowledges = false;
         let (frames, keys) = (browser.pictures.len(), self.seen().keys);
-        for _ in 0..30 {
+        for _ in 0..50 {
             browser.key("k", Some("k"), PLAIN).await;
-            browser.watch(Duration::from_millis(20)).await;
+            browser.watch(Duration::from_millis(50)).await;
         }
         let unanswered = browser.pictures.len() - frames;
-        ensure!(unanswered == 1, "{unanswered} frames were sent without an acknowledgement");
-        browser.watch(Duration::from_millis(700)).await;
-        let late = browser.pictures.len() - frames;
-        ensure!(late == 2, "{late} frames instead of 2 after a second of silence");
-        let gap = browser.pictures[frames + 1].at - browser.pictures[frames].at;
-        ensure!(gap >= Duration::from_millis(950), "only {gap:?} between them");
-        browser.key("m", Some("m"), PLAIN).await;
-        browser.watch(Duration::from_millis(200)).await;
-        ensure!(browser.pictures.len() - frames == 2, "a frame came before its time");
+        ensure!((1..=MOST_UNANSWERED).contains(&unanswered), "{unanswered} frames were sent without an acknowledgement");
         let last = browser.last_seq();
+        ensure!(browser.picture().is_some_and(|picture| picture.header.seq < last), "every input was drawn");
         browser.acknowledges = true;
-        let frame = browser.pictures[frames + 1].header.number;
+        let frame = browser.pictures[browser.pictures.len() - 1].header.number;
         browser.send(ClientMessage::Ack { frame }).await;
         browser.wait("the newest picture", |browser| {
             browser.picture().is_some_and(|picture| picture.header.seq == last)
         }).await?;
-        ensure!(browser.pictures.len() - frames == 3, "{} frames", browser.pictures.len() - frames);
-        ensure!(self.seen().keys == keys + &"k".repeat(30) + "m", "keys were lost");
-        Ok(format!("{:.2} s between frames without an acknowledgement", gap.as_secs_f32()))
+        let more = browser.pictures.len() - frames - unanswered;
+        ensure!(more == 1, "{more} frames came for the newest picture");
+        ensure!(self.seen().keys == keys + &"k".repeat(50), "keys were lost");
+        Ok(format!("{unanswered} frames without an acknowledgement in 2.5 s"))
     }
 
     async fn fast_input(&mut self) -> Outcome {
@@ -987,16 +1052,45 @@ impl Probe {
 
     fn start_second(&self, log: &Path) -> Result<Child, String> {
         let output = std::fs::File::create(log).map_err(anyhow_text)?;
+        self.start_another(output.try_clone().map_err(anyhow_text)?.into(), output.into())
+    }
+
+    fn start_another(&self, output: Stdio, errors: Stdio) -> Result<Child, String> {
         let program = std::env::current_exe().map_err(anyhow_text)?;
         Command::new(program)
             .args(["--serve", "--port", &(self.port + 1).to_string(), "--client"])
             .arg(&self.dist)
             .env_remove(SHOTS_VARIABLE)
             .stdin(Stdio::null())
-            .stdout(output.try_clone().map_err(anyhow_text)?)
-            .stderr(output)
+            .stdout(output)
+            .stderr(errors)
             .spawn()
             .map_err(anyhow_text)
+    }
+
+    async fn closed_output(&mut self) -> Outcome {
+        let mut process = self.start_another(Stdio::null(), Stdio::piped())?;
+        let mut line = String::new();
+        if let Some(errors) = process.stderr.take() {
+            BufReader::new(errors).read_line(&mut line).map_err(anyhow_text)?;
+        }
+        let used = async {
+            let (_, token) = line.trim_end().split_once("token=").ok_or("its first line has no token")?;
+            let mut browser = Browser::open(self.port + 1, token, PAGE).await?;
+            for _ in 0..2 {
+                let frames = browser.pictures.len();
+                browser.send_raw(Message::text("nonsense")).await;
+                browser.send(ClientMessage::Resize { width: 0., height: 0., scale: 1. }).await;
+                browser.wait("a frame after a warning", |browser| browser.pictures.len() > frames).await?;
+            }
+            Ok::<_, String>(browser)
+        };
+        let used = used.await;
+        Command::new("/bin/kill").args(["-TERM", &process.id().to_string()]).status().map_err(anyhow_text)?;
+        let status = ending(&mut process).await?;
+        used?;
+        ensure!(status.success(), "it ended with {status}");
+        Ok(String::new())
     }
 
     async fn own_quit(&mut self) -> Outcome {
@@ -1045,14 +1139,21 @@ impl Probe {
         let (host, origin) = (format!("127.0.0.1:{port}"), format!("http://127.0.0.1:{port}"));
         let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
         for path in ["/debug/shot", "/debug/result"] {
-            let target = format!("{path}?token={token}");
+            let target = format!("{path}?{}", admission(port, &token, path).await?);
             let (status, _) = ask(port, &request("POST", &target, &headers, "{}")).await?;
             ensure!(status == 404, "HTTP {status} for {path} without {SHOTS_VARIABLE}");
         }
-        let (status, _) = ask(port, &socket_request(&format!("/ws?token={}", self.token), &headers)).await?;
-        ensure!(status == 401, "HTTP {status} for the token of the first process");
-        let (status, _) = ask(port, &socket_request(&format!("/ws?token={REFUSED_MARK}"), &headers)).await?;
-        ensure!(status == 401, "HTTP {status} for a made-up token");
+        let elsewhere = admission(self.port, &self.token, "/ws").await?;
+        let (nonce, _) = challenge(port).await?;
+        let first = page_proof(&self.token, "/ws", &nonce);
+        for (what, query) in [
+            ("a proof for the first process", elsewhere),
+            ("a proof with the token of the first process", format!("nonce={nonce}&proof={first}")),
+            ("a made-up proof", format!("nonce={nonce}&proof={REFUSED_MARK}")),
+        ] {
+            let (status, _) = ask(port, &socket_request(&format!("/ws?{query}"), &headers)).await?;
+            ensure!(status == 401, "HTTP {status} for {what}");
+        }
         let mut browser = Browser::open(port, &token, PAGE).await?;
         browser.click(FIELD_PLACE, MouseButton::Left).await;
         browser.wait("the caret", |browser| browser.caret().is_some()).await?;

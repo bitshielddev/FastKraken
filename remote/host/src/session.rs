@@ -2,18 +2,21 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fk_remote_protocol::{ClientMessage, FrameHeader, HostMessage, PROTOCOL};
+use fk_remote_protocol::{ClientMessage, FrameHeader, HostMessage, PROTOCOL, pack_frame};
 use gpui::{Bounds, ClipboardItem, CursorStyle, Scene, point, px, size};
 
 use crate::encode::{encode_frame, sizes};
 use crate::guard::is_web_link;
 use crate::input::{self, Held};
+use crate::notes::note;
 use crate::pacing::Pacing;
 use crate::sink::{Outgoing, Sink};
 use crate::window::Shared;
 
-pub const TICK: Duration = Duration::from_millis(16);
+pub const TICK: Duration = Duration::from_micros(16_667);
 const UNATTENDED_TICK: Duration = Duration::from_millis(250);
+const LEAST_BETWEEN_FRAMES: Duration = Duration::from_millis(8);
+const LONGEST_WITHOUT_ASKING: Duration = Duration::from_secs(1);
 
 const LONGEST_SIDE: f32 = 16384.;
 const SCALES: std::ops::RangeInclusive<f32> = 0.2..=8.;
@@ -30,6 +33,10 @@ struct Link {
 impl Link {
     fn send(&self, message: HostMessage) {
         self.sink.send(Outgoing::Text(message));
+    }
+
+    fn draw(&self, frame: &[u8]) {
+        self.sink.send(Outgoing::Binary(pack_frame(frame)));
     }
 
     fn close(&self, reason: &str) {
@@ -49,6 +56,7 @@ pub struct Session {
     skipped: RefCell<Vec<&'static str>>,
     text_input_may_have_changed: Cell<bool>,
     asked_at: Cell<Option<Instant>>,
+    drawn_at: Cell<Option<Instant>>,
 }
 
 pub fn cursor_name(style: CursorStyle) -> &'static str {
@@ -65,6 +73,10 @@ pub fn cursor_name(style: CursorStyle) -> &'static str {
         CursorStyle::OperationNotAllowed => "not-allowed",
         _ => "default",
     }
+}
+
+fn since(moment: &Cell<Option<Instant>>, now: Instant) -> Duration {
+    moment.get().map_or(Duration::MAX, |moment| now.saturating_duration_since(moment))
 }
 
 fn is_usable(width: f32, height: f32, scale: f32) -> bool {
@@ -159,13 +171,13 @@ impl Session {
                     self.send(HostMessage::Title { text });
                 }
             }
-            _ if !self.is_attended() => eprintln!("remote: {name} came before hello and is ignored"),
+            _ if !self.is_attended() => note!("remote: {name} came before hello and is ignored"),
             ClientMessage::Resize { width, height, scale } => self.fit(name, width, height, scale),
             ClientMessage::Ack { frame } => {
                 if let Some(link) = &mut *self.link.borrow_mut()
                     && let Some(frame) = link.pacing.acknowledge(frame, now)
                 {
-                    link.sink.send(Outgoing::Binary(frame));
+                    link.draw(&frame);
                 }
             }
             message if input::is_sound(&message) => {
@@ -176,14 +188,14 @@ impl Session {
                     link.pacing.handled(seq);
                 }
             }
-            _ => eprintln!("remote: {name} has an unusable number and is ignored"),
+            _ => note!("remote: {name} has an unusable number and is ignored"),
         }
     }
 
     fn fit(&self, name: &str, width: f32, height: f32, scale: f32) {
         self.force();
         if !is_usable(width, height, scale) {
-            eprintln!("remote: {name} has an unusable size and the window keeps its own");
+            note!("remote: {name} has an unusable size and the window keeps its own");
         } else if let Some(window) = self.window() {
             window.resize(size(px(width), px(height)), scale);
         }
@@ -221,9 +233,9 @@ impl Session {
             && link.mac.is_some()
         {
             if let Some(frame) = link.pacing.release(now) {
-                link.sink.send(Outgoing::Binary(frame));
+                link.draw(&frame);
             }
-            if !link.pacing.is_clear(now) {
+            if !link.pacing.is_clear() && since(&self.asked_at, now) < LONGEST_WITHOUT_ASKING {
                 return;
             }
             force = link.pacing.is_forced();
@@ -239,10 +251,19 @@ impl Session {
 
     pub fn next_tick_in(&self, now: Instant) -> Duration {
         let link = self.link.borrow();
-        let attended = link.as_ref().filter(|link| link.mac.is_some());
-        let interval = if attended.is_some() { TICK } else { UNATTENDED_TICK };
-        let since = self.asked_at.get().map_or(interval, |asked| now.saturating_duration_since(asked));
-        interval.saturating_sub(since).max(attended.map_or(Duration::ZERO, |link| link.pacing.wait(now)))
+        let asked = since(&self.asked_at, now);
+        let Some(link) = link.as_ref().filter(|link| link.mac.is_some()) else {
+            return UNATTENDED_TICK.saturating_sub(asked);
+        };
+        if !link.pacing.is_clear() {
+            return LONGEST_WITHOUT_ASKING.saturating_sub(asked);
+        }
+        let idle = TICK.saturating_sub(asked);
+        if link.pacing.is_urgent() {
+            idle.min(LEAST_BETWEEN_FRAMES.saturating_sub(since(&self.drawn_at, now)))
+        } else {
+            idle
+        }
     }
 
     pub fn advance(&self, now: Instant) {
@@ -276,11 +297,13 @@ impl Session {
             let mut skipped = self.skipped.borrow_mut();
             if !skipped.contains(&kind) {
                 skipped.push(kind);
-                eprintln!("remote: {count} {kind} primitives cannot be sent and are left out");
+                note!("remote: {count} {kind} primitives cannot be sent and are left out");
             }
         }
-        if let Some(frame) = link.pacing.offer(encoded.bytes, Instant::now()) {
-            link.sink.send(Outgoing::Binary(frame));
+        let now = Instant::now();
+        self.drawn_at.set(Some(now));
+        if let Some(frame) = link.pacing.offer(encoded.bytes, now) {
+            link.draw(&frame);
         }
         self.text_input_may_have_changed.set(true);
     }
@@ -346,7 +369,7 @@ impl Session {
         if is_web_link(url) {
             self.send(HostMessage::OpenUrl { url: url.to_owned() });
         } else {
-            eprintln!("remote: a link that is not http or https was not opened");
+            note!("remote: a link that is not http or https was not opened");
         }
     }
 

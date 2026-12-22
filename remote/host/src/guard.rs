@@ -1,22 +1,34 @@
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use axum::http::{HeaderMap, HeaderName, Uri, header};
+use fk_remote_protocol::{host_proof, page_proof};
+use parking_lot::Mutex;
 use subtle::ConstantTimeEq;
 
 const TOKEN_BYTES: usize = 32;
+const TOKEN_DIGITS: usize = 2 * TOKEN_BYTES;
+const TIME_DIGITS: usize = 16;
+const LONGEST_CHALLENGE: Duration = Duration::from_secs(30);
+
+fn random_digits() -> Result<String> {
+    let mut bytes = [0; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow!("no random numbers: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn are_digits(text: &str, count: usize) -> bool {
+    text.len() == count && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 pub struct Token(String);
 
 impl Token {
     pub fn random() -> Result<Self> {
-        let mut bytes = [0; TOKEN_BYTES];
-        getrandom::fill(&mut bytes).map_err(|error| anyhow!("no random numbers for the token: {error}"))?;
-        Ok(Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
-    }
-
-    pub fn matches(&self, given: &str) -> bool {
-        self.0.as_bytes().ct_eq(given.as_bytes()).into()
+        random_digits().map(Self)
     }
 
     pub fn reveal(&self) -> &str {
@@ -56,10 +68,57 @@ pub fn origin_is_local(headers: &HeaderMap) -> bool {
         .is_some_and(is_local_authority)
 }
 
-pub fn has_token(uri: &Uri, token: &Token) -> bool {
-    let mut given = uri.query().unwrap_or_default().split('&').filter_map(|pair| pair.strip_prefix("token="));
-    let first = given.next();
-    given.next().is_none() && first.is_some_and(|value| token.matches(value))
+fn parameter<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
+    let mut given = uri.query()?.split('&').filter_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+    given.next().filter(|_| given.next().is_none())
+}
+
+pub struct Challenge {
+    pub nonce: String,
+    pub proof: String,
+}
+
+pub struct Challenges {
+    token: Arc<Token>,
+    began: Instant,
+    used: Mutex<VecDeque<(Duration, String)>>,
+}
+
+impl Challenges {
+    pub fn new(token: Arc<Token>, began: Instant) -> Self {
+        Self { token, began, used: Mutex::default() }
+    }
+
+    pub fn answer(&self, uri: &Uri, now: Instant) -> Option<Challenge> {
+        let page = parameter(uri, "page").filter(|page| are_digits(page, TOKEN_DIGITS))?;
+        let time = now.saturating_duration_since(self.began).as_millis() as u64;
+        let nonce = format!("{time:0TIME_DIGITS$x}{}", random_digits().ok()?);
+        let proof = host_proof(self.token.reveal(), page, &nonce);
+        Some(Challenge { nonce, proof })
+    }
+
+    pub fn accepts(&self, uri: &Uri, now: Instant) -> bool {
+        let (Some(nonce), Some(proof)) = (parameter(uri, "nonce"), parameter(uri, "proof")) else { return false };
+        if !are_digits(nonce, TIME_DIGITS + TOKEN_DIGITS) {
+            return false;
+        }
+        let expected = page_proof(self.token.reveal(), uri.path(), nonce);
+        if !bool::from(expected.as_bytes().ct_eq(proof.as_bytes())) {
+            return false;
+        }
+        let now = now.saturating_duration_since(self.began);
+        let issued = u64::from_str_radix(&nonce[..TIME_DIGITS], 16).map(Duration::from_millis).unwrap_or(Duration::MAX);
+        if issued > now || now - issued > LONGEST_CHALLENGE {
+            return false;
+        }
+        let mut used = self.used.lock();
+        while used.pop_front_if(|(at, _)| now.saturating_sub(*at) > LONGEST_CHALLENGE).is_some() {}
+        if used.iter().any(|(_, old)| old == nonce) {
+            return false;
+        }
+        used.push_back((now, nonce.to_owned()));
+        true
+    }
 }
 
 pub fn is_web_link(url: &str) -> bool {
@@ -88,11 +147,7 @@ mod tests {
             assert!(token.reveal().bytes().all(|byte| byte.is_ascii_hexdigit()));
             assert_eq!(format!("{token:?}"), "Token");
         }
-        assert!(first.matches(first.reveal()));
-        assert!(!first.matches(second.reveal()));
-        assert!(!first.matches(""));
-        assert!(!first.matches(&first.reveal()[1..]));
-        assert!(!first.matches(&format!("{}0", first.reveal())));
+        assert_ne!(first.reveal(), second.reveal());
     }
 
     #[test]
@@ -155,20 +210,70 @@ mod tests {
         assert!(!origin_is_local(&twice));
     }
 
+    fn uri(text: String) -> Uri {
+        text.parse().unwrap()
+    }
+
+    fn challenges() -> (Challenges, String, Instant) {
+        let token = Arc::new(Token::random().unwrap());
+        let (secret, now) = (token.reveal().to_owned(), Instant::now());
+        (Challenges::new(token, now), secret, now)
+    }
+
     #[test]
-    fn the_token_must_be_given_exactly_once() {
-        let token = Token::random().unwrap();
-        let right = token.reveal();
-        let accepted = |query: String| has_token(&format!("/ws?{query}").parse().unwrap(), &token);
-        assert!(accepted(format!("token={right}")));
-        assert!(accepted(format!("stats=1&token={right}&shot=1")));
-        assert!(!accepted(String::new()));
-        assert!(!accepted("token=".into()));
-        assert!(!accepted("token=0".into()));
-        assert!(!accepted(format!("Token={right}")));
-        assert!(!accepted(format!("token={right}&token=0")));
-        assert!(!accepted(format!("token=0&token={right}")));
-        assert!(!has_token(&"/ws".parse().unwrap(), &token));
+    fn the_host_proves_that_it_knows_the_token_without_naming_it() {
+        let (challenges, token, now) = challenges();
+        let page = "0a".repeat(32);
+        let ask = |query: String| challenges.answer(&uri(format!("/challenge{query}")), now);
+        let challenge = ask(format!("?page={page}")).unwrap();
+        assert_eq!(challenge.proof, host_proof(&token, &page, &challenge.nonce));
+        assert!(!challenge.nonce.contains(&token) && !challenge.proof.contains(&token));
+        assert_ne!(ask(format!("?page={page}")).unwrap().nonce, challenge.nonce);
+        for query in [
+            String::new(),
+            "?page=".into(),
+            format!("?page={}", &page[1..]),
+            format!("?page={page}0"),
+            format!("?page={}", page.to_uppercase()),
+            format!("?page={page}&page={page}"),
+        ] {
+            assert!(ask(query.clone()).is_none(), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_page_gets_in_once_with_each_proof_and_only_where_it_was_meant_for() {
+        let (challenges, token, now) = challenges();
+        let nonce = || challenges.answer(&uri(format!("/challenge?page={}", "00".repeat(32))), now).unwrap().nonce;
+        let accepts = |path: &str, query: String, at| challenges.accepts(&uri(format!("{path}?{query}")), at);
+        let right = |nonce: &str| format!("nonce={nonce}&proof={}", page_proof(&token, "/ws", nonce));
+        let (first, second, third) = (nonce(), nonce(), nonce());
+        assert!(!accepts("/debug/shot", right(&first), now));
+        assert!(accepts("/ws", right(&first), now));
+        assert!(!accepts("/ws", right(&first), now));
+        assert!(accepts("/ws", format!("stats=1&{}", right(&second)), now + LONGEST_CHALLENGE));
+        assert!(!accepts("/ws", right(&third), now + LONGEST_CHALLENGE + Duration::from_millis(1)));
+        let fourth = nonce();
+        for query in [
+            String::new(),
+            format!("token={token}"),
+            format!("nonce={fourth}"),
+            format!("nonce={fourth}&proof="),
+            format!("nonce={fourth}&proof={token}"),
+            format!("nonce={fourth}&proof={}", host_proof(&token, "/ws", &fourth)),
+            format!("nonce={fourth}&proof={}", page_proof("another", "/ws", &fourth)),
+            format!("nonce={first}&proof={}", page_proof(&token, "/ws", &fourth)),
+            format!("{}0", right(&fourth)),
+            format!("{0}&{0}", right(&fourth)),
+            right(""),
+            right("0"),
+            right(&"é".repeat(40)),
+            right(&"f".repeat(TIME_DIGITS + TOKEN_DIGITS)),
+        ] {
+            let uri = format!("/ws?{query}").parse::<Uri>();
+            assert!(uri.is_err() || !challenges.accepts(&uri.unwrap(), now), "{query}");
+        }
+        assert!(accepts("/ws", right(&fourth), now));
     }
 
     #[test]
