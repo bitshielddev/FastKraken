@@ -36,16 +36,20 @@ pub(crate) fn directory() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(base))
 }
 
-pub(crate) fn lock(dir: &Path, name: &str) -> Result<File> {
+pub(crate) fn lock_file(dir: &Path, name: &str) -> Result<File> {
     fs::create_dir_all(dir).map_err(|e| format!("Create FastKraken settings directory: {e}"))?;
-    let f = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
         .open(dir.join(name))
-        .map_err(|e| format!("Open settings lock: {e}"))?;
+        .map_err(|e| format!("Open settings lock: {e}"))
+}
+
+pub(crate) fn lock(dir: &Path, name: &str) -> Result<File> {
+    let f = lock_file(dir, name)?;
     f.lock().map_err(|e| format!("Lock settings: {e}"))?;
     Ok(f)
 }

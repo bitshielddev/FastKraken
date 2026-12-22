@@ -7,10 +7,10 @@ use gpui::Application;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
-    fs::File,
+    fs::{File, TryLockError},
     io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd, RawFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -28,6 +28,8 @@ const USAGE: &str = "Usage: fastkraken --serve [repository]";
 pub(crate) const CLIENT: &str = "FASTKRAKEN_REMOTE_CLIENT";
 pub(crate) const PORT: &str = "FASTKRAKEN_REMOTE_PORT";
 const STOPPED: &str = "Browser access was stopped on the Mac.";
+const CLAIM: &str = "browser.lock";
+const CLAIMED: &str = "Another FastKraken with the same settings already gives access, from its window or from a terminal. Stop it there first.";
 const LONGEST_STOP: Duration = Duration::from_secs(5);
 const GLANCE: Duration = Duration::from_secs(1);
 
@@ -123,14 +125,9 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Serving> {
 
 pub(crate) fn application(serving: Serving) -> Application {
     let Serving { options, from_app } = serving;
-    let server = Server::start(options).unwrap_or_else(|error| {
-        if from_app {
-            say(io::stdout(), &Line::Failed { kind: kind(&error), text: error.to_string() });
-        } else {
-            eprintln!("FastKraken could not start serving: {error}");
-        }
-        std::process::exit(1);
-    });
+    let claimed = storage::directory().ok().map(|settings| claim(&settings).unwrap_or_else(|text| refuse(from_app, Trouble::Other, text)));
+    std::mem::forget(claimed);
+    let server = Server::start(options).unwrap_or_else(|error| refuse(from_app, kind(&error), error.to_string()));
     if !from_app {
         server.announce();
         return Application::with_platform(Rc::new(RemotePlatform::serving(server)));
@@ -149,6 +146,23 @@ pub(crate) fn application(serving: Serving) -> Application {
     say(&output, &Line::Ready { url: Address::new(server.url()) });
     let platform = RemotePlatform::serving(server).telling(move |news| say(&output, &news.into()));
     Application::with_platform(Rc::new(platform))
+}
+
+fn refuse(from_app: bool, kind: Trouble, text: String) -> ! {
+    if from_app {
+        say(io::stdout(), &Line::Failed { kind, text });
+    } else {
+        eprintln!("FastKraken could not start serving: {text}");
+    }
+    std::process::exit(1)
+}
+
+fn claim(settings: &Path) -> Result<Option<File>, String> {
+    let Ok(file) = storage::lock_file(settings, CLAIM) else { return Ok(None) };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(CLAIMED.to_owned()),
+        _ => Ok(Some(file)),
+    }
 }
 
 fn kind(error: &StartError) -> Trouble {
@@ -279,6 +293,19 @@ mod tests {
         assert_eq!(page(&[]), PathBuf::from("/tmp/bundled"));
         assert_eq!(page(&[(CLIENT, "")]), PathBuf::from("/tmp/bundled"));
         assert_eq!(page(&READY), PathBuf::from("/tmp/page"));
+    }
+
+    #[test]
+    fn one_settings_folder_is_served_once_at_a_time() {
+        let (one, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let first = claim(one.path()).unwrap();
+        assert!(first.is_some());
+        assert_eq!(claim(one.path()).unwrap_err(), CLAIMED);
+        assert!(claim(other.path()).unwrap().is_some());
+        drop(first);
+        assert!(claim(one.path()).unwrap().is_some());
+        let file = one.path().join(CLAIM);
+        assert!(claim(&file).unwrap().is_none(), "a folder that cannot be written is served as before");
     }
 
     #[test]

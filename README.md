@@ -10,7 +10,7 @@ The browser shows its own tabs, starting from the ones open on the Mac, and shar
 
 To use another device, turn on Remote Login on the Mac, run the `ssh` command the page shows on that device, and open the address there in Chrome. A sleeping Mac cuts the connection.
 
-`fastkraken --serve [repository]` does the same from a terminal and prints the address.
+`fastkraken --serve [repository]` does the same from a terminal and prints the address. With the same settings, only one of these can run at a time.
 
 ## Local MCP access
 

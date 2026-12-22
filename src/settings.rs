@@ -1515,6 +1515,7 @@ pub(crate) mod tests {
     #[test]
     fn neither_side_brings_back_or_drops_undo_entries_of_the_other() {
         let folder = Folder::new();
+        let served = while_serving(|| format!("{}main", crate::journal::side()));
         let cedar = Path::new("/r/Cedar/.git");
         let undo = |memory: &mut Memory, space: &str, stored: Option<crate::journal::Stored>| {
             memory.change_repo(cedar, |view| {
@@ -1528,12 +1529,12 @@ pub(crate) mod tests {
         let settings = Settings::default();
         let mut start = Memory::default();
         undo(&mut start, "main", Some(journal(1)));
-        undo(&mut start, "browser/main", Some(journal(2)));
+        undo(&mut start, &served, Some(journal(2)));
         write_files(&folder.0, &settings, &start, None).unwrap();
         let start = (settings.clone(), reload(&folder.0));
 
         let mut browser = start.clone();
-        undo(&mut browser.1, "browser/main", None);
+        undo(&mut browser.1, &served, None);
         while_serving(|| write_files(&folder.0, &settings, &browser.1, Some(&start))).unwrap();
         assert_eq!(kept().into_keys().collect::<Vec<_>>(), ["main"]);
         let mut window = start.clone();
@@ -1548,12 +1549,12 @@ pub(crate) mod tests {
         let emptied = browser.clone();
         browser.1.change_repo(cedar, |view| {
             view.journal = Some(journal(7));
-            view.journals.insert("browser/main".into(), journal(4));
+            view.journals.insert(served.clone(), journal(4));
         });
         fs::remove_file(folder.0.join(MEMORY)).unwrap();
         write_files(&folder.0, &settings, &Memory::default(), None).unwrap();
         while_serving(|| write_files(&folder.0, &settings, &browser.1, Some(&emptied))).unwrap();
-        assert_eq!(kept(), [("browser/main".to_owned(), journal(4))].into());
+        assert_eq!(kept(), [(served.clone(), journal(4))].into());
         assert_eq!(reload(&folder.0).repo(cedar).unwrap().journal, None);
 
         let mut cleared = window.clone();
@@ -1569,7 +1570,7 @@ pub(crate) mod tests {
         let memory = reload(&folder.0);
         let view = memory.repo(cedar).unwrap();
         assert!(view.folded.is_empty());
-        assert_eq!(view.journals, [("browser/main".to_owned(), journal(4))].into());
+        assert_eq!(view.journals, [(served.clone(), journal(4))].into());
     }
 
     #[test]
