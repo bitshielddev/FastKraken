@@ -3,6 +3,7 @@ const CLICK_DISTANCE = 5;
 const BUTTONS = ["left", "middle", "right"];
 const NO_MODIFIERS = { control: false, alt: false, shift: false, platform: false };
 const MODIFIER_KEYS = ["control", "alt", "shift", "platform", "capslock", "compose", "process", "dead", "unidentified"];
+const LETTER_OR_DIGIT = /^(Key[A-Z]|Digit[0-9])$/;
 const NAMED_KEYS = new Map([
   [" ", "space"],
   ["ArrowLeft", "left"],
@@ -21,7 +22,12 @@ function forApp(modifiers, mac) {
   return { ...modifiers, control: false, platform: true };
 }
 
-function keyName(event) {
+let layout = null;
+
+function keyName(event, mac) {
+  if (mac && event.altKey && LETTER_OR_DIGIT.test(event.code)) {
+    return layout?.get(event.code) ?? event.code.at(-1).toLowerCase();
+  }
   return NAMED_KEYS.get(event.key) ?? event.key.toLowerCase();
 }
 
@@ -44,7 +50,7 @@ function keyCharacter(event, key) {
 
 function isPaste(event, mac) {
   const { control, alt, shift, platform } = modifiersOf(event);
-  return keyName(event) === "v" && !alt && !shift && (mac ? platform && !control : control && !platform);
+  return keyName(event, mac) === "v" && !alt && !shift && (mac ? platform && !control : control && !platform);
 }
 
 function isForBrowser(event, mac) {
@@ -157,6 +163,12 @@ export function listenToPointer(page) {
 export function listenToKeyboard(page) {
   const { stage, mac } = page;
   let held = NO_MODIFIERS;
+  navigator.keyboard?.getLayoutMap?.().then(
+    (map) => {
+      layout = map;
+    },
+    () => {},
+  );
 
   function hold(modifiers) {
     if (Object.keys(NO_MODIFIERS).every((name) => held[name] === modifiers[name])) return;
@@ -169,7 +181,7 @@ export function listenToKeyboard(page) {
     hold(modifiers);
     if (isForBrowser(event, mac)) return;
     event.preventDefault();
-    const key = keyName(event);
+    const key = keyName(event, mac);
     if (isModifierKey(key) || event.isComposing) return;
     const key_char = keyCharacter(event, key);
     page.input({ type: "key_down", key, key_char, held: event.repeat, mods: keystrokeModifiers(key, modifiers) });
@@ -180,7 +192,7 @@ export function listenToKeyboard(page) {
     hold(modifiers);
     if (isForBrowser(event, mac)) return;
     event.preventDefault();
-    const key = keyName(event);
+    const key = keyName(event, mac);
     if (isModifierKey(key) || event.isComposing) return;
     page.input({ type: "key_up", key, mods: keystrokeModifiers(key, modifiers) });
   });
