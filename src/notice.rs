@@ -520,7 +520,7 @@ pub(crate) fn stack<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoEl
                 .gap_2()
                 .children(items.iter().map(|notice| card(notice, busy, cx))),
         )
-        .with_priority(4),
+        .with_priority(if app.ui().chooser.open() { 3 } else { 4 }),
     )
 }
 
