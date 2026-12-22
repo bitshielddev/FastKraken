@@ -61,8 +61,13 @@ On Apple Silicon macOS, run the release checks from the repository root. The Rus
 scripts/package-macos.sh
 export FASTKRAKEN_GIT_ROOT="$PWD/dist/FastKraken.app/Contents/Helpers/git"
 cargo test --locked --release
+cargo test --locked --release --features remote
+cargo test --locked --manifest-path remote/Cargo.toml
 python3 scripts/test-bundled-git.py
+python3 scripts/test-serve.py
 python3 scripts/check-acceptance.py
 ```
+
+The package holds the page that shows FastKraken in a web browser. If Rust's `wasm32-unknown-unknown` target or `wasm-bindgen` 0.2.130 is missing, the script fetches it. The first needs `rustup`.
 
 Then run `python3 scripts/test-mcp.py`. Pass `--read-only` to exercise just the read milestone. The MCP fixture uses the packaged desktop, bundled Git, disposable linked worktrees and a bare remote. It invokes MCP Inspector 2.17.0 through `npx` with protocol `2026-07-28`. A second client negotiates `2025-11-25` and keeps a stdio connection open to test revocation and restart. The script prints the negotiated versions, inspected changes, Git object IDs, and remote refs.
