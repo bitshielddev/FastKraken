@@ -287,6 +287,7 @@ pub struct CommitInput {
     layout: Option<InputLayout>,
     count: bool,
     size: f32,
+    tall: f32,
     scroll_top: Pixels,
     reveal_caret: bool,
     drag: Option<(Range<usize>, Unit)>,
@@ -330,6 +331,7 @@ impl CommitInput {
             drag: None,
             count: false,
             size: 1.,
+            tall: 30.,
             scroll_top: px(0.),
             reveal_caret: true,
             reading: None,
@@ -390,9 +392,9 @@ impl CommitInput {
         self.editor.selection()
     }
 
-    pub(crate) fn enlarge(&mut self, size: f32, cx: &mut Context<Self>) {
-        if self.size != size {
-            self.size = size;
+    pub(crate) fn enlarge(&mut self, size: f32, tall: f32, cx: &mut Context<Self>) {
+        if (self.size, self.tall) != (size, tall) {
+            (self.size, self.tall) = (size, tall);
             cx.notify();
         }
     }
@@ -1131,7 +1133,7 @@ impl Render for CommitInput {
             return field.w_full().h(px(height)).cursor(pointer).child(input);
         }
         field
-            .h(px(if multiline { LINE_HEIGHT * DESCRIPTION_ROWS as f32 + 8. } else { 30. * self.size }))
+            .h(px(if multiline { LINE_HEIGHT * DESCRIPTION_ROWS as f32 + 8. } else { self.tall }))
             .px(px(9.))
             .bg(rgb(palette().canvas))
             .border_1()

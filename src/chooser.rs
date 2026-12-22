@@ -10,7 +10,7 @@ use crate::{
 use folders::{Checked, Found, Grounds, Kind, Listing, Place, Wanted};
 use gpui::{
     App, Context, Div, Entity, FocusHandle, Focusable, Global, KeyBinding, KeyDownEvent, PathPromptOptions, ScrollStrategy,
-    Stateful, UniformListScrollHandle, Window, actions, div, prelude::*, rgb, uniform_list,
+    SharedString, Stateful, UniformListScrollHandle, Window, actions, div, prelude::*, rgb, uniform_list,
 };
 use std::{
     collections::VecDeque,
@@ -95,6 +95,10 @@ pub(crate) fn answer(path: Option<PathBuf>) {
 
 pub(crate) fn asked() -> Vec<Ask> {
     lock(&ASKED).clone()
+}
+
+pub(crate) fn readers() -> usize {
+    READING.load(Ordering::Relaxed)
 }
 
 pub(crate) fn feel(window: &Window) {
@@ -191,9 +195,12 @@ impl Visit {
         self.shown = folders::matching(entries, filter, self.hidden);
         if self.filtered != filter {
             self.filtered = filter.to_owned();
-            self.pick = folders::best(entries, &self.shown, filter);
-            self.near = None;
-        } else if self.pick.is_some_and(|pick| !self.shown.contains(&pick)) {
+            if !filter.trim().is_empty() {
+                self.pick = folders::best(entries, &self.shown, filter);
+                self.near = None;
+            }
+        }
+        if self.pick.is_some_and(|pick| !self.shown.contains(&pick)) {
             self.pick = folders::best(entries, &self.shown, filter);
         }
     }
@@ -453,9 +460,8 @@ fn apart<R: Send + 'static>(
             };
             let (say, heard) = async_channel::bounded(1);
             let reader = std::thread::Builder::new().name("folders".into()).spawn(move || {
-                let result = work();
-                drop(seat);
-                say.send_blocking(result).is_ok()
+                let _seat = seat;
+                say.send_blocking(work()).is_ok()
             });
             let result = heard.recv().await;
             drop(reader);
@@ -764,12 +770,17 @@ impl Look {
         }
     }
 
-    fn scale(&self) -> f32 {
-        self.text / 12.5
+    fn field(&self) -> f32 {
+        if self.touch { self.control } else { 30. }
+    }
+
+    fn button(&self, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, icon: &'static str) -> kit::Btn {
+        let button = kit::btn(id, label);
+        if self.touch { button } else { button.icon(icon) }
     }
 
     fn sized(&self, button: Stateful<Div>) -> Stateful<Div> {
-        button.when(self.touch, |d| d.h(px(self.control)).px(px(self.control * 0.4)).text_size(px(self.text)))
+        button.when(self.touch, |d| d.h(px(self.control)).px(px(self.control * 0.3)).text_size(px(self.text)))
     }
 }
 
@@ -791,11 +802,11 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
     let visit = state.visit.as_ref()?;
     let look = Look::new(window);
     for field in [&state.path, &state.filter, &state.name] {
-        field.update(cx, |field, cx| field.enlarge(look.scale(), cx));
+        field.update(cx, |field, cx| field.enlarge(look.text / 12.5, look.field(), cx));
     }
     let name = state.name.read(cx).text().trim().to_owned();
     let warning = |text: String| div().text_size(px(look.small)).text_color(rgb(palette().deleted)).child(text);
-    let up = kit::btn("folder-up", "Up").icon("arrow-up").enabled(visit.at.parent().is_some()).on(act(Action::Up), cx);
+    let up = look.button("folder-up", "Up", "arrow-up").enabled(visit.at.parent().is_some()).on(act(Action::Up), cx);
     let path = div()
         .flex()
         .items_center()
@@ -828,7 +839,7 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         .focusable()
         .min_h(px(if look.touch { look.control } else { TARGET }))
         .focus(kit::ring_clear)
-        .child(kit::checkbox(visit.hidden))
+        .child(kit::checkbox(visit.hidden).when(look.touch, |d| d.size(px(look.text)).rounded(px(look.text / 4.))))
         .child("Hidden folders");
     let filter = div().flex().items_center().gap_2().child(filter).child(kit::pressable(hidden, act(Action::ToggleHidden), cx));
     let list = div()
@@ -844,7 +855,7 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         .overflow_hidden()
         .child(steps(visit, look, cx))
         .child(list(state, visit, look, cx));
-    let body = kit::dialog(visit.ask.title, look.width)
+    let body = kit::titled(visit.ask.title, if look.touch { look.text } else { TEXT_TITLE }, look.width)
         .h(px(look.height))
         .key_context("FolderChooser")
         .on_action(cx.listener(|app, _: &Accept, w, cx| app.dispatch(act(Action::Accept), w, cx)))
@@ -854,8 +865,17 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         .child(filter)
         .child(div().flex_1().min_h_0().flex().gap_3().when(look.aside, |d| d.child(places(visit, look, cx))).child(list))
         .when(matches!(visit.ask.want, Want::New(_)), |d| {
-            let help = folders::name_problem(&name).map(Into::into);
-            d.child(div().flex_shrink_0().on_key_down(on_enter(Action::Accept, cx)).child(kit::field("File name", state.name.clone(), help)))
+            d.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .flex_col()
+                    .gap(px(5.))
+                    .on_key_down(on_enter(Action::Accept, cx))
+                    .child(kit::label("File name").text_size(px(look.small)))
+                    .child(state.name.clone())
+                    .children(folders::name_problem(&name).map(|why| kit::muted(why).text_size(px(look.small)))),
+            )
         })
         .children(visit.problem.clone().map(warning))
         .children(visit.taken.as_ref().map(|taken| {
@@ -896,7 +916,7 @@ fn places<T: Desk>(visit: &Visit, look: Look, cx: &Context<T>) -> Stateful<Div> 
         let tip = visit.grounds.shown(&place.path);
         let go = act(Action::Go(place.path.clone()));
         if !look.aside {
-            let button = kit::btn(("folder-place", index), place.name.clone()).icon(place.icon).selected(here).tip(tip).on(go, cx);
+            let button = look.button(("folder-place", index), place.name.clone(), place.icon).selected(here).tip(tip).on(go, cx);
             return look.sized(button);
         }
         let row = kit::row(("folder-place", index), here)
@@ -914,8 +934,6 @@ fn places<T: Desk>(visit: &Visit, look: Look, cx: &Context<T>) -> Stateful<Div> 
     let area = div().id("folder-places").flex().flex_shrink_0();
     if look.aside {
         area.w(px(ASIDE * if look.touch { 1.25 } else { 1. })).flex_col().overflow_y_scroll().children(shown)
-    } else if look.touch {
-        area.flex_wrap().gap_2().children(shown)
     } else {
         area.gap_2().overflow_x_scroll().children(shown)
     }

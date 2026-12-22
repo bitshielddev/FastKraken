@@ -20,6 +20,7 @@ CORE_SCENARIOS = {
 ADDITIONAL_SUITE_SIZES = (15, 21, 21, 13, 14, 15, 17, 15, 15, 17, 12, 12, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12])
 OVERVIEW_SCENARIOS = 63
 READER_SCENARIOS = 10
+FOLDER_SCENARIOS = 14
 BROWSER_SCENARIOS = 10
 
 
@@ -31,6 +32,7 @@ def waves():
         yield f"--acceptance-{name}", name
     yield "--acceptance-overview", "overview"
     yield "--acceptance-reader", "reader"
+    yield "--acceptance-folders", "folders"
     yield "--acceptance-browser", "browser"
 
 
@@ -45,7 +47,8 @@ def check(output):
         for n in (range(1, size + 1) if isinstance(size, int) else size)
     } | {
         f"{suite}{n:02}"
-        for suite, size in (("OVW", OVERVIEW_SCENARIOS), ("RDR", READER_SCENARIOS), ("BRW", BROWSER_SCENARIOS))
+        for suite, size in (("OVW", OVERVIEW_SCENARIOS), ("RDR", READER_SCENARIOS), ("FLD", FOLDER_SCENARIOS),
+                            ("BRW", BROWSER_SCENARIOS))
         for n in range(1, size + 1)
     }
     executable = APP / "MacOS/fastkraken"

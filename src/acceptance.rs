@@ -17,6 +17,7 @@ mod browser_access;
 mod chapters;
 mod collections;
 mod documents;
+mod folders;
 mod connections;
 mod hosting_mock;
 pub(crate) mod openai_mock;
@@ -87,6 +88,10 @@ const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05", "RDR06", 
 #[cfg(feature = "remote")]
 const BROWSER: &[&str] = &["BRW01", "BRW02", "BRW03", "BRW04", "BRW05", "BRW06", "BRW07", "BRW08", "BRW09", "BRW10"];
 
+const FOLDERS: &[&str] = &[
+    "FLD01", "FLD02", "FLD03", "FLD04", "FLD05", "FLD06", "FLD07", "FLD08", "FLD09", "FLD10", "FLD11", "FLD12", "FLD13", "FLD14",
+];
+
 const GAP_WAVES: &[(u8, &[&str])] =
     &[
         (1, &["GAP0101", "GAP0102", "GAP0103", "GAP0104", "GAP0110", "GAP0105", "GAP0106", "GAP0107", "GAP0111", "GAP0108", "GAP0112", "GAP0113", "GAP0114", "GAP0115", "GAP0109"]),
@@ -112,6 +117,7 @@ pub enum Wave {
     Mcp,
     Overview,
     Reader,
+    Folders,
     #[cfg(feature = "remote")]
     Browser,
     Gap(u8),
@@ -128,6 +134,7 @@ impl Wave {
             Self::Mcp => "--acceptance-mcp".into(),
             Self::Overview => "--acceptance-overview".into(),
             Self::Reader => "--acceptance-reader".into(),
+            Self::Folders => "--acceptance-folders".into(),
             #[cfg(feature = "remote")]
             Self::Browser => "--acceptance-browser".into(),
             Self::Gap(phase) => format!("--acceptance-gap-{phase:02}"),
@@ -151,6 +158,7 @@ impl Wave {
             Self::Mcp,
             Self::Overview,
             Self::Reader,
+            Self::Folders,
             #[cfg(feature = "remote")]
             Self::Browser,
             #[cfg(feature = "publish-replay")]
@@ -167,6 +175,7 @@ impl Wave {
             Self::Mcp => &["MCP"],
             Self::Overview => OVERVIEW,
             Self::Reader => READER,
+            Self::Folders => FOLDERS,
             #[cfg(feature = "remote")]
             Self::Browser => BROWSER,
             Self::Three => &["OBS14", "OBS15", "OBS16", "EXT14", "EXT15"],
@@ -976,6 +985,7 @@ pub fn run(wave: Wave) {
                     Wave::Mcp => replay.mcp(&sandbox).await,
                     Wave::Overview => replay.overview(&sandbox).await,
                     Wave::Reader => replay.reader(&sandbox).await,
+                    Wave::Folders => replay.folders(&sandbox).await,
                     #[cfg(feature = "remote")]
                     Wave::Browser => replay.browser(&sandbox).await,
                     Wave::Gap(phase) => replay.gap(phase, &sandbox).await,

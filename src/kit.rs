@@ -1440,6 +1440,10 @@ pub fn modal_over<T: Desk>(
 }
 
 pub fn dialog(title: impl Into<SharedString>, width: f32) -> Div {
+    titled(title, TEXT_TITLE, width)
+}
+
+pub fn titled(title: impl Into<SharedString>, size: f32, width: f32) -> Div {
     float()
         .w(px(width))
         .rounded(px(12.))
@@ -1449,7 +1453,7 @@ pub fn dialog(title: impl Into<SharedString>, width: f32) -> Div {
         .gap_3()
         .child(
             div()
-                .text_size(px(TEXT_TITLE))
+                .text_size(px(size))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette().text))
                 .child(title.into()),
