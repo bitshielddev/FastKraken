@@ -1,6 +1,7 @@
 use crate::repository::Run;
 use crate::{
     Tab,
+    chooser::{self, Want},
     commands::{Availability, Command, Group, Side, Target, busy, operating},
     guard::Seen,
     notice::{self, Failure, Notice, Outcome},
@@ -9,13 +10,12 @@ use crate::{
     repository::{Repository, checked, raw_path, run_with_input, validate_oid, validate_path},
     view::{self, Desk, Selection, Tone, Ui},
 };
-use gpui::{Context, PathPromptOptions, Window};
+use gpui::{Context, Window};
 use std::{
-    collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 pub(crate) const LIMIT: u64 = 64 * 1024 * 1024;
@@ -66,74 +66,10 @@ impl State {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Asked {
-    Save { folder: PathBuf, name: String },
-    Open,
-}
-
-static ANSWERS: Mutex<VecDeque<Option<PathBuf>>> = Mutex::new(VecDeque::new());
-static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
-
-pub(crate) fn answer(path: Option<PathBuf>) {
-    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push_back(path);
-}
-
-pub(crate) fn asked() -> Vec<Asked> {
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-fn choose(tab: &mut Tab, asked: Asked, then: impl FnOnce(PathBuf) -> Action + 'static, window: &mut Window, cx: &mut Context<Tab>) {
-    if crate::tools::standing_in() {
-        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(asked);
-        let answered = ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).pop_front().flatten();
-        if let Some(path) = answered {
-            tab.dispatch(view::Action::Patch(then(path)), window, cx);
-        }
-        return;
-    }
-    let handle = cx.weak_entity();
-    match asked {
-        Asked::Save { folder, name } => {
-            let picker = cx.prompt_for_new_path(&folder, Some(&name));
-            window
-                .spawn(cx, async move |cx| {
-                    let chosen = picker.await;
-                    let _ = cx.update(|window, cx| {
-                        handle.update(cx, |tab, cx| match chosen {
-                            Ok(Ok(Some(path))) => tab.dispatch(view::Action::Patch(then(path)), window, cx),
-                            Ok(Err(error)) => tab.error(error.to_string(), cx),
-                            _ => {}
-                        })
-                    });
-                })
-                .detach();
-        }
-        Asked::Open => {
-            let picker = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some("Apply".into()),
-            });
-            window
-                .spawn(cx, async move |cx| {
-                    let chosen = picker.await;
-                    let _ = cx.update(|window, cx| {
-                        handle.update(cx, |tab, cx| match chosen {
-                            Ok(Ok(Some(paths))) => {
-                                if let Some(path) = paths.into_iter().next() {
-                                    tab.dispatch(view::Action::Patch(then(path)), window, cx);
-                                }
-                            }
-                            Ok(Err(error)) => tab.error(error.to_string(), cx),
-                            _ => {}
-                        })
-                    });
-                })
-                .detach();
-        }
-    }
+fn choose(tab: &mut Tab, ask: chooser::Ask, then: impl FnOnce(PathBuf) -> Action + 'static, window: &mut Window, cx: &mut Context<Tab>) {
+    let then =
+        |tab: &mut Tab, path, window: &mut Window, cx: &mut Context<Tab>| tab.dispatch(view::Action::Patch(then(path)), window, cx);
+    chooser::ask(tab, ask, then, window, cx);
 }
 
 fn working(target: &Target) -> Option<Changes> {
@@ -867,7 +803,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Save(source) => {
             let name = suggested(&tab.ui, &source);
             let folder = start_folder(tab);
-            choose(tab, Asked::Save { folder, name }, move |path| Action::Write { source, path }, window, cx);
+            let ask = chooser::Ask { title: "Save the patch", button: "Save", want: Want::New(name), start: Some(folder) };
+            choose(tab, ask, move |path| Action::Write { source, path }, window, cx);
         }
         Action::Write { source, path } => {
             remember(tab, &path);
@@ -897,7 +834,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.refuse(reason, cx);
                 return;
             }
-            choose(tab, Asked::Open, Action::Check, window, cx);
+            let start = tab.ui.patch.folder.clone();
+            choose(tab, chooser::Ask { title: "Apply a patch", button: "Apply", want: Want::File, start }, Action::Check, window, cx);
         }
         Action::Check(path) => {
             if tab.ui.patch.checking || tab.ui.dialog_open() {

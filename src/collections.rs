@@ -1,5 +1,5 @@
 use crate::{
-    Tab,
+    Tab, chooser,
     commands::{Availability, Command, Entry, Group, Submenu, Target, on_repo},
     notice::Notice,
     prompt::{self, Answer, Field, Spec},
@@ -887,7 +887,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 tab.refuse(reason, cx);
                 return;
             }
-            repos::choose_folder("Use this folder", |folder| view::Action::Collections(Action::FolderChosen(folder)), window, cx);
+            let ask = chooser::Ask { title: "Make a collection of a folder", button: "Use this folder", want: chooser::Want::Folder, start: None };
+            repos::choose_folder(tab, ask, |folder| view::Action::Collections(Action::FolderChosen(folder)), window, cx);
         }
         Action::FolderChosen(folder) => from_folder(tab, folder, cx),
         Action::FromTabs => {
@@ -925,7 +926,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             prompt::ask(&mut tab.ui, prompt::Kind::Collections(ask), cx);
         }
         Action::Link(id) => {
-            repos::choose_folder("Link to this folder", move |folder| view::Action::Collections(Action::LinkTo(id, folder)), window, cx);
+            let ask = chooser::Ask { title: "Link the collection to a folder", button: "Link to this folder", want: chooser::Want::Folder, start: None };
+            repos::choose_folder(tab, ask, move |folder| view::Action::Collections(Action::LinkTo(id, folder)), window, cx);
         }
         Action::LinkTo(id, folder) => link(tab, id, Some(folder), cx),
         Action::Unlink(id) => link(tab, id, None, cx),

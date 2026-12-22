@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     blame, browse,
+    chooser::{Ask, Want},
     commands::{self, Side, Target},
     compare::{self, Rev},
     file_history,
@@ -1509,9 +1510,9 @@ impl Replay<'_> {
     }
 
     fn save_asked(&self, from: usize) -> Option<(PathBuf, String)> {
-        crate::patch::asked().into_iter().skip(from).find_map(|asked| match asked {
-            crate::patch::Asked::Save { folder, name } => Some((folder, name)),
-            crate::patch::Asked::Open => None,
+        crate::chooser::asked().into_iter().skip(from).find_map(|asked| match asked {
+            Ask { want: Want::New(name), start: Some(folder), .. } => Some((folder, name)),
+            _ => None,
         })
     }
 
@@ -1579,8 +1580,8 @@ impl Replay<'_> {
             return Err(format!("The commit's menu offers {offered:?}").into());
         }
         let one = patches.join("Raise-the-ridge.patch");
-        let from = crate::patch::asked().len();
-        crate::patch::answer(Some(one.clone()));
+        let from = crate::chooser::asked().len();
+        crate::chooser::answer(Some(one.clone()));
         self.choose(&menu, "commit.save-patch")?;
         self.saved(dir, &one, from, "Raise-the-ridge.patch").await?;
         if fs::read_to_string(&one)? != git(&root, &["format-patch", "-1", "--stdout", &ridge])? {
@@ -1607,8 +1608,8 @@ impl Replay<'_> {
         }
         let name = format!("2-commits-{}-{}.patch", short(&lake), short(&kettle));
         let two = patches.join(&name);
-        let from = crate::patch::asked().len();
-        crate::patch::answer(Some(two.clone()));
+        let from = crate::chooser::asked().len();
+        crate::chooser::answer(Some(two.clone()));
         self.choose(&picked, "commits.save-patch")?;
         self.saved(&patches, &two, from, &name).await?;
         if fs::read_to_string(&two)? != git(&root, &["format-patch", "--stdout", &format!("{ridge}..{kettle}")])? {
@@ -1621,7 +1622,7 @@ impl Replay<'_> {
         self.open(&other)?;
         self.until("Patch-ferry open", |tab| tab.ui.repo == "Patch-ferry" && tab.ui.history.len() == 1 && files(tab, &[], &[])).await?;
         let start = oid(&other, "HEAD")?;
-        crate::patch::answer(Some(one.clone()));
+        crate::chooser::answer(Some(one.clone()));
         self.action(Action::Run("repo.apply-patch"))?;
         let (lines, choices) = self.patch_prompt("Apply Raise-the-ridge.patch?").await?;
         if lines.first().map(String::as_str) != Some("Changes 1 file: trail.txt") || choices != ["Apply as a commit"] {
@@ -1646,7 +1647,7 @@ impl Replay<'_> {
         }
         git_is(&other, &["status", "--porcelain=v1"], "")?;
 
-        crate::patch::answer(Some(two.clone()));
+        crate::chooser::answer(Some(two.clone()));
         self.action(Action::Run("repo.apply-patch"))?;
         let (lines, choices) = self.patch_prompt(&format!("Apply {name}?")).await?;
         if lines.first().map(String::as_str) != Some("Changes 2 files: lake.txt, kettle.txt") || choices != ["Apply as 2 commits"] {
@@ -1672,8 +1673,8 @@ impl Replay<'_> {
             return Err(format!("The uncommitted row's menu lists {rows:?}").into());
         }
         let changes = patches.join("changes.patch");
-        let from = crate::patch::asked().len();
-        crate::patch::answer(Some(changes.clone()));
+        let from = crate::chooser::asked().len();
+        crate::chooser::answer(Some(changes.clone()));
         self.choose_on_changes("repo.save-patch")?;
         self.saved(dir, &changes, from, "changes.patch").await?;
         let with_changes = untouched(&root)?;
@@ -1716,14 +1717,14 @@ impl Replay<'_> {
         let before = untouched(&root)?;
         let said = self.tab.read_with(self.cx, |tab, _| tab.ui.notices.newest().map(|notice| notice.id))?;
 
-        let from = crate::patch::asked().len();
-        crate::patch::answer(None);
+        let from = crate::chooser::asked().len();
+        crate::chooser::answer(None);
         self.action(Action::Run("repo.apply-patch"))?;
-        let asked: Vec<_> = crate::patch::asked().into_iter().skip(from).collect();
+        let asked: Vec<_> = crate::chooser::asked().into_iter().skip(from).collect();
         let quiet = self.tab.read_with(self.cx, |tab, _| {
             !tab.ui.prompt.open() && !tab.ui.patch.checking() && tab.ui.notices.newest().map(|notice| notice.id) == said
         })?;
-        if asked != [crate::patch::Asked::Open] || !quiet {
+        if !matches!(&asked[..], [Ask { want: Want::File, .. }]) || !quiet {
             return Err(format!("Cancelling the dialog asked {asked:?} and left something open or said").into());
         }
 
@@ -1732,7 +1733,7 @@ impl Replay<'_> {
             (&notes, "The file holds no changes Git can read. Nothing was changed."),
         ] {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            crate::patch::answer(Some(path.clone()));
+            crate::chooser::answer(Some(path.clone()));
             self.action(Action::Run("repo.apply-patch"))?;
             let title = format!("{name} does not apply");
             self.until(&format!("the notice {title:?}"), |tab| {
@@ -1753,7 +1754,7 @@ impl Replay<'_> {
         self.open(&source)?;
         self.until("Patch-source open", |tab| tab.ui.repo == "Patch-source" && tab.ui.history.len() == 2 && files(tab, &[], &[])).await?;
         let before = untouched(&source)?;
-        crate::patch::answer(Some(ridge.clone()));
+        crate::chooser::answer(Some(ridge.clone()));
         self.action(Action::Run("repo.apply-patch"))?;
         self.until("the notice that ridge.patch is already applied", |tab| {
             !tab.ui.patch.checking() && tab.ui.notices.newest().is_some_and(|notice| notice.title == "ridge.patch is already applied")

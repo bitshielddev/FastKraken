@@ -1,5 +1,5 @@
 use crate::{
-    Tab,
+    Tab, chooser,
     collections::{self, COLLECTIONS, Collection, Stamp},
     commands::{Availability, Bar, Command, Group, Target, on_repo},
     kit,
@@ -15,7 +15,7 @@ use crate::{
 use crate::theme::px;
 use crate::view::CommitInput;
 use gpui::{
-    App, Context, Div, Entity, EntityId, FocusHandle, Focusable, FontWeight, PathPromptOptions, ScrollStrategy, Subscription,
+    App, Context, Div, Entity, EntityId, FocusHandle, Focusable, FontWeight, ScrollStrategy, Subscription,
     UniformListScrollHandle, Window, div, prelude::*, rgb,
 };
 use std::{
@@ -1319,7 +1319,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             tab.ui.repos.picked = all;
         }
         Action::PickNone => tab.ui.repos.picked.clear(),
-        Action::ChooseProjects => choose_projects(window, cx),
+        Action::ChooseProjects => choose_projects(tab, window, cx),
         Action::UseProjects(folder) => {
             let folder = fs::canonicalize(&folder).unwrap_or(folder);
             if !folder.is_dir() {
@@ -1506,36 +1506,21 @@ pub(crate) fn rename_tab(tab: &mut Tab, id: EntityId, current: Option<String>, c
     prompt::ask(&mut tab.ui, prompt::Kind::Repos(Ask::Tab { id, current }), cx);
 }
 
-fn choose_projects(window: &mut Window, cx: &mut Context<Tab>) {
-    choose_folder("Use as projects folder", |folder| view::Action::Repos(Action::UseProjects(folder)), window, cx);
+fn choose_projects(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
+    let start = settings::memory(cx).and_then(Memory::projects);
+    let ask = chooser::Ask { title: "Choose your projects folder", button: "Use as projects folder", want: chooser::Want::Folder, start };
+    choose_folder(tab, ask, |folder| view::Action::Repos(Action::UseProjects(folder)), window, cx);
 }
 
 pub(crate) fn choose_folder(
-    prompt: &'static str,
+    tab: &mut Tab,
+    ask: chooser::Ask,
     then: impl FnOnce(PathBuf) -> view::Action + 'static,
     window: &mut Window,
     cx: &mut Context<Tab>,
 ) {
-    let picker = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(prompt.into()),
-    });
-    let tab = cx.weak_entity();
-    window
-        .spawn(cx, async move |cx| match picker.await {
-            Ok(Ok(Some(paths))) => {
-                if let Some(folder) = paths.into_iter().next() {
-                    let _ = cx.update(|window, cx| tab.update(cx, |tab, cx| tab.dispatch(then(folder), window, cx)));
-                }
-            }
-            Ok(Err(error)) => {
-                let _ = tab.update(cx, |tab, cx| tab.error(error.to_string(), cx));
-            }
-            _ => {}
-        })
-        .detach();
+    let then = |tab: &mut Tab, folder, window: &mut Window, cx: &mut Context<Tab>| tab.dispatch(then(folder), window, cx);
+    chooser::ask(tab, ask, then, window, cx);
 }
 
 fn rescan_if_needed(tab: &mut Tab, cx: &mut Context<Tab>) {

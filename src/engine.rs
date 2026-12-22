@@ -1,12 +1,14 @@
 use crate::{
-    Tab, kit,
+    Tab,
+    chooser::{self, Ask, Want},
+    kit,
     notice::Notice,
     repository::{self, Repository},
     settings::{self, Settings},
     theme::*,
     view::{self, CommitInput, Desk, Tone, Ui},
 };
-use gpui::{App, Context, Div, Entity, Focusable, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, rgb};
+use gpui::{App, Context, Div, Entity, Focusable, KeyDownEvent, Window, div, prelude::*, rgb};
 use crate::theme::px;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -447,28 +449,13 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Look => read(tab, cx),
         Action::Use(program) => switch(tab, program, cx),
         Action::ChooseGit => {
-            let picker = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some("Use this Git".into()),
-            });
-            window
-                .spawn(cx, {
-                    let tab = cx.weak_entity();
-                    async move |cx| {
-                        if let Ok(Ok(Some(paths))) = picker.await
-                            && let Some(path) = paths.into_iter().next()
-                        {
-                            let _ = cx.update(|window, cx| {
-                                tab.update(cx, |tab, cx| {
-                                    tab.dispatch(view::Action::Engine(Action::Use(GitProgram::of(&path))), window, cx)
-                                })
-                            });
-                        }
-                    }
-                })
-                .detach();
+            let chosen = settings::settings(cx).git_program.chosen_path();
+            let start = chosen.and_then(|path| path.parent().map(Path::to_owned));
+            let ask = Ask { title: "Choose a Git program", button: "Use this Git", want: Want::File, start };
+            let then = |tab: &mut Tab, path: PathBuf, window: &mut Window, cx: &mut Context<Tab>| {
+                tab.dispatch(view::Action::Engine(Action::Use(GitProgram::of(&path))), window, cx)
+            };
+            chooser::ask(tab, ask, then, window, cx);
         }
         Action::SystemSsh => {
             repository::use_ssh_program(None);

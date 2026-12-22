@@ -1,12 +1,14 @@
 use crate::{
-    Tab, clone, explain, kit,
+    Tab,
+    chooser::{self, Ask, Want},
+    clone, explain, kit,
     notice::Notice,
     refs, repository,
     settings::{self, Memory},
     theme::*,
     view::{self, CommitInput, Desk, Tone},
 };
-use gpui::{App, Context, Entity, Focusable, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, rgb};
+use gpui::{App, Context, Entity, Focusable, KeyDownEvent, Window, div, prelude::*, rgb};
 use crate::theme::px;
 use std::{
     fs,
@@ -458,23 +460,18 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Close => close(tab, window, cx),
         Action::Choose => {
             let existing = tab.ui.init.mode == Mode::Existing;
-            let picker = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some(if existing { "Use this folder" } else { "Create here" }.into()),
-            });
-            let tab_handle = cx.weak_entity();
-            window
-                .spawn(cx, async move |cx| {
-                    if let Ok(Ok(Some(paths))) = picker.await {
-                        if let Some(path) = paths.into_iter().next() {
-                            let action = if existing { Action::SetFolder(path) } else { Action::SetParent(path) };
-                            let _ = cx.update(|window, cx| tab_handle.update(cx, |tab, cx| tab.dispatch(view::Action::Init(action), window, cx)));
-                        }
-                    }
-                })
-                .detach();
+            let state = &tab.ui.init;
+            let ask = if existing {
+                let start = Some(state.folder.clone()).filter(|folder| !folder.as_os_str().is_empty());
+                Ask { title: "Choose the folder", button: "Use this folder", want: Want::Folder, start }
+            } else {
+                Ask { title: "Create in", button: "Create here", want: Want::Folder, start: Some(state.parent.clone()) }
+            };
+            let then = move |tab: &mut Tab, path, window: &mut Window, cx: &mut Context<Tab>| {
+                let action = if existing { Action::SetFolder(path) } else { Action::SetParent(path) };
+                tab.dispatch(view::Action::Init(action), window, cx);
+            };
+            chooser::ask(tab, ask, then, window, cx);
         }
         Action::SetParent(path) => tab.ui.init.parent = path,
         Action::SetFolder(path) => tab.ui.init.folder = path,

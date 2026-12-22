@@ -1,5 +1,7 @@
 use crate::{
-    Tab, kit, navigate,
+    Tab,
+    chooser::{self, Ask, Want},
+    kit, navigate,
     commands::{Availability, Bar, Command, Group, Target},
     credentials::{self, Entry},
     settings::{self, MAX_FETCH_MINUTES, Settings},
@@ -7,7 +9,7 @@ use crate::{
     view::{self, CommitInput, Desk, Ui},
 };
 use gpui::{
-    App, Context, Div, Entity, Focusable, FontWeight, PathPromptOptions, SharedString, UniformListScrollHandle,
+    App, Context, Div, Entity, Focusable, FontWeight, SharedString, UniformListScrollHandle,
     Window, div, prelude::*, rgb,
 };
 use crate::theme::px;
@@ -222,28 +224,12 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::FetchEvery(minutes) => Settings::update(cx, |s| s.fetch_every = Some(minutes.min(MAX_FETCH_MINUTES))),
         Action::ChooseCloneFolder => {
-            let picker = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("Use this folder".into()),
-            });
-            window
-                .spawn(cx, {
-                    let tab = cx.weak_entity();
-                    async move |cx| {
-                        if let Ok(Ok(Some(paths))) = picker.await
-                            && let Some(path) = paths.into_iter().next()
-                        {
-                            let _ = cx.update(|window, cx| {
-                                tab.update(cx, |tab, cx| {
-                                    tab.dispatch(view::Action::Preferences(Action::CloneFolder(Some(path))), window, cx)
-                                })
-                            });
-                        }
-                    }
-                })
-                .detach();
+            let start = Some(crate::clone::default_parent(cx));
+            let ask = Ask { title: "Clone new repositories into", button: "Use this folder", want: Want::Folder, start };
+            let then = |tab: &mut Tab, path, window: &mut Window, cx: &mut Context<Tab>| {
+                tab.dispatch(view::Action::Preferences(Action::CloneFolder(Some(path))), window, cx)
+            };
+            chooser::ask(tab, ask, then, window, cx);
         }
         Action::CloneFolder(Some(folder)) if !folder.is_dir() => {
             tab.refuse(format!("{} is not a folder", folder.display()), cx);

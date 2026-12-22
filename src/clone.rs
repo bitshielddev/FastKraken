@@ -1,5 +1,7 @@
 use crate::{
-    Tab, auth, explain,
+    Tab, auth,
+    chooser::{self, Ask, Want},
+    explain,
     github::{Error, Listed},
     jobs, kit,
     notice::{self, Notice},
@@ -8,7 +10,7 @@ use crate::{
     theme::*,
     view::{self, CommitInput, Desk, Tone},
 };
-use gpui::{App, Context, Entity, Focusable, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, rgb};
+use gpui::{App, Context, Entity, Focusable, KeyDownEvent, Window, div, prelude::*, rgb};
 use crate::theme::px;
 use std::{
     fs,
@@ -581,26 +583,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Close => close(tab, window, cx),
         Action::ChooseParent => {
-            let picker = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("Clone here".into()),
-            });
-            let tab_handle = cx.weak_entity();
-            window
-                .spawn(cx, async move |cx| {
-                    if let Ok(Ok(Some(paths))) = picker.await {
-                        if let Some(path) = paths.into_iter().next() {
-                            let _ = cx.update(|window, cx| {
-                                tab_handle.update(cx, |tab, cx| {
-                                    tab.dispatch(view::Action::Clone(Action::SetParent(path)), window, cx)
-                                })
-                            });
-                        }
-                    }
-                })
-                .detach();
+            let ask = Ask { title: "Clone into", button: "Clone here", want: Want::Folder, start: Some(tab.ui.cloning.parent.clone()) };
+            let then = |tab: &mut Tab, path, window: &mut Window, cx: &mut Context<Tab>| {
+                tab.dispatch(view::Action::Clone(Action::SetParent(path)), window, cx)
+            };
+            chooser::ask(tab, ask, then, window, cx);
         }
         Action::SetParent(path) => tab.ui.cloning.parent = path,
         Action::ToggleAdvanced => tab.ui.cloning.advanced = !tab.ui.cloning.advanced,

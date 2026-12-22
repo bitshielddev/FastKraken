@@ -1,5 +1,5 @@
 use crate::{
-    Tab, kit,
+    Tab, chooser, kit,
     commands::{Availability, Command, Group, Target, busy, on_repo},
     notice::{self, Notice, Outcome},
     prompt::{self, Answer, Field, Note, Spec},
@@ -9,7 +9,7 @@ use crate::{
     view::{self, Desk, Menu, Tone, Ui},
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, PathPromptOptions, Window, div,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, Window, div,
     prelude::*, rgb,
 };
 use crate::theme::px;
@@ -971,32 +971,20 @@ fn new(tab: &mut Tab, start: Start, cx: &mut Context<Tab>) {
 fn choose_folder(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     let Some(prompt::Kind::Worktree(Ask::Add { folder, .. })) = tab.ui.prompt.asked() else { return };
     let name = named(folder);
-    let picker = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some("Put the worktree here".into()),
-    });
-    let handle = cx.weak_entity();
-    window
-        .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(paths))) = picker.await else { return };
-            let Some(parent) = paths.into_iter().next() else { return };
-            let _ = cx.update(|_, cx| {
-                handle.update(cx, |tab, cx| {
-                    if !matches!(tab.ui.prompt.asked(), Some(prompt::Kind::Worktree(Ask::Add { .. }))) {
-                        return;
-                    }
-                    if let Some(field) = tab.ui.prompt.field().cloned() {
-                        let chosen = parent.join(&name).display().to_string();
-                        field.update(cx, |field, cx| field.set_text(&chosen, cx));
-                    }
-                    prompt::refocus(&mut tab.ui);
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
+    let start = folder.parent().map(Path::to_owned);
+    let ask = chooser::Ask { title: "Put the worktree in", button: "Put the worktree here", want: chooser::Want::Folder, start };
+    let then = move |tab: &mut Tab, parent: PathBuf, _: &mut Window, cx: &mut Context<Tab>| {
+        if !matches!(tab.ui.prompt.asked(), Some(prompt::Kind::Worktree(Ask::Add { .. }))) {
+            return;
+        }
+        if let Some(field) = tab.ui.prompt.field().cloned() {
+            let chosen = parent.join(&name).display().to_string();
+            field.update(cx, |field, cx| field.set_text(&chosen, cx));
+        }
+        prompt::refocus(&mut tab.ui);
+        cx.notify();
+    };
+    chooser::ask(tab, ask, then, window, cx);
 }
 
 pub(crate) fn open_in_another_tab(path: &Path, cx: &Context<Tab>) -> bool {
