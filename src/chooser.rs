@@ -32,6 +32,7 @@ const PAUSE: Duration = Duration::from_millis(50);
 const READERS: usize = 4;
 const WIDE: f32 = 640.;
 const ASIDE: f32 = 156.;
+const LOW: f32 = 400.;
 const STEPS: usize = 5;
 pub(crate) const STILL: &str = "Still reading. Your Mac may be asking for permission on its own screen.";
 
@@ -297,6 +298,19 @@ impl State {
         self.visit.as_ref().and_then(|visit| visit.waiting.as_ref()).is_some_and(|waiting| waiting.long)
     }
 
+    fn edited(&self, cx: &App) -> bool {
+        let text = self.path.read(cx).text().trim();
+        !text.is_empty() && self.visit.as_ref().is_some_and(|visit| text != visit.grounds.shown(&visit.at))
+    }
+
+    fn settle(&mut self, cx: &mut App) {
+        let Some(visit) = &mut self.visit else { return };
+        visit.settle();
+        visit.misplaced = None;
+        let shown = visit.grounds.shown(&visit.at);
+        self.path.update(cx, |field, cx| if field.text() != shown { field.set_text(&shown, cx) });
+    }
+
     fn waits_for(&self, ticket: u64) -> bool {
         self.visit.as_ref().and_then(|visit| visit.waiting.as_ref()).is_some_and(|waiting| waiting.ticket == ticket)
     }
@@ -555,9 +569,9 @@ fn sift(tab: &mut Tab, cx: &mut Context<Tab>) {
     let filter = state.filter.read(cx).text();
     if let Some(visit) = state.visit.as_mut().filter(|visit| visit.filtered != filter) {
         visit.sift(filter);
-        visit.settle();
         let row = visit.row_of(visit.pick).unwrap_or(0);
         state.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        state.settle(cx);
     }
 }
 
@@ -630,6 +644,7 @@ fn escape(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
 }
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
+    let edited = tab.ui.chooser.edited(cx);
     let Some(visit) = &mut tab.ui.chooser.visit else { return };
     let at = visit.at.clone();
     let index = |name: &OsString| visit.listing.as_ref().and_then(|listing| listing.at(name));
@@ -645,7 +660,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Row(name, clicks) => {
             let Some(index) = index(&name) else { return };
             visit.pick = Some(index);
-            visit.settle();
+            tab.ui.chooser.settle(cx);
             if clicks == 2 {
                 enter(tab, index, window, cx);
             }
@@ -659,6 +674,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let path = folders::typed(tab.ui.chooser.path.read(cx).text(), &at, &visit.grounds);
             go(tab, path, true, window, cx);
         }
+        Action::Accept if edited => dispatch(tab, Action::Typed, window, cx),
         Action::Accept => accept(tab, window, cx),
         Action::Replace => {
             if let Some(path) = visit.taken.clone() {
@@ -712,7 +728,7 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
     };
     if let Some(row) = row {
         visit.pick = visit.shown.get(row).copied();
-        visit.settle();
+        tab.ui.chooser.settle(cx);
         tab.ui.chooser.scroll.scroll_to_item(row, ScrollStrategy::Center);
         cx.notify();
     }
@@ -748,6 +764,7 @@ struct Look {
     small: f32,
     touch: bool,
     aside: bool,
+    phone: bool,
 }
 
 impl Look {
@@ -760,13 +777,13 @@ impl Look {
         let room = |most: f32| ((width - 32.).min(most), height - 32.);
         if !touch {
             let (width, height) = room(700.);
-            Self { width, height: height.min(540.), row: ROW, control: CONTROL, text: 12.5, small: TEXT_SMALL, touch, aside: width > WIDE }
+            Self { width, height: height.min(540.), row: ROW, control: CONTROL, text: 12.5, small: TEXT_SMALL, touch, aside: width > WIDE, phone: false }
         } else if height < width * 1.5 {
             let (width, height) = room(820.);
-            Self { width, height: height.min(760.), row: 48., control: 44., text: 15., small: 13., touch, aside: width > WIDE }
+            Self { width, height: height.min(760.), row: 48., control: 44., text: 15., small: 13., touch, aside: width > WIDE, phone: false }
         } else {
             let (width, height) = room(900.);
-            Self { width, height: height.min(1500.), row: 88., control: 80., text: 25., small: 21., touch, aside: false }
+            Self { width, height: height.min(1500.), row: 88., control: 80., text: 25., small: 21., touch, aside: false, phone: true }
         }
     }
 
@@ -853,7 +870,7 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
         .border_color(rgb(palette().line))
         .bg(rgb(palette().canvas))
         .overflow_hidden()
-        .child(steps(visit, look, cx))
+        .when(look.height > LOW, |d| d.child(steps(visit, look, cx)))
         .child(list(state, visit, look, cx));
     let body = kit::titled(visit.ask.title, if look.touch { look.text } else { TEXT_TITLE }, look.width)
         .h(px(look.height))
@@ -887,13 +904,14 @@ pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
                 .child(warning(format!("{} already exists. Replace it?", visit.grounds.shown(taken))).flex_1().min_w_0())
                 .child(look.sized(replace))
         }))
-        .child(footer(visit, &name, look, cx));
+        .child(footer(visit, &name, state.edited(cx), look, cx));
     Some(kit::modal(body, Some(act(Action::Close)), &state.focus, cx).with_priority(4))
 }
 
-fn footer<T: Desk>(visit: &Visit, name: &str, look: Look, cx: &Context<T>) -> Div {
-    let ready = visit.target(name).is_some() && visit.taken.is_none();
-    let words = kit::fit(visit.words(name)).size(look.small).color(palette().text_3).cut(kit::Cut::Start).grow();
+fn footer<T: Desk>(visit: &Visit, name: &str, edited: bool, look: Look, cx: &Context<T>) -> Div {
+    let ready = edited || (visit.target(name).is_some() && visit.taken.is_none());
+    let words = if edited { "Goes to the path you typed first.".to_owned() } else { visit.words(name) };
+    let words = kit::fit(words).size(look.small).color(palette().text_3).cut(kit::Cut::Start).grow();
     let buttons = div()
         .flex()
         .flex_shrink_0()
@@ -905,8 +923,8 @@ fn footer<T: Desk>(visit: &Visit, name: &str, look: Look, cx: &Context<T>) -> Di
         .flex()
         .flex_shrink_0()
         .gap_3()
-        .map(|d| if look.aside { d.items_center() } else { d.flex_col() })
-        .child(div().min_w_0().flex().when(look.aside, |d| d.flex_1()).child(words))
+        .map(|d| if look.phone { d.flex_col() } else { d.items_center() })
+        .child(div().min_w_0().flex().when(!look.phone, |d| d.flex_1()).child(words))
         .child(buttons)
 }
 

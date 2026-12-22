@@ -200,9 +200,16 @@ impl Replay<'_> {
         if self.listed(&work).await?.len() != 5 {
             return Err("A wrong path emptied the list".into());
         }
+        self.action(act(Folders::Row("drafts".into(), 1)))?;
+        if self.tab.read_with(self.cx, |tab, cx| tab.ui.chooser.told().is_some() || path(tab).read(cx).text() != "~/work")? {
+            return Err("After a click the wrong path is still there".into());
+        }
         self.fill(path, "~/shelf")?;
-        self.action(act(Folders::Typed))?;
+        self.action(act(Folders::Accept))?;
         self.listed(&shelf).await?;
+        if !self.chooser_open()? {
+            return Err("The button took the old folder for the typed one".into());
+        }
         self.fill(path, &harbour.join("notes.txt").display().to_string())?;
         self.action(act(Folders::Typed))?;
         self.listed(&harbour).await?;
