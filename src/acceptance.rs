@@ -12,6 +12,8 @@ mod gap11;
 mod gap12;
 mod gap13;
 mod article;
+#[cfg(feature = "remote")]
+mod browser_access;
 mod chapters;
 mod collections;
 mod documents;
@@ -82,6 +84,9 @@ const OVERVIEW: &[&str] = &[
 
 const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05", "RDR06", "RDR07", "RDR08", "RDR09", "RDR10"];
 
+#[cfg(feature = "remote")]
+const BROWSER: &[&str] = &["BRW01", "BRW02", "BRW03", "BRW04", "BRW05", "BRW06", "BRW07", "BRW08", "BRW09", "BRW10"];
+
 const GAP_WAVES: &[(u8, &[&str])] =
     &[
         (1, &["GAP0101", "GAP0102", "GAP0103", "GAP0104", "GAP0110", "GAP0105", "GAP0106", "GAP0107", "GAP0111", "GAP0108", "GAP0112", "GAP0113", "GAP0114", "GAP0115", "GAP0109"]),
@@ -107,6 +112,8 @@ pub enum Wave {
     Mcp,
     Overview,
     Reader,
+    #[cfg(feature = "remote")]
+    Browser,
     Gap(u8),
     #[cfg(feature = "publish-replay")]
     Publish,
@@ -121,6 +128,8 @@ impl Wave {
             Self::Mcp => "--acceptance-mcp".into(),
             Self::Overview => "--acceptance-overview".into(),
             Self::Reader => "--acceptance-reader".into(),
+            #[cfg(feature = "remote")]
+            Self::Browser => "--acceptance-browser".into(),
             Self::Gap(phase) => format!("--acceptance-gap-{phase:02}"),
             #[cfg(feature = "publish-replay")]
             Self::Publish => "--acceptance-publish".into(),
@@ -142,6 +151,8 @@ impl Wave {
             Self::Mcp,
             Self::Overview,
             Self::Reader,
+            #[cfg(feature = "remote")]
+            Self::Browser,
             #[cfg(feature = "publish-replay")]
             Self::Publish,
         ]
@@ -156,6 +167,8 @@ impl Wave {
             Self::Mcp => &["MCP"],
             Self::Overview => OVERVIEW,
             Self::Reader => READER,
+            #[cfg(feature = "remote")]
+            Self::Browser => BROWSER,
             Self::Three => &["OBS14", "OBS15", "OBS16", "EXT14", "EXT15"],
             Self::Gap(phase) => GAP_WAVES
                 .iter()
@@ -963,6 +976,8 @@ pub fn run(wave: Wave) {
                     Wave::Mcp => replay.mcp(&sandbox).await,
                     Wave::Overview => replay.overview(&sandbox).await,
                     Wave::Reader => replay.reader(&sandbox).await,
+                    #[cfg(feature = "remote")]
+                    Wave::Browser => replay.browser(&sandbox).await,
                     Wave::Gap(phase) => replay.gap(phase, &sandbox).await,
                     #[cfg(feature = "publish-replay")]
                     Wave::Publish => replay.publishing(&sandbox).await,

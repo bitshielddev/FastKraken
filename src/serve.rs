@@ -25,7 +25,7 @@ pub(crate) const FROM_APP: &str = "--from-app";
 pub(crate) const HELP: &str =
     "fastkraken --serve [repository]   Show the window in a web browser, at an address only this Mac can reach";
 const USAGE: &str = "Usage: fastkraken --serve [repository]";
-const CLIENT: &str = "FASTKRAKEN_REMOTE_CLIENT";
+pub(crate) const CLIENT: &str = "FASTKRAKEN_REMOTE_CLIENT";
 pub(crate) const PORT: &str = "FASTKRAKEN_REMOTE_PORT";
 const STOPPED: &str = "Browser access was stopped on the Mac.";
 const LONGEST_STOP: Duration = Duration::from_secs(5);
