@@ -216,8 +216,9 @@ class Page:
 
     def press(self, key, command=False):
         mods = {"control": False, "alt": False, "shift": False, "platform": command}
-        self.act("key_down", key=key, key_char=None, held=False, mods=mods)
-        return self.act("key_up", key=key, mods=mods)
+        pressed = self.act("key_down", key=key, key_char=None, held=False, mods=mods)
+        self.act("key_up", key=key, mods=mods)
+        return pressed
 
     def hello(self):
         self.tell("hello", width=1280, height=800, scale=1, mac=True, touch=False)
