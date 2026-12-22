@@ -188,6 +188,8 @@ impl Editor {
     }
 
     pub(crate) fn select(&mut self, anchor: usize, caret: usize) {
+        #[cfg(feature = "remote")]
+        let (anchor, caret) = (self.value.floor_char_boundary(anchor), self.value.floor_char_boundary(caret));
         self.anchor = anchor.min(self.value.len());
         self.caret = caret.min(self.value.len());
         self.history.open = None;
@@ -385,6 +387,26 @@ mod tests {
             let selected = editor.selection();
             editor.replace(selected, &ch.to_string(), Edit::Typing, now, false);
         }
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn a_drag_that_began_before_the_text_changed_selects_whole_characters() {
+        let now = Instant::now();
+        let mut field = Editor::new(true, false);
+        field.reset("abc");
+        let origin = field.unit_at(1, Unit::Character);
+        field.select_all();
+        let selected = field.selection();
+        field.replace(selected, "é日本", Edit::Typing, now, false);
+        for index in 0..=field.value.len() {
+            let (anchor, caret) = field.dragged(&origin, Unit::Character, index);
+            field.select(anchor, caret);
+            let selected = field.selection();
+            assert!(field.value.get(selected).is_some(), "{index}");
+        }
+        field.select(1, 100);
+        assert_eq!((field.anchor, field.caret), (0, field.value.len()));
     }
 
     #[test]

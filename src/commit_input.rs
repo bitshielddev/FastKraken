@@ -968,6 +968,8 @@ impl CommitInput {
             if self.reveal_caret {
                 let row_top = caret.y - bounds.top();
                 let first_visible = (row_top + line_height - bounds.size.height).max(px(0.));
+                #[cfg(feature = "remote")]
+                let first_visible = first_visible.min(row_top);
                 self.scroll_top = self.scroll_top.clamp(first_visible, row_top);
                 self.reveal_caret = false;
             }
