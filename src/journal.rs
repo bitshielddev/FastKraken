@@ -23,6 +23,7 @@ pub(crate) const UNDECORATED: &str = "--decorate-refs-exclude=refs/fastkraken/*"
 const UNDO: &str = "refs/fastkraken/undo/";
 pub(crate) const MAIN_WORKTREE: &str = "main";
 const LINKED: &str = "worktrees/";
+const BROWSER: &str = "browser/";
 pub(crate) const LIMIT: usize = 50;
 const NOTHING_TO_UNDO: &str = "Nothing to undo";
 const NOTHING_TO_REDO: &str = "Nothing to redo";
@@ -509,8 +510,16 @@ pub(crate) fn watched(
     (result, Some(watched))
 }
 
+fn side() -> &'static str {
+    if crate::settings::serving() { BROWSER } else { "" }
+}
+
+pub(crate) fn owns(space: &str) -> bool {
+    space.starts_with(BROWSER) == crate::settings::serving()
+}
+
 pub(crate) fn space(repo: &Repository) -> String {
-    space_of(repo.git_dir(), repo.common_dir())
+    format!("{}{}", side(), space_of(repo.git_dir(), repo.common_dir()))
 }
 
 fn space_of(git_dir: &Path, common: &Path) -> String {
@@ -596,7 +605,7 @@ pub(crate) fn release(repo: &Repository, ids: &[u64]) -> Result<(), String> {
 }
 
 pub(crate) fn sweep(repo: &Repository, named: &BTreeSet<u64>) -> Result<Vec<String>, String> {
-    let space = space(repo);
+    let (side, space) = (side(), space(repo));
     let root = format!("{UNDO}{space}/");
     let worktrees = repo.common_dir().join("worktrees");
     let mut input = Vec::new();
@@ -617,11 +626,11 @@ pub(crate) fn sweep(repo: &Repository, named: &BTreeSet<u64>) -> Result<Vec<Stri
                 input.extend_from_slice(format!("update {root}{rest} {oid}\n").as_bytes());
             }
             input.extend_from_slice(format!("delete {name}\n").as_bytes());
-        } else if let Some(linked) = rest.strip_prefix(LINKED) {
+        } else if let Some(linked) = rest.strip_prefix(side).and_then(|rest| rest.strip_prefix(LINKED)) {
             let worktree = linked.split('/').next().unwrap_or_default();
             if !worktree.is_empty() && !worktrees.join(worktree).is_dir() {
                 input.extend_from_slice(format!("delete {name}\n").as_bytes());
-                let left = format!("{LINKED}{worktree}");
+                let left = format!("{side}{LINKED}{worktree}");
                 if !gone.contains(&left) {
                     gone.push(left);
                 }
@@ -1396,6 +1405,7 @@ pub(crate) mod tests {
     }
     use crate::operation::tests::{commit, oid, write};
     use crate::repository::tests::Fixture;
+    use crate::settings::tests::{released, while_serving};
     use std::fs;
 
     fn snapshot(f: &Fixture) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -2043,6 +2053,129 @@ pub(crate) mod tests {
         let text = serde_json::to_string(&view).unwrap();
         let back: crate::settings::RepoView = serde_json::from_str(&text).unwrap();
         assert_eq!(back.journals, view.journals);
+    }
+
+    fn lost(f: &Fixture, branch: &str) -> String {
+        let tip = commit(f, &format!("{branch}.txt"), "Water\n", &format!("Map the {branch}"));
+        f.git(&["branch", branch]);
+        f.git(&["reset", "-q", "--hard", "HEAD^"]);
+        tip
+    }
+
+    fn cleaned_up(f: &Fixture) {
+        f.git(&["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"]);
+        f.git(&["gc", "-q", "--prune=now"]);
+    }
+
+    fn there(f: &Fixture, oid: &str) -> bool {
+        checked(f.repo.read_command().args(["cat-file", "-e", oid])).is_ok()
+    }
+
+    #[test]
+    fn the_window_and_the_browser_keep_their_own_undo_through_each_other_s_opening_and_a_clean_up() {
+        let f = base();
+        let (lake, pond, creek) = (lost(&f, "lake"), lost(&f, "pond"), lost(&f, "creek"));
+        assert_eq!((space(&f.repo).as_str(), while_serving(|| space(&f.repo)).as_str()), ("main", "browser/main"));
+        let (mut window, mut browser) = (State::default(), State::default());
+        let window_entry = deleted_in(&f.repo, &mut window, "lake");
+        let browser_entry = while_serving(|| deleted_in(&f.repo, &mut browser, "pond"));
+        f.git(&["branch", "-q", "-D", "creek"]);
+        assert_eq!((window_entry.id, browser_entry.id), (0, 0));
+        let both = [format!("refs/fastkraken/undo/browser/main/0/0 {pond}"), format!("refs/fastkraken/undo/main/0/0 {lake}")];
+        assert_eq!(private_refs(&f), both);
+        assert!(while_serving(|| sweep(&f.repo, &browser.named())).unwrap().is_empty());
+        assert!(sweep(&f.repo, &window.named()).unwrap().is_empty());
+        cleaned_up(&f);
+        assert_eq!(private_refs(&f), both);
+        assert_eq!([&lake, &pond, &creek].map(|tip| there(&f, tip)), [true, true, false]);
+        while_serving(|| replay(&f.repo, &browser_entry, Way::Undo)).unwrap();
+        replay(&f.repo, &window_entry, Way::Undo).unwrap();
+        assert_eq!((oid(&f, "lake"), oid(&f, "pond")), (lake.clone(), pond.clone()));
+
+        while_serving(|| release(&f.repo, &[0])).unwrap();
+        assert_eq!(private_refs(&f), both[1..]);
+        while_serving(|| keep(&f.repo, 0, &[pond.clone()])).unwrap();
+        assert!(sweep(&f.repo, &BTreeSet::new()).unwrap().is_empty());
+        assert_eq!(private_refs(&f), both[..1]);
+        keep(&f.repo, 0, &[lake]).unwrap();
+        assert!(while_serving(|| sweep(&f.repo, &BTreeSet::new())).unwrap().is_empty());
+        assert_eq!(private_refs(&f), both[1..]);
+    }
+
+    #[test]
+    fn each_side_tidies_only_its_own_undo_refs_of_a_removed_worktree() {
+        let f = base();
+        let (path, linked) = linked_worktree(&f, "ridge-tree", "ridge");
+        let tip = oid(&f, "HEAD");
+        assert_eq!(while_serving(|| space(&linked)), "browser/worktrees/ridge-tree");
+        keep(&linked, 3, &[tip.clone()]).unwrap();
+        while_serving(|| keep(&linked, 3, &[tip.clone()])).unwrap();
+        while_serving(|| keep(&f.repo, 3, &[tip.clone()])).unwrap();
+        let named = BTreeSet::from([3]);
+        assert!(while_serving(|| sweep(&f.repo, &named)).unwrap().is_empty());
+        assert_eq!(private_refs(&f).len(), 3);
+        f.git(&["worktree", "remove", "--force", path.to_str().unwrap()]);
+        assert_eq!(while_serving(|| sweep(&f.repo, &named)).unwrap(), ["browser/worktrees/ridge-tree"]);
+        let left = [format!("refs/fastkraken/undo/browser/main/3/0 {tip}"), format!("refs/fastkraken/undo/worktrees/ridge-tree/3/0 {tip}")];
+        assert_eq!(private_refs(&f), left);
+        assert_eq!(sweep(&f.repo, &named).unwrap(), ["worktrees/ridge-tree"]);
+        assert_eq!(private_refs(&f), left[..1]);
+    }
+
+    #[test]
+    fn undo_refs_from_before_worktrees_were_kept_apart_are_not_the_browser_s() {
+        let f = base();
+        let tip = oid(&f, "HEAD");
+        f.git(&["update-ref", "refs/fastkraken/undo/3/0", &tip]);
+        assert!(while_serving(|| sweep(&f.repo, &BTreeSet::from([3]))).unwrap().is_empty());
+        assert_eq!(private_refs(&f), [format!("refs/fastkraken/undo/3/0 {tip}")]);
+        let view = crate::settings::RepoView { journal: Some(Stored::default()), ..Default::default() };
+        assert_eq!(stored_for(&view, &while_serving(|| space(&f.repo))), None);
+        assert_eq!(stored_for(&view, &space(&f.repo)), Some(Stored::default()));
+        assert!(owns("main") && owns("worktrees/ridge-tree") && !owns("browser/main"));
+        assert!(while_serving(|| owns("browser/main") && !owns("main") && !owns("other/0")));
+    }
+
+    #[test]
+    fn undo_entries_saved_by_the_released_version_are_still_undone() {
+        let f = base();
+        let (_, linked) = linked_worktree(&f, "ridge-tree", "ridge");
+        let (lake, pond, camp) = (lost(&f, "lake"), lost(&f, "pond"), lost(&f, "camp"));
+        for (name, tip) in [("main/3/0", &camp), ("main/3/1", &lake), ("main/4/0", &lake), ("worktrees/ridge-tree/4/0", &pond), ("main/2/0", &camp), ("2/0", &camp)] {
+            f.git(&["update-ref", &format!("{UNDO}{name}"), tip]);
+        }
+        f.git(&["branch", "-q", "-D", "lake", "pond", "camp"]);
+        let folder = released();
+        let state = folder.0.join("state.json");
+        let text = fs::read_to_string(&state).unwrap();
+        fs::write(&state, text.replace(&"a".repeat(40), &lake).replace(&"b".repeat(40), &pond).replace(&"c".repeat(40), &camp)).unwrap();
+        let memory = crate::settings::reload(&folder.0);
+        let cedar = memory.repo(Path::new("/tmp/Cedar/.git")).unwrap();
+        let opened = |space: &str| State::from_stored(stored_for(cedar, space).unwrap());
+        let (main, ridge) = (opened(&space(&f.repo)), opened(&space(&linked)));
+        assert_eq!((main.next, main.named(), ridge.named()), (5, BTreeSet::from([3, 4]), BTreeSet::from([4])));
+        assert!(while_serving(|| stored_for(cedar, &space(&f.repo))).is_none());
+        assert!(while_serving(|| sweep(&f.repo, &BTreeSet::new())).unwrap().is_empty());
+        assert_eq!(private_refs(&f).len(), 6);
+        assert!(sweep(&f.repo, &main.named()).unwrap().is_empty());
+        assert!(sweep(&linked, &ridge.named()).unwrap().is_empty());
+        assert_eq!(
+            private_refs(&f),
+            [
+                format!("refs/fastkraken/undo/main/3/0 {camp}"),
+                format!("refs/fastkraken/undo/main/3/1 {lake}"),
+                format!("refs/fastkraken/undo/main/4/0 {lake}"),
+                format!("refs/fastkraken/undo/worktrees/ridge-tree/4/0 {pond}"),
+            ]
+        );
+        cleaned_up(&f);
+        replay(&f.repo, main.last(Way::Undo).unwrap(), Way::Undo).unwrap();
+        replay(&linked, ridge.last(Way::Undo).unwrap(), Way::Undo).unwrap();
+        assert_eq!((oid(&f, "lake"), oid(&f, "pond")), (lake, pond));
+        assert_eq!(f.git(&["config", "branch.lake.remote"]), b"origin\n");
+        let older = memory.repo(Path::new("/tmp/Ash/.git")).unwrap();
+        let older = State::from_stored(stored_for(older, MAIN_WORKTREE).unwrap());
+        assert_eq!((older.next, older.last(Way::Undo).unwrap().title.as_str()), (3, "Delete branch fern"));
     }
 
     #[test]

@@ -23,6 +23,19 @@ pub(crate) const NAME_LENGTH: usize = 60;
 pub(crate) const FETCH_MINUTES: u32 = 5;
 pub(crate) const MAX_FETCH_MINUTES: u32 = 60;
 pub(crate) const MIN_WINDOW: (f32, f32) = (860., 520.);
+const WINDOW: [&str; 11] = [
+    "window",
+    "session",
+    "last_repository",
+    "tab_names",
+    "overview",
+    "overview_sides",
+    "columns",
+    "graph_columns",
+    "zoom",
+    "sidebar_hidden",
+    "panel_hidden",
+];
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -284,12 +297,18 @@ pub(crate) struct RepoView {
     pub(crate) graph: Option<crate::graph_view::GraphView>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) journal: Option<crate::journal::Stored>,
-    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(deserialize_with = "storage::lenient_map")]
     pub(crate) journals: std::collections::BTreeMap<String, crate::journal::Stored>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) update_submodules: Option<bool>,
     #[serde(deserialize_with = "storage::lenient")]
     pub(crate) offer_initialise: Option<bool>,
+}
+
+impl RepoView {
+    fn is_blank(&self) -> bool {
+        *self == Self { directory: self.directory.clone(), ..Self::default() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -388,17 +407,7 @@ impl Memory {
             },
         };
         change(&mut view);
-        if !view.closed.is_empty()
-            || !view.folded.is_empty()
-            || view.pull.is_some()
-            || view.merge.is_some()
-            || view.push_after.is_some()
-            || view.graph.is_some()
-            || view.journal.is_some()
-            || !view.journals.is_empty()
-            || view.update_submodules.is_some()
-            || view.offer_initialise.is_some()
-        {
+        if !view.is_blank() {
             self.repositories.push(view);
         }
         let excess = self.repositories.len().saturating_sub(REPOSITORIES);
@@ -549,6 +558,18 @@ struct Written {
 }
 
 static WRITTEN: Mutex<Written> = Mutex::new(Written { generation: 0, base: None });
+
+pub(crate) fn serving() -> bool {
+    #[cfg(test)]
+    if tests::SERVING.get() {
+        return true;
+    }
+    #[cfg(feature = "remote")]
+    if crate::serve::active() {
+        return true;
+    }
+    false
+}
 
 pub(crate) fn load(dir: Option<PathBuf>, cx: &mut App) {
     let (settings, memory, notice) = match &dir {
@@ -756,11 +777,16 @@ fn merged<T: Serialize>(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .map(object)
         .unwrap_or_default();
+    let serving = serving();
     for (key, value) in ours {
+        if serving && WINDOW.contains(&key.as_str()) {
+            continue;
+        }
         let before = base.as_ref().and_then(|base| base.get(&key));
         let value = match (key.as_str(), file.get(&key)) {
             (_, None) => value,
             ("repositories", Some(theirs)) => repositories(&value, before, theirs),
+            ("recents", Some(theirs)) => recents(&value, before, theirs),
             ("collections", Some(theirs)) => crate::collections::merged(&value, before, theirs),
             ("fetched", Some(theirs)) => crate::overview::fetch::merged(&value, theirs),
             ("reading", Some(theirs)) => crate::reader::progress::merged(&value, theirs),
@@ -779,21 +805,86 @@ fn repositories(ours: &Value, before: Option<&Value>, theirs: &Value) -> Value {
     };
     let before = before.and_then(Value::as_array).cloned().unwrap_or_default();
     let key = |entry: &Value| entry.get("directory").cloned();
+    let of = |list: &[Value], entry: &Value| list.iter().find(|other| key(other) == key(entry)).cloned();
     let mut merged = theirs.clone();
     for old in &before {
-        if !ours.iter().any(|entry| key(entry) == key(old)) {
-            merged.retain(|entry| key(entry) != key(old));
+        if of(ours, old).is_none() {
+            merged.retain_mut(|entry| {
+                if key(entry) != key(old) {
+                    return true;
+                }
+                *entry = repository(&blank(old), old, entry);
+                RepoView::deserialize(&*entry).is_ok_and(|view| !view.is_blank())
+            });
         }
     }
     for entry in ours {
         if !before.contains(entry) {
+            let other = of(&merged, entry).filter(|other| RepoView::deserialize(other).is_ok());
             merged.retain(|other| key(other) != key(entry));
-            merged.push(entry.clone());
+            merged.push(match other {
+                Some(other) => repository(entry, &of(&before, entry).unwrap_or_else(|| blank(entry)), &other),
+                None => own_journals(entry),
+            });
         }
     }
     let excess = merged.len().saturating_sub(REPOSITORIES);
     merged.drain(..excess);
     Value::Array(merged)
+}
+
+fn blank(entry: &Value) -> Value {
+    let mut blank = serde_json::to_value(RepoView::default()).unwrap_or_default();
+    blank["directory"] = entry["directory"].clone();
+    blank
+}
+
+fn repository(ours: &Value, before: &Value, theirs: &Value) -> Value {
+    let mut merged = changed(ours, before, theirs);
+    merged["journals"] = changed(&ours["journals"], &before["journals"], &theirs["journals"]);
+    merged
+}
+
+fn changed(ours: &Value, before: &Value, theirs: &Value) -> Value {
+    let fields = |value: &Value| value.as_object().cloned().unwrap_or_default();
+    let (ours, before, mut merged) = (fields(ours), fields(before), fields(theirs));
+    merged.retain(|key, _| ours.contains_key(key) || !before.contains_key(key));
+    for (key, value) in ours {
+        if before.get(&key) != Some(&value) {
+            merged.insert(key, value);
+        }
+    }
+    Value::Object(merged)
+}
+
+fn own_journals(entry: &Value) -> Value {
+    let mut entry = entry.clone();
+    if let Some(journals) = entry.get_mut("journals").and_then(Value::as_object_mut) {
+        journals.retain(|space, _| crate::journal::owns(space));
+    }
+    if !crate::journal::owns(crate::journal::MAIN_WORKTREE) {
+        entry["journal"] = Value::Null;
+    }
+    entry
+}
+
+fn recents(ours: &Value, before: Option<&Value>, theirs: &Value) -> Value {
+    if !theirs.is_array() {
+        return ours.clone();
+    }
+    let listed = |value: &Value| storage::lenient_list::<_, Recent>(value.clone()).unwrap_or_default();
+    let (mut merged, before, theirs) = (listed(ours), before.map(listed).unwrap_or_default(), listed(theirs));
+    merged.retain(|recent| !before.contains(recent) || theirs.iter().any(|other| other.path == recent.path));
+    for other in theirs {
+        if before.contains(&other) || merged.iter().any(|recent| recent.path == other.path && recent.opened >= other.opened) {
+            continue;
+        }
+        merged.retain(|recent| recent.path != other.path);
+        let at = merged.iter().position(|recent| recent.opened < other.opened).unwrap_or(merged.len());
+        merged.insert(at, other);
+    }
+    merged.truncate(RECENTS);
+    serde_json::to_value(merged).unwrap_or_default()
 }
 
 pub(crate) fn flush(cx: &mut App) {
@@ -804,10 +895,21 @@ pub(crate) fn flush(cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{repository::tests::Fixture, storage::tests::Folder};
-    use std::fs;
+    use std::{cell::Cell, fs};
+
+    thread_local! {
+        pub(super) static SERVING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn while_serving<R>(run: impl FnOnce() -> R) -> R {
+        SERVING.set(true);
+        let result = run();
+        SERVING.set(false);
+        result
+    }
 
     fn sample_memory() -> Memory {
         let mut memory = Memory {
@@ -1267,6 +1369,259 @@ mod tests {
         let raw: Value =
             serde_json::from_slice(&fs::read(folder.0.join(SETTINGS)).unwrap()).unwrap();
         assert_eq!(raw["theme"], "ink");
+    }
+
+    pub(crate) fn released() -> Folder {
+        let folder = Folder::new();
+        fs::write(folder.0.join(SETTINGS), include_str!("../tests/released/settings.json")).unwrap();
+        fs::write(folder.0.join(MEMORY), include_str!("../tests/released/state.json")).unwrap();
+        folder
+    }
+
+    fn saved(folder: &Folder) -> [Value; 2] {
+        [SETTINGS, MEMORY].map(|name| serde_json::from_slice(&fs::read(folder.0.join(name)).unwrap()).unwrap())
+    }
+
+    fn journal(id: u64) -> crate::journal::Stored {
+        let entry = crate::journal::Entry { id, title: "Commit".into(), changes: Vec::new(), at: 5, head: None, was: None };
+        crate::journal::Stored { undo: vec![entry], redo: Vec::new(), next: id + 1 }
+    }
+
+    fn listed(recents: &[Recent]) -> Vec<(&str, i64)> {
+        recents.iter().map(|recent| (recent.name.as_str(), recent.opened)).collect()
+    }
+
+    #[test]
+    fn files_of_the_released_version_load_and_are_saved_as_they_were() {
+        let folder = released();
+        let held = saved(&folder);
+        let (settings, memory, notice) = read(&folder.0);
+        assert_eq!((settings.zoom, settings.sidebar_hidden, settings.wrap_lines, notice), (Some(130), true, true, None));
+        assert_eq!((&memory.window, &memory.session), (&sample_memory().window, &sample_memory().session));
+        assert_eq!((&memory.recents, &memory.collections), (&sample_memory().recents, &sample_memory().collections));
+        let cedar = memory.repo(Path::new("/tmp/Cedar/.git")).unwrap();
+        assert_eq!(cedar.journals.keys().collect::<Vec<_>>(), ["main", "worktrees/ridge-tree"]);
+        assert_eq!((cedar.journals["main"].undo.len(), cedar.journals["main"].redo.len(), cedar.journals["main"].next), (1, 1, 5));
+        assert_eq!(memory.repo(Path::new("/tmp/Ash/.git")).unwrap().journal.as_ref().map(|journal| journal.next), Some(3));
+        let base = (settings, memory);
+        write_files(&folder.0, &base.0, &base.1, Some(&base)).unwrap();
+        assert_eq!(saved(&folder), held);
+        while_serving(|| write_files(&folder.0, &base.0, &base.1, Some(&base))).unwrap();
+        assert_eq!(saved(&folder), held);
+        let mut ours = base.clone();
+        ours.1.change_repo(Path::new("/tmp/Cedar/.git"), |view| {
+            view.journals.insert("main".into(), journal(6));
+        });
+        write_files(&folder.0, &ours.0, &ours.1, Some(&base)).unwrap();
+        let [_, state] = saved(&folder);
+        assert_eq!(state["repositories"], serde_json::to_value(&ours.1.repositories).unwrap());
+        assert_eq!(read(&folder.0).1, ours.1);
+    }
+
+    #[test]
+    fn what_describes_the_window_is_read_but_never_saved_while_serving() {
+        let folder = released();
+        let held = saved(&folder);
+        let (settings, memory, _) = read(&folder.0);
+        let base = (settings, memory);
+        let mut ours = base.clone();
+        ours.0.zoom = Some(80);
+        ours.0.sidebar_hidden = false;
+        ours.0.panel_hidden = true;
+        ours.0.graph_columns.author = 190.;
+        ours.0.wrap_lines = false;
+        ours.1.window = None;
+        ours.1.set_session(&[PathBuf::from("/tmp/Elm")], Some(Path::new("/tmp/Elm")));
+        ours.1.set_tab_names(&[]);
+        ours.1.overview = None;
+        ours.1.overview_sides = None;
+        ours.1.columns = None;
+        ours.1.set_name(Path::new("/tmp/Oak"), Some("Oak"));
+        let wanted = [serde_json::to_value(&ours.0).unwrap(), serde_json::to_value(&ours.1).unwrap()];
+        while_serving(|| write_files(&folder.0, &ours.0, &ours.1, Some(&base))).unwrap();
+        let served = saved(&folder);
+        for key in WINDOW {
+            let at = usize::from(held[0].get(key).is_none());
+            assert_ne!(wanted[at][key], held[at][key], "{key}");
+            assert_eq!(served[at][key], held[at][key], "{key}");
+        }
+        assert_eq!((&served[0]["wrap_lines"], &served[1]["names"]), (&wanted[0]["wrap_lines"], &wanted[1]["names"]));
+        write_files(&folder.0, &ours.0, &ours.1, Some(&base)).unwrap();
+        assert_eq!(saved(&folder), wanted);
+
+        let empty = Folder::new();
+        while_serving(|| write_files(&empty.0, &ours.0, &ours.1, None)).unwrap();
+        assert!(saved(&empty).iter().all(|file| WINDOW.iter().all(|key| file.get(key).is_none())));
+        let (settings, memory, notice) = read(&empty.0);
+        assert_eq!((settings.zoom, memory.session.len(), memory.window, notice), (None, 0, None, None));
+    }
+
+    #[test]
+    fn the_window_and_the_browser_both_keep_what_they_changed() {
+        for window_first in [true, false] {
+            let folder = released();
+            let (settings, memory, _) = read(&folder.0);
+            let base = (settings, memory);
+            let cedar = Path::new("/tmp/Cedar/.git");
+            let mut window = base.clone();
+            window.0.diff_mode = DiffMode::Split;
+            window.0.zoom = Some(90);
+            window.1.set_name(Path::new("/tmp/Cedar"), Some("Cedar (main)"));
+            window.1.add_recent(Path::new("/tmp/Elm"), 1_795_000_400);
+            window.1.change_repo(cedar, |view| {
+                view.closed.clear();
+                view.journals.insert("main".into(), journal(5));
+            });
+            let mut browser = base.clone();
+            browser.0.colour_code = false;
+            browser.0.zoom = Some(200);
+            browser.1.set_favourite(Path::new("/tmp/Elm"), true);
+            browser.1.add_recent(Path::new("/tmp/Ash"), 1_795_000_500);
+            browser.1.reading.push(place_read("/tmp/Elm", 1_795_000_600));
+            browser.1.change_repo(cedar, |view| {
+                view.folded = vec!["origin".into()];
+                view.journals.insert("browser/main".into(), journal(0));
+            });
+            let of_window = |folder: &Path| write_files(folder, &window.0, &window.1, Some(&base)).unwrap();
+            let of_browser = |folder: &Path| while_serving(|| write_files(folder, &browser.0, &browser.1, Some(&base))).unwrap();
+            if window_first {
+                of_window(&folder.0);
+                of_browser(&folder.0);
+            } else {
+                of_browser(&folder.0);
+                of_window(&folder.0);
+            }
+            let (settings, memory, notice) = read(&folder.0);
+            assert_eq!((settings.diff_mode, settings.colour_code, settings.zoom, notice), (DiffMode::Split, false, Some(90), None));
+            assert_eq!(memory.name_of(Path::new("/tmp/Cedar")), Some("Cedar (main)"));
+            assert!(memory.is_favourite(Path::new("/tmp/Elm")));
+            assert_eq!(memory.reading.len(), 2);
+            assert_eq!(
+                listed(&memory.recents),
+                [("Ash", 1_795_000_500), ("Elm", 1_795_000_400), ("Cedar", 1_795_000_100), ("Oak", 1_795_000_000)]
+            );
+            let view = memory.repo(cedar).unwrap();
+            assert_eq!((view.closed.len(), view.folded.as_slice()), (0, &["origin".to_owned()][..]));
+            assert_eq!(view.journals.keys().collect::<Vec<_>>(), ["browser/main", "main", "worktrees/ridge-tree"]);
+            assert_eq!((&view.journals["main"], &view.journals["browser/main"]), (&journal(5), &journal(0)));
+        }
+    }
+
+    #[test]
+    fn neither_side_brings_back_or_drops_undo_entries_of_the_other() {
+        let folder = Folder::new();
+        let cedar = Path::new("/r/Cedar/.git");
+        let undo = |memory: &mut Memory, space: &str, stored: Option<crate::journal::Stored>| {
+            memory.change_repo(cedar, |view| {
+                match stored {
+                    Some(stored) => view.journals.insert(space.to_owned(), stored),
+                    None => view.journals.remove(space),
+                };
+            })
+        };
+        let kept = || reload(&folder.0).repo(cedar).map(|view| view.journals.clone()).unwrap_or_default();
+        let settings = Settings::default();
+        let mut start = Memory::default();
+        undo(&mut start, "main", Some(journal(1)));
+        undo(&mut start, "browser/main", Some(journal(2)));
+        write_files(&folder.0, &settings, &start, None).unwrap();
+        let start = (settings.clone(), reload(&folder.0));
+
+        let mut browser = start.clone();
+        undo(&mut browser.1, "browser/main", None);
+        while_serving(|| write_files(&folder.0, &settings, &browser.1, Some(&start))).unwrap();
+        assert_eq!(kept().into_keys().collect::<Vec<_>>(), ["main"]);
+        let mut window = start.clone();
+        undo(&mut window.1, "main", Some(journal(3)));
+        write_files(&folder.0, &settings, &window.1, Some(&start)).unwrap();
+        assert_eq!(kept(), [("main".to_owned(), journal(3))].into());
+
+        let emptied = window.clone();
+        undo(&mut window.1, "main", None);
+        write_files(&folder.0, &settings, &window.1, Some(&emptied)).unwrap();
+        assert!(kept().is_empty());
+        let emptied = browser.clone();
+        browser.1.change_repo(cedar, |view| {
+            view.journal = Some(journal(7));
+            view.journals.insert("browser/main".into(), journal(4));
+        });
+        fs::remove_file(folder.0.join(MEMORY)).unwrap();
+        write_files(&folder.0, &settings, &Memory::default(), None).unwrap();
+        while_serving(|| write_files(&folder.0, &settings, &browser.1, Some(&emptied))).unwrap();
+        assert_eq!(kept(), [("browser/main".to_owned(), journal(4))].into());
+        assert_eq!(reload(&folder.0).repo(cedar).unwrap().journal, None);
+
+        let mut cleared = window.clone();
+        cleared.1.repositories.clear();
+        write_files(&folder.0, &settings, &cleared.1, Some(&start)).unwrap();
+        assert!(kept().is_empty());
+        let mut held = Memory::default();
+        held.change_repo(cedar, |view| view.folded = vec!["origin".into()]);
+        let held = (settings.clone(), held);
+        write_files(&folder.0, &settings, &held.1, None).unwrap();
+        while_serving(|| write_files(&folder.0, &settings, &browser.1, Some(&emptied))).unwrap();
+        write_files(&folder.0, &settings, &Memory::default(), Some(&held)).unwrap();
+        let memory = reload(&folder.0);
+        let view = memory.repo(cedar).unwrap();
+        assert!(view.folded.is_empty());
+        assert_eq!(view.journals, [("browser/main".to_owned(), journal(4))].into());
+    }
+
+    #[test]
+    fn a_damaged_journal_costs_only_itself() {
+        let folder = Folder::new();
+        let held = serde_json::json!({"repositories": [{"directory": [47, 114], "folded": [], "journals": {
+            "browser/main": {"undo": [{"id": "x"}], "redo": [], "next": 1}, "main": journal(3),
+        }}]});
+        fs::write(folder.0.join(MEMORY), held.to_string()).unwrap();
+        assert_eq!(reload(&folder.0).repositories[0].journals, [("main".to_owned(), journal(3))].into());
+        fs::write(folder.0.join(MEMORY), r#"{"repositories": [{"directory": [47, 114], "folded": ["origin"], "journals": 7}]}"#).unwrap();
+        let memory = reload(&folder.0);
+        assert!(memory.repositories[0].journals.is_empty() && memory.repositories[0].folded == ["origin"]);
+    }
+
+    #[test]
+    fn recent_repositories_are_merged_with_those_of_another_instance() {
+        let folder = Folder::new();
+        let save = |ours: &Memory, base: &Memory| {
+            write_files(&folder.0, &Settings::default(), ours, Some(&(Settings::default(), base.clone()))).unwrap()
+        };
+        let mut start = Memory::default();
+        for (name, opened) in [("/r/Oak", 10), ("/r/Cedar", 20), ("/r/Elm", 30)] {
+            start.add_recent(Path::new(name), opened);
+        }
+        save(&start, &Memory::default());
+        let (mut one, mut two) = (start.clone(), start.clone());
+        one.add_recent(Path::new("/r/Ash"), 50);
+        one.add_recent(Path::new("/r/Oak"), 60);
+        one.remove_recent(Path::new("/r/Elm"));
+        two.add_recent(Path::new("/r/Oak"), 40);
+        two.add_recent(Path::new("/r/Fir"), 55);
+        two.remove_recent(Path::new("/r/Cedar"));
+        save(&one, &start);
+        save(&two, &start);
+        assert_eq!(listed(&reload(&folder.0).recents), [("Oak", 60), ("Fir", 55), ("Ash", 50)]);
+
+        let (held, mut cleared) = (reload(&folder.0), reload(&folder.0));
+        cleared.clear_recents();
+        let mut opened = held.clone();
+        opened.add_recent(Path::new("/r/Yew"), 70);
+        opened.add_recent(Path::new("/r/Ash"), 80);
+        save(&opened, &held);
+        save(&cleared, &held);
+        assert_eq!(listed(&reload(&folder.0).recents), [("Ash", 80), ("Yew", 70)]);
+
+        let base = reload(&folder.0);
+        let (mut one, mut two) = (base.clone(), base.clone());
+        for n in 0..RECENTS as i64 {
+            one.add_recent(Path::new(&format!("/one/{n}")), 100 + 2 * n);
+            two.add_recent(Path::new(&format!("/two/{n}")), 101 + 2 * n);
+        }
+        save(&one, &base);
+        save(&two, &base);
+        let recents = reload(&folder.0).recents;
+        assert_eq!((recents.len(), recents[0].opened, recents[1].opened), (RECENTS, 159, 158));
+        assert!(recents.is_sorted_by(|a, b| a.opened >= b.opened));
     }
 
     #[test]
