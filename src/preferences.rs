@@ -102,6 +102,7 @@ pub(crate) struct State {
     pub(crate) filter: Entity<CommitInput>,
     scroll: UniformListScrollHandle,
     page_scroll: gpui::ScrollHandle,
+    list_scroll: gpui::ScrollHandle,
     saved: Option<Result<Vec<Entry>, String>>,
     saved_ticket: u64,
 }
@@ -120,6 +121,7 @@ impl State {
             filter,
             scroll: UniformListScrollHandle::new(),
             page_scroll: gpui::ScrollHandle::new(),
+            list_scroll: gpui::ScrollHandle::new(),
             saved: None,
             saved_ticket: 0,
         }
@@ -241,6 +243,7 @@ fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
     let was = state.section;
     state.section = section;
     if was == Section::Repository { state.agent.close(); }
+    state.list_scroll.scroll_to_item(row_of(section));
     if was == Section::Accounts && section != Section::Accounts {
         crate::publish::hide_account(tab);
     }
@@ -269,6 +272,11 @@ fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
         }
         _ => {}
     }
+}
+
+fn row_of(section: Section) -> usize {
+    let listed = sections(false);
+    listed.iter().position(|other| *other == section).map_or(listed.len() + 2, |at| at + 1)
 }
 
 fn read_saved(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -352,14 +360,17 @@ pub(crate) fn interval(minutes: u32) -> String {
 pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let state = &ui.preferences;
-    let mut nav = div()
-        .w(px(210.))
-        .flex_shrink_0()
+    let mut list = div()
+        .id("preferences-list")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&state.list_scroll)
         .flex()
         .flex_col()
         .gap_1()
-        .p_3()
-        .bg(rgb(palette().panel))
+        .px_3()
+        .pt_3()
         .child(div().px_2().pb_1().child(kit::label("PREFERENCES")));
     let row = |section: Section, cx: &Context<T>| {
         let chosen = state.section == section;
@@ -373,19 +384,26 @@ pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         kit::pressable(item.focusable().focus(if chosen { kit::ring } else { kit::ring_clear }), view::Action::Preferences(Action::Show(section)), cx)
     };
     for section in sections(false) {
-        nav = nav.child(row(section, cx));
+        list = list.child(row(section, cx));
     }
     if !ui.repo.is_empty() {
-        nav = nav
+        list = list
             .child(div().px_2().pt_3().pb_1().child(kit::label("THIS REPOSITORY")))
             .child(row(Section::Repository, cx));
     }
-    let nav = nav.child(kit::grow()).child(
-        kit::btn("preferences-exit", "Exit Preferences")
-            .wide()
-            .hint("esc")
-            .on(view::Action::Preferences(Action::Close), cx),
-    );
+    let exit = kit::btn("preferences-exit", "Exit Preferences")
+        .wide()
+        .hint("esc")
+        .on(view::Action::Preferences(Action::Close), cx);
+    let nav = div()
+        .w(px(210.))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .bg(rgb(palette().panel))
+        .child(list)
+        .child(kit::scrollbar("preferences-list-scrollbar", &state.list_scroll))
+        .child(div().p_3().child(exit));
     let content = match state.section {
         Section::Shortcuts => shortcuts(ui, cx),
         section => {
@@ -825,6 +843,13 @@ mod tests {
         );
         assert_eq!(sections(true).last(), Some(&Section::Repository));
         assert_eq!(sections(true).len(), 12);
+    }
+
+    #[test]
+    fn each_section_knows_its_row_in_the_list() {
+        assert_eq!(row_of(Section::General), 1);
+        assert_eq!(row_of(Section::Shortcuts), sections(false).len());
+        assert_eq!(row_of(Section::Repository), sections(false).len() + 2);
     }
 
     #[test]
