@@ -423,6 +423,21 @@ fn whole_gif(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+fn first_frame(mut webp: Vec<u8>) -> Vec<u8> {
+    let (mut at, mut found) = (12, false);
+    while let Some(length) = le32(&webp, at + 4) {
+        let length = length as usize;
+        if &webp[at..at + 4] == b"ANMF" {
+            if found && length >= 24 && webp.len() >= at + 24 {
+                webp[at..at + 4].copy_from_slice(b"SKIP");
+            }
+            found = true;
+        }
+        at += 8 + length.next_multiple_of(2);
+    }
+    webp
+}
+
 fn svg_root(text: &str) -> Option<&str> {
     let mut rest = text;
     loop {
@@ -771,6 +786,9 @@ pub(crate) fn decoded(image: &Image, renderer: &SvgRenderer) -> gpui::Result<Arc
             let frames = whole_gif(image.bytes()).ok_or_else(damaged)?;
             let played = image.to_image_data(renderer.clone())?;
             Ok((played.frame_count() == frames).then_some(played).ok_or_else(damaged)?)
+        }
+        ImageFormat::Webp => {
+            Image::from_bytes(ImageFormat::Webp, first_frame(image.bytes().to_vec())).to_image_data(renderer.clone())
         }
         _ => image.to_image_data(renderer.clone()),
     }
@@ -1132,6 +1150,32 @@ mod tests {
         assert!(!lzw_reads(2, usize::MAX, &[&packed(&codes)]));
         assert!(lzw_reads(2, 4000, &[&packed(&codes)]));
         assert!(!lzw_reads(2, usize::MAX, &[]));
+    }
+
+    const MOVING_WEBP: &[u8] = b"RIFF\x84\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x12\x00\x00\x00\x03\x00\x00\x03\x00\x00ANIM\x06\x00\x00\x00\x00\xff\x00\xff\x00\x00ANMF(\x00\x00\x00\x01\x00\x00\x01\x00\x00\x01\x00\x00\x01\x00\x002\x00\x00\x00VP8L\x0f\x00\x00\x00/\x01@\x00\x10\x07\x10\xfd\x8f\x02\x06\x22\xa2\xff\x01\x00ANMF(\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x03\x00\x002\x00\x00\x00VP8L\x0f\x00\x00\x00/\x03\xc0\x00\x00\x07\x10\xd1\xff\xfe\x07\x22\xa2\xff\x01\x00";
+
+    #[test]
+    fn a_moving_webp_is_read_as_its_first_frame_alone() {
+        let still = read_in_time(ImageFormat::Webp, MOVING_WEBP).unwrap();
+        assert_eq!((still.frame_count(), still.size(0)), (1, gpui::size(gpui::DevicePixels(4), gpui::DevicePixels(4))));
+        let red = [0, 0, 255, 128];
+        let expected: Vec<u8> = (0..16).flat_map(|at| if at / 4 >= 2 && at % 4 >= 2 { red } else { [0; 4] }).collect();
+        assert_eq!(still.as_bytes(0), Some(expected.as_slice()));
+
+        let mut long = MOVING_WEBP.to_vec();
+        for _ in 0..500 {
+            long.extend_from_slice(&MOVING_WEBP[92..]);
+        }
+        let size = long.len() as u32 - 8;
+        long[4..8].copy_from_slice(&size.to_le_bytes());
+        let drawn = first_frame(long.clone());
+        assert_eq!((drawn.len(), drawn.windows(4).filter(|name| name == b"ANMF").count()), (long.len(), 1));
+        assert_eq!(read_in_time(ImageFormat::Webp, &long).unwrap().as_bytes(0), Some(expected.as_slice()));
+        assert_eq!(first_frame(b"RIFF".to_vec()), b"RIFF");
+
+        let mut broken = MOVING_WEBP.to_vec();
+        broken[76] = b'?';
+        assert!(read_in_time(ImageFormat::Webp, &broken).is_none());
     }
 
     #[test]
