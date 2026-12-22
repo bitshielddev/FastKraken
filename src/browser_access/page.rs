@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ABOUT: &str = "Use FastKraken in Chrome, on this Mac or on another device. Your repositories stay on this Mac. The browser shows its own tabs, starting from the ones open on the Mac, and shares repositories and preferences.";
+const ABOUT: &str = "Use FastKraken in Chrome, on this Mac or on another device. Your repositories stay on this Mac. The browser shows its own tabs, starting from the ones open on the Mac, and shares repositories and preferences. Preferences changed on one side reach the other at its next start.";
 const FAILED: &str = "Browser access could not start";
 const ENDED: &str = "Browser access stopped";
 const NOBODY: &str = "No browser is connected.";
@@ -266,7 +266,7 @@ fn status(state: &State) -> Status {
         State::On { attended, .. } => {
             said("Browser access is on", if *attended { SOMEBODY } else { NOBODY }, &[("Stop", Action::Stop)])
         }
-        State::Stopping => said("Stopping…", "Finishing what the browser started.", &[]),
+        State::Stopping => said("Stopping…", "Ending what the browser is doing.", &[]),
         State::Failed(Failure::PortTaken { port, free }) => {
             let mut status = said("", "Another program, or another FastKraken, has it.", &[("Try again", Action::Start)]);
             status.title = format!("Port {port} is in use");
