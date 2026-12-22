@@ -6,6 +6,7 @@ const LONGEST_SIDE = 4096;
 const ZOOM_STEP = 1.15;
 const ZOOM_KEY = "fk-remote-zoom";
 const PINCH_LEAST = 1.1;
+const SMALL_PRINT = 1.5;
 const CARET_ROOM = 48;
 
 function clamp(number, least, most) {
@@ -114,6 +115,10 @@ export function createLens(page, resized) {
     measure,
     zoom,
     lay,
+    invite() {
+      if (!page.touch || localStorage.getItem(ZOOM_KEY) !== null || page.view.fit < SMALL_PRINT) return;
+      page.notices.hint("Pinch to make it larger");
+    },
     shown(x, y) {
       const { fit } = page.view;
       return { x: x / fit - offset.x / devicePixelRatio, y: y / fit - offset.y / devicePixelRatio };

@@ -166,6 +166,7 @@ async function post(kind, body) {
 }
 
 async function afterFirstFrame() {
+  lens.invite();
   if (options.get("shot") === "1") {
     const wait = Number(options.get("shot_after") ?? 0);
     if (wait > 0) await new Promise((done) => setTimeout(done, wait));
