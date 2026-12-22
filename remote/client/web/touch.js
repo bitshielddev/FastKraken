@@ -63,6 +63,7 @@ function listenToFingers(page, typing) {
   let nextId = Date.now();
   let lastTap = null;
   let gripping = false;
+  let dragging = 0;
 
   function touch(finger, phase, event) {
     page.input({ type: "touch", id: finger.id, phase, ...place(page, event) });
@@ -106,7 +107,14 @@ function listenToFingers(page, typing) {
     page.lens.grab(grip());
   }
 
+  function drag() {
+    cancelAnimationFrame(dragging);
+    dragging = 0;
+    page.lens.drag(grip());
+  }
+
   function letGo() {
+    if (dragging) drag();
     if (gripping) page.lens.drop();
     gripping = false;
   }
@@ -147,7 +155,7 @@ function listenToFingers(page, typing) {
     if (finger.paired) {
       finger.x = event.clientX;
       finger.y = event.clientY;
-      if (gripping) page.lens.drag(grip());
+      if (gripping && !dragging) dragging = requestAnimationFrame(drag);
       return;
     }
     if (finger.held) return;
@@ -163,8 +171,8 @@ function listenToFingers(page, typing) {
   stage.addEventListener("pointerup", (event) => {
     if (event.pointerType !== "touch") return;
     event.preventDefault();
+    if (fingers.get(event.pointerId)?.paired) letGo();
     const finger = forget(event.pointerId);
-    if (finger?.paired) letGo();
     if (!finger || finger.held || finger.paired) return;
     if (!finger.moved) {
       typing.tapped(place(page, finger.start));
@@ -175,9 +183,9 @@ function listenToFingers(page, typing) {
 
   stage.addEventListener("pointercancel", (event) => {
     if (event.pointerType !== "touch") return;
+    if (fingers.get(event.pointerId)?.paired) letGo();
     const finger = forget(event.pointerId);
-    if (finger?.paired) letGo();
-    else if (finger && !finger.held) touch(finger, "cancelled", event);
+    if (finger && !finger.held && !finger.paired) touch(finger, "cancelled", event);
   });
 
   page.observers.add((kind) => {
