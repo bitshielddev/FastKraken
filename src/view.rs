@@ -1784,7 +1784,7 @@ fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
     .child(held(crate::sync::toolbar(app, cx)))
     .child(kit::grow())
     .child(held(crate::stash::toolbar(app, cx)))
-    .child(held(crate::search::toolbar(app, cx)))
+    .child(held(crate::search::toolbar(app, cx)).when(ui.search.open(), |d| d.flex_shrink(1.).min_w_0()))
 }
 
 
@@ -3369,7 +3369,7 @@ pub fn render<T: Desk>(
     let open = !ui.repo.is_empty();
     let bar = toolbar(app, cx);
     #[cfg(feature = "remote")]
-    let bar = crate::browser_access::toolbar(bar, window, cx);
+    let bar = crate::browser_access::toolbar(bar, cx);
     let root = div()
         .id("desk")
         .track_focus(&ui.focus)

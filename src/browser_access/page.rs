@@ -28,7 +28,6 @@ const NOBODY: &str = "No browser is connected.";
 const SOMEBODY: &str = "A browser is connected.";
 const TUNNEL: &str = "ssh -N -o ServerAliveInterval=15 -o ExitOnForwardFailure=yes";
 const ANY_MAC: &str = "you@your-mac.local";
-const ROOM: f32 = 1000.;
 pub(crate) const DOUBLE_PRESS: Duration = Duration::from_millis(600);
 const SQUARE: f32 = 4.;
 const BORDER: usize = 4;
@@ -452,22 +451,19 @@ pub(crate) fn sign(cx: &App) -> Option<bool> {
     }
 }
 
-pub(crate) fn toolbar<T: Desk>(bar: Div, window: &Window, cx: &Context<T>) -> Div {
+pub(crate) fn toolbar<T: Desk>(bar: Div, cx: &Context<T>) -> Div {
     let Some(attended) = sign(cx) else { return bar };
-    let narrow = unzoomed(window.viewport_size().width) < ROOM;
-    let bare = narrow || settings::peek(cx, |settings| settings.toolbar == crate::appearance::Toolbar::Icons);
     let (told, label) = if attended {
         (SOMEBODY, "Browser access is on, a browser is connected")
     } else {
         (NOBODY, "Browser access is on, no browser connected")
     };
-    let button = kit::btn("browser-access", "Browser")
+    let button = kit::btn("browser-access", "")
         .icon("globe")
         .lit(attended)
         .tip(format!("Browser access is on. {told}"))
-        .bare(bare)
         .on(view::Action::Preferences(preferences::Action::Open(Some(Section::Browser))), cx)
-        .when(narrow, |button| button.px(px(5.)))
+        .px(px(5.))
         .role(Role::Button)
         .aria_label(label);
     let place = view::held(button).h_full().flex().items_center().pr(px(10.));

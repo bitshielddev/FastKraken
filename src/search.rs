@@ -298,7 +298,7 @@ pub fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             .flex()
             .items_center()
             .gap_1()
-            .child(div().w(px(138.)).child(ui.search.input.clone()))
+            .child(div().w(px(138.)).min_w(px(80.)).child(ui.search.input.clone()))
             .when(stepping, |d| {
                 d.child(
                     div()
