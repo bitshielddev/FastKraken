@@ -2337,6 +2337,7 @@ fn main() {
         diagnostics::folder_for(storage::override_directory().as_deref(), home.as_deref())
     }));
     application.run(move |cx: &mut App| {
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::OnTyping);
         view::bindings(cx);
         settings::load(state_dir, cx);
         environment::use_login_shell(settings::settings(cx).login_path, cx);
