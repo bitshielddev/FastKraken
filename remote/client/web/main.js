@@ -2,15 +2,10 @@ import load, { host_proof, page_proof, start } from "./pkg/fk_remote_client.js";
 import { createNotices } from "./notices.js";
 import { createStats } from "./stats.js";
 import { listenToKeyboard, listenToPointer } from "./input.js";
+import { createLens } from "./lens.js";
 import { listenToTouch } from "./touch.js";
 
 const TOKEN_KEY = "fk-remote-token";
-const ZOOM_KEY = "fk-remote-zoom";
-const LEAST_WIDTH = 860;
-const LEAST_HEIGHT = 520;
-const LEAST_FIT = 1 / 1.6;
-const MOST_FIT = 2.5;
-const ZOOM_STEP = 1.15;
 const RETRY_DELAYS = [500, 1000, 2000, 4000, 5000];
 const REBUILDS_PER_MINUTE = 3;
 const LONGEST_SILENCE = 4000;
@@ -33,13 +28,13 @@ const page = {
   notices,
   mac: /mac/i.test(agent),
   touch: matchMedia("(pointer: coarse)").matches || options.get("touch") === "1",
-  view: { width: 0, height: 0, scale: 1, fit: 1, cssWidth: 0, cssHeight: 0, deviceWidth: 0, deviceHeight: 0 },
+  view: { width: 0, height: 0, scale: 1, fit: 1 },
   observers: new Set(),
   get canvas() {
     return canvas;
   },
   input,
-  zoom,
+  tell,
   shot,
   post,
   cursor: "default",
@@ -62,7 +57,12 @@ let shots = [];
 let framesDrawn = 0;
 let rebuilds = [];
 let rebuilding = false;
-let zoomSteps = page.touch ? Number.parseInt(localStorage.getItem(ZOOM_KEY) ?? "0", 10) || 0 : 0;
+const lens = createLens(page, () => {
+  client?.resize(page.view.deviceWidth, page.view.deviceHeight);
+  if (greeted) tellSize();
+  tell("view", page.view);
+});
+page.lens = lens;
 
 function send(message) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
@@ -77,43 +77,6 @@ function input(message) {
   if (!send({ type, seq, ...rest })) return;
   stats.sent(seq);
   unanswered ||= performance.now();
-}
-
-function fitFor(steps, least) {
-  return Math.min(Math.max(least * ZOOM_STEP ** steps, LEAST_FIT), Math.max(MOST_FIT, least));
-}
-
-function deviceLength(length, exact) {
-  const expected = length * devicePixelRatio;
-  return Math.abs(exact - expected) < 2 ? exact : Math.round(expected);
-}
-
-function measure(entry) {
-  const box = stage.getBoundingClientRect();
-  if (box.width < 1 || box.height < 1) return;
-  const ratio = devicePixelRatio;
-  const exact = entry?.devicePixelContentBoxSize?.[0];
-  const deviceWidth = deviceLength(box.width, exact?.inlineSize);
-  const deviceHeight = deviceLength(box.height, exact?.blockSize);
-  const least = Math.max(1, LEAST_WIDTH / box.width, LEAST_HEIGHT / box.height);
-  const fit = fitFor(zoomSteps, least);
-  const scale = ratio / fit;
-  const old = page.view;
-  page.view = {
-    width: deviceWidth / scale,
-    height: deviceHeight / scale,
-    scale,
-    fit,
-    least,
-    cssWidth: box.width,
-    cssHeight: box.height,
-    deviceWidth,
-    deviceHeight,
-  };
-  if (old.scale === scale && old.deviceWidth === deviceWidth && old.deviceHeight === deviceHeight) return;
-  client?.resize(deviceWidth, deviceHeight);
-  if (greeted) tellSize();
-  tell("view", page.view);
 }
 
 function size() {
@@ -139,24 +102,11 @@ function watchScale() {
   same.addEventListener(
     "change",
     () => {
-      measure();
+      lens.measure();
       watchScale();
     },
     { once: true },
   );
-}
-
-function zoom(change) {
-  const { least, fit } = page.view;
-  if (change !== 0 && Math.abs(fitFor(zoomSteps + change, least) - fit) > 1e-6) {
-    zoomSteps += change;
-    localStorage.setItem(ZOOM_KEY, String(zoomSteps));
-    measure({ devicePixelContentBoxSize: [{ inlineSize: page.view.deviceWidth, blockSize: page.view.deviceHeight }] });
-  }
-  return {
-    smaller: Math.abs(fitFor(zoomSteps + 1, least) - page.view.fit) > 1e-6,
-    larger: Math.abs(fitFor(zoomSteps - 1, least) - page.view.fit) > 1e-6,
-  };
 }
 
 function tell(kind, detail) {
@@ -417,6 +367,7 @@ async function begin() {
   });
   const started = await start(canvas, options.get("backend") ?? "auto");
   started.resize(page.view.deviceWidth, page.view.deviceHeight);
+  lens.lay();
   client = started;
   stats.backend = client.backend();
   stats.stale = 0;
@@ -456,10 +407,10 @@ function check() {
 async function main() {
   document.body.classList.toggle("touch", page.touch);
   document.getElementById("bar").hidden = !page.touch;
-  measure();
+  lens.measure();
   await load();
   await begin();
-  const observer = new ResizeObserver((entries) => measure(entries.at(-1)));
+  const observer = new ResizeObserver((entries) => lens.measure(entries.at(-1).devicePixelContentBoxSize?.[0]));
   try {
     observer.observe(stage, { box: "device-pixel-content-box" });
   } catch {

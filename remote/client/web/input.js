@@ -64,7 +64,7 @@ function isForBrowser(event, mac) {
 }
 
 export function place(page, event) {
-  const box = page.stage.getBoundingClientRect();
+  const box = page.canvas.getBoundingClientRect();
   return { x: (event.clientX - box.left) * page.view.fit, y: (event.clientY - box.top) * page.view.fit };
 }
 

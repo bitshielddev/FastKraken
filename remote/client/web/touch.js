@@ -61,6 +61,7 @@ function listenToFingers(page, typing) {
   const fingers = new Map();
   let nextId = Date.now();
   let lastTap = null;
+  let gripping = false;
 
   function touch(finger, phase, event) {
     page.input({ type: "touch", id: finger.id, phase, ...place(page, event) });
@@ -81,6 +82,34 @@ function listenToFingers(page, typing) {
     return near ? { clientX, clientY } : start;
   }
 
+  function grip() {
+    const [first, second] = fingers.values();
+    const box = stage.getBoundingClientRect();
+    return {
+      x: ((first.x + second.x) / 2 - box.left) * devicePixelRatio,
+      y: ((first.y + second.y) / 2 - box.top) * devicePixelRatio,
+      span: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)),
+    };
+  }
+
+  function join(event) {
+    letGo();
+    for (const finger of fingers.values()) {
+      clearTimeout(finger.timer);
+      if (!finger.held && !finger.paired) touch(finger, "cancelled", { clientX: finger.x, clientY: finger.y });
+      finger.paired = true;
+    }
+    fingers.set(event.pointerId, { x: event.clientX, y: event.clientY, paired: true });
+    if (fingers.size !== 2) return;
+    gripping = true;
+    page.lens.grab(grip());
+  }
+
+  function letGo() {
+    if (gripping) page.lens.drop();
+    gripping = false;
+  }
+
   function hold(finger) {
     finger.held = true;
     touch(finger, "cancelled", finger.start);
@@ -93,14 +122,17 @@ function listenToFingers(page, typing) {
   stage.addEventListener("pointerdown", (event) => {
     if (event.pointerType !== "touch") return;
     event.preventDefault();
+    capture(stage, event);
+    if (fingers.size > 0) {
+      join(event);
+      return;
+    }
     typing.touched();
     const start = startOf(event);
     const finger = { id: nextId, start, x: event.clientX, y: event.clientY, moved: false, held: false, timer: 0 };
     lastTap = null;
     nextId += 1;
-    capture(stage, event);
-    for (const other of fingers.values()) clearTimeout(other.timer);
-    if (fingers.size === 0) finger.timer = setTimeout(hold, HOLD_TIME, finger);
+    finger.timer = setTimeout(hold, HOLD_TIME, finger);
     fingers.set(event.pointerId, finger);
     touch(finger, "started", start);
   });
@@ -109,7 +141,14 @@ function listenToFingers(page, typing) {
     if (event.pointerType !== "touch") return;
     event.preventDefault();
     const finger = fingers.get(event.pointerId);
-    if (!finger || finger.held) return;
+    if (!finger) return;
+    if (finger.paired) {
+      finger.x = event.clientX;
+      finger.y = event.clientY;
+      if (gripping) page.lens.drag(grip());
+      return;
+    }
+    if (finger.held) return;
     if (!finger.moved) {
       const distance = Math.hypot(event.clientX - finger.x, event.clientY - finger.y);
       if (distance <= HOLD_DISTANCE) return;
@@ -123,7 +162,8 @@ function listenToFingers(page, typing) {
     if (event.pointerType !== "touch") return;
     event.preventDefault();
     const finger = forget(event.pointerId);
-    if (!finger || finger.held) return;
+    if (finger?.paired) letGo();
+    if (!finger || finger.held || finger.paired) return;
     if (!finger.moved) {
       typing.tapped(place(page, finger.start));
       lastTap = { time: event.timeStamp, start: finger.start };
@@ -134,11 +174,13 @@ function listenToFingers(page, typing) {
   stage.addEventListener("pointercancel", (event) => {
     if (event.pointerType !== "touch") return;
     const finger = forget(event.pointerId);
-    if (finger && !finger.held) touch(finger, "cancelled", event);
+    if (finger?.paired) letGo();
+    else if (finger && !finger.held) touch(finger, "cancelled", event);
   });
 
   page.observers.add((kind) => {
     if (kind !== "closed") return;
+    letGo();
     for (const pointerId of [...fingers.keys()]) forget(pointerId);
   });
 }
@@ -179,14 +221,22 @@ function createTyping(page) {
     return Boolean(viewport) && window.innerHeight - viewport.height * viewport.scale > KEYBOARD_HEIGHT;
   }
 
-  function follow() {
+  function settle() {
     if (!caret) return;
-    const { fit, cssWidth, cssHeight } = page.view;
-    const top = Math.min(Math.max(caret.y / fit - CARET_MARGIN, 0), cssHeight - 1);
-    const bottom = Math.min((caret.y + caret.height) / fit + CARET_MARGIN, cssHeight);
-    area.style.left = `${Math.min(Math.max(caret.x / fit, 0), cssWidth - 1)}px`;
+    const { cssWidth, cssHeight } = page.view;
+    const start = page.lens.shown(caret.x, caret.y);
+    const end = page.lens.shown(caret.x, caret.y + caret.height);
+    const top = Math.min(Math.max(start.y - CARET_MARGIN, 0), cssHeight - 1);
+    const bottom = Math.min(end.y + CARET_MARGIN, cssHeight);
+    area.style.left = `${Math.min(Math.max(start.x, 0), cssWidth - 1)}px`;
     area.style.top = `${top}px`;
     area.style.height = `${Math.max(1, bottom - top)}px`;
+  }
+
+  function follow() {
+    if (!caret) return;
+    page.lens.reveal(caret);
+    settle();
     reveal();
   }
 
@@ -299,6 +349,7 @@ function createTyping(page) {
   page.observers.add((kind, detail) => {
     if (kind === "message" && detail.type === "text_input") textInput(detail);
     if (kind === "view") follow();
+    if (kind === "moved") settle();
     if (kind === "closed" || (kind === "message" && detail.type === "hello")) fill();
   });
   fill();
@@ -325,7 +376,7 @@ function listenToButtons(page, typing) {
   const button = (name) => document.getElementById(name);
 
   function zoom(change) {
-    const { smaller, larger } = page.zoom(change);
+    const { smaller, larger } = page.lens.zoom(change);
     button("smaller").disabled = !smaller;
     button("larger").disabled = !larger;
   }
