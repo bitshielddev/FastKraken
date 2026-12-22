@@ -5,7 +5,7 @@ use fk_remote_protocol::{FRAME_NUMBER_AT, FRAME_SEQ_AT, FRAME_WIDTH_AT};
 
 const MOST_ON_THE_WAY: usize = 4;
 const QUEUED: Duration = Duration::from_millis(24);
-const DRIFT: Duration = Duration::from_micros(100);
+const DRIFT: u32 = 32;
 
 struct Sent {
     number: u32,
@@ -95,7 +95,7 @@ impl Pacing {
     }
 
     fn adapt(&mut self, took: Duration) {
-        let quickest = self.quickest.map_or(took, |quickest| took.min(quickest + DRIFT));
+        let quickest = self.quickest.map_or(took, |quickest| took.min(quickest + took.saturating_sub(quickest) / DRIFT));
         self.quickest = Some(quickest);
         self.room = if took > quickest + QUEUED { self.room - 1 } else { self.room + 1 }.clamp(1, MOST_ON_THE_WAY);
     }
@@ -143,11 +143,11 @@ mod tests {
         }
     }
 
-    fn drive(delay: Duration, frame_takes: Duration, time: Duration) -> (Road, Pacing) {
+    fn drive(delays: &[Duration], frame_takes: Duration, time: Duration) -> (Road, Pacing) {
         let start = Instant::now();
         let mut pacing = Pacing::default();
         let mut road = Road {
-            delay,
+            delay: Duration::ZERO,
             frame_takes,
             free_at: start,
             answers: VecDeque::new(),
@@ -156,6 +156,10 @@ mod tests {
         };
         for step in 0..time.as_millis() as u32 {
             let now = start + Duration::from_millis(step as u64);
+            let part = step as usize * delays.len() / time.as_millis() as usize;
+            if road.delay != delays[part] {
+                (road.delay, road.longest, road.delivered) = (delays[part], Duration::ZERO, 0);
+            }
             while let Some((_, number)) = road.answers.pop_front_if(|(at, _)| *at <= now) {
                 road.carry(pacing.acknowledge(number, now), now);
             }
@@ -236,7 +240,7 @@ mod tests {
     fn a_slow_link_never_has_a_growing_queue() {
         for frame_takes in [100, 400, 1500, 3000].map(Duration::from_millis) {
             let delay = Duration::from_millis(10);
-            let (road, _) = drive(delay, frame_takes, Duration::from_secs(120));
+            let (road, _) = drive(&[delay], frame_takes, Duration::from_secs(120));
             assert!(road.longest <= delay + 3 * frame_takes, "{:?} with frames of {frame_takes:?}", road.longest);
             let possible = Duration::from_secs(120).as_secs_f32() / frame_takes.as_secs_f32();
             assert!(road.delivered as f32 > 0.8 * possible, "{} of {possible} frames", road.delivered);
@@ -245,9 +249,17 @@ mod tests {
 
     #[test]
     fn a_long_way_is_filled_with_frames() {
-        let (road, pacing) = drive(Duration::from_millis(40), Duration::from_millis(1), Duration::from_secs(10));
+        let (road, pacing) = drive(&[Duration::from_millis(40)], Duration::from_millis(1), Duration::from_secs(10));
         assert!(road.delivered > 550, "{} frames in 10 seconds", road.delivered);
         assert!(road.longest <= Duration::from_millis(45), "{:?}", road.longest);
+        assert_eq!(pacing.room, MOST_ON_THE_WAY);
+    }
+
+    #[test]
+    fn a_way_that_becomes_longer_is_filled_again() {
+        let delays = [5, 80].map(Duration::from_millis);
+        let (road, pacing) = drive(&delays, Duration::from_millis(1), Duration::from_secs(20));
+        assert!(road.delivered > 300, "{} frames in 10 seconds", road.delivered);
         assert_eq!(pacing.room, MOST_ON_THE_WAY);
     }
 
