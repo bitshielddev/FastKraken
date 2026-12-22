@@ -8,7 +8,7 @@ use crate::{
     settings,
 };
 use async_channel::{Receiver, Sender};
-use fk_remote_host::server::SHOTS_VARIABLE;
+use fk_remote_host::server::{SHOTS_VARIABLE, answers};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -221,7 +221,8 @@ impl BrowserAccess {
 }
 
 fn free_after(port: u16) -> Option<u16> {
-    (port.checked_add(1)?..=port.saturating_add(PORTS_TRIED)).find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
+    (port.checked_add(1)?..=port.saturating_add(PORTS_TRIED))
+        .find(|port| !answers(*port) && TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
 }
 
 fn command(port: u16) -> Result<Command, String> {

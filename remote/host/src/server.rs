@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Error, Result, ensure};
+use anyhow::{Error, Result, anyhow, ensure};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{FromRequestParts, Request};
@@ -123,11 +123,19 @@ pub struct Server {
     pub(crate) events: async_channel::Receiver<Event>,
 }
 
+pub fn answers(port: u16) -> bool {
+    std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
 fn listen(port: u16) -> Result<std::net::TcpListener, StartError> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let refused = |error: Error| error.context(format!("cannot listen on {address}"));
+    if answers(port) {
+        return Err(StartError::PortTaken(refused(anyhow!("another program answers there"))));
+    }
     std::net::TcpListener::bind(address).map_err(|error| {
         let kind = if error.kind() == ErrorKind::AddrInUse { StartError::PortTaken } else { StartError::Other };
-        kind(Error::new(error).context(format!("cannot listen on {address}")))
+        kind(refused(error.into()))
     })
 }
 
@@ -498,7 +506,7 @@ mod tests {
         let refused = |client: &PathBuf| Server::start(Options { port, client: client.clone(), shots: None }).err().unwrap();
         let taken = refused(&client);
         assert!(matches!(taken, StartError::PortTaken(_)), "{taken:?}");
-        assert!(taken.to_string().starts_with(&format!("cannot listen on 127.0.0.1:{port}: ")), "{taken}");
+        assert_eq!(taken.to_string(), format!("cannot listen on 127.0.0.1:{port}: another program answers there"));
         std::fs::remove_file(client.join("index.html")).unwrap();
         assert!(matches!(refused(&client), StartError::PageMissing(_)));
         std::fs::remove_dir_all(&client).unwrap();
