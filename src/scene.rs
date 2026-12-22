@@ -476,6 +476,23 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         }
         "sparseunfold" => Some(Action::Sparse(crate::sparse::Action::Unfold(argument.into()))),
         "sparsetick" => Some(Action::Sparse(crate::sparse::Action::Tick(argument.into()))),
+        "cloneparent" => Some(Action::Clone(crate::clone::Action::ChooseParent)),
+        "folders" => {
+            let home = std::path::PathBuf::from(argument);
+            let volumes = home.join("Volumes");
+            crate::chooser::pose(Some(crate::chooser::folders::Grounds { home: Some(home), volumes }));
+            None
+        }
+        "openfolder" => Some(Action::Open),
+        "foldergo" => Some(Action::Chooser(crate::chooser::Action::Go(argument.into()))),
+        "folderrow" => Some(Action::Chooser(crate::chooser::Action::Row(argument.into(), 1))),
+        "folderhidden" => Some(Action::Chooser(crate::chooser::Action::ToggleHidden)),
+        "folderaccept" => Some(Action::Chooser(crate::chooser::Action::Accept)),
+        "folderfilter" => {
+            let input = tab.ui.chooser.filter.clone();
+            input.update(cx, |input, cx| input.set_text(argument, cx));
+            None
+        }
         "close" => Some(Action::Start(crate::start::Action::Close)),
         "opentab" => {
             crate::tabs::open_elsewhere(argument.into(), |_, _| {}, cx);
@@ -633,6 +650,7 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
             };
             ready
                 && tab.settled()
+                && !tab.ui.chooser.reading()
                 && !tab.ui.loading_diff()
                 && !tab.loading_status
                 && !tab.loading_page
