@@ -279,12 +279,8 @@ struct Life {
 
 impl Life {
     fn wait(&self, mut child: Child) -> io::Result<ExitStatus> {
-        let mut about = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        let mut ended = || unsafe { libc::waitid(libc::P_PID, child.id(), about.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
-        while ended() == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
-        let mut running = locked(&self.running);
         let status = child.wait();
-        *running = None;
+        *locked(&self.running) = None;
         self.ended.notify_all();
         status
     }
@@ -425,6 +421,7 @@ mod tests {
     fn a_server_that_does_not_end_is_ended() {
         for hung in [
             "READY; exec sleep 60",
+            "READY; kill -STOP $$",
             "trap '' TERM; READY; while :; do sleep 0.05; done",
             r#"trap '' TERM; READY; echo '{"type":"stopping"}'; while :; do sleep 0.05; done"#,
         ] {
