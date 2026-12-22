@@ -6,7 +6,7 @@
 
 Open **Preferences**, select **Browser access**, and choose **Start**. FastKraken then answers at an address that only this Mac can reach. **Open in browser** opens it here, and **Copy address** copies it. Whoever has the address can use FastKraken as you. It changes each time you start. **Stop** or quitting FastKraken ends the access, and with it anything the browser has not finished, such as a push.
 
-The browser shows its own tabs, starting from the ones open on the Mac, and shares repositories and preferences. Preferences changed on one side reach the other at its next start. A globe button in the toolbar shows that browser access is on.
+The browser shows its own tabs, starting from the ones open on the Mac, and shares repositories and preferences. Preferences changed on one side reach the other at its next start. A globe button in the toolbar shows that browser access is on. Repositories, folders and files are chosen from those on the Mac, in a window of FastKraken's own. When macOS asks whether FastKraken may read a folder such as Documents, the question appears on the Mac's screen.
 
 To use another device, turn on Remote Login on the Mac, run the `ssh` command the page shows on that device, and open the address there in Chrome. A sleeping Mac cuts the connection.
 
