@@ -619,6 +619,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
                                 .child(crate::lines::gutter(
                                     ui,
                                     item,
+                                    ("lines", index),
                                     match doc.file.as_deref() {
                                         Some(shown) => gutter_cells()
                                             .when(face.numbers, |d| {
@@ -1074,6 +1075,7 @@ fn split_cell<T: Desk>(
         .child(crate::lines::gutter(
             ui,
             at,
+            (if old { "lines-old" } else { "lines-new" }, index),
             gutter_cells()
                 .when(face.numbers, |d| d.child(number(face, shown.filter(|_| first), face.number(true))))
                 .child(marker(face, if first { row.kind } else { Kind::Context })),

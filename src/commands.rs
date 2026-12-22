@@ -759,11 +759,11 @@ fn row<T: Desk>(
     if let Some(note) = entry.note {
         let (icon, ink) = if note.warn { ("alert", crate::theme::palette().conflict) } else { (entry.icon.unwrap_or("ok"), crate::theme::palette().text_3) };
         let item = kit::item(id, entry.title).icon(icon).ink(ink).highlighted(highlighted).tip(note.tip.map(SharedString::from));
-        return item.inert().on_hover(cx.listener(move |app, hovered: &bool, w, cx| {
+        return item.inert().child(kit::pointer(cx.listener(move |app, hovered: &bool, w, cx| {
             if *hovered && app.ui().menu_cursor != here {
                 app.dispatch(Action::MenuHover(here), w, cx);
             }
-        }));
+        })));
     }
     let mut item = kit::item(id, entry.title)
         .enabled(entry.action.is_some() || parent)
@@ -799,11 +799,11 @@ fn row<T: Desk>(
             None => item.inert(),
         }
     };
-    let drawn = drawn.on_hover(cx.listener(move |app, hovered: &bool, w, cx| {
+    let drawn = drawn.child(kit::pointer(cx.listener(move |app, hovered: &bool, w, cx| {
         if *hovered && app.ui().menu_cursor != here {
             app.dispatch(Action::MenuHover(here), w, cx);
         }
-    }));
+    })));
     let Some(mark) = mark else { return drawn };
     let side = match mark {
         Mark::Default => div().child(kit::muted("Default").text_size(px(crate::theme::TEXT_TINY))),

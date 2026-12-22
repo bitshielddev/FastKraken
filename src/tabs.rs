@@ -7,8 +7,8 @@ use crate::{
     view::{self, Centre, Desk, Tone, Ui},
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, DispatchPhase, Entity, EntityId, ExternalPaths, FontWeight, Global, IntoElement,
-    MouseButton, MouseDownEvent, Render, Subscription, WeakEntity, Window, WindowHandle, canvas, div, prelude::*, rgb,
+    AnyWindowHandle, App, AppContext, Context, DispatchPhase, DragMoveEvent, Entity, EntityId, ExternalPaths, FontWeight, Global,
+    IntoElement, MouseButton, MouseDownEvent, PlatformInput, Render, Subscription, WeakEntity, Window, WindowHandle, canvas, div, prelude::*, rgb,
 };
 use crate::theme::px;
 use std::path::{Path, PathBuf};
@@ -1316,6 +1316,14 @@ impl Render for Workspace {
             .capture_key_down(|_, window, _| {
                 if crate::kit::use_keyboard_focus(true) {
                     window.refresh();
+                }
+            })
+            .on_drag_move(|carried: &DragMoveEvent<ExternalPaths>, window, cx| {
+                if window.last_input_was_keyboard() {
+                    let moved = PlatformInput::MouseMove(carried.event.clone());
+                    window.defer(cx, |window, cx| {
+                        window.dispatch_event(moved, cx);
+                    });
                 }
             })
             .on_drop(|dropped: &ExternalPaths, _, cx| crate::links::dropped(dropped.paths(), cx))

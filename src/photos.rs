@@ -290,7 +290,7 @@ fn drain(cx: &mut App) {
                 }
                 let decoded = load(fetch.as_ref(), folder.as_deref(), &url).and_then(|bytes| {
                     let format = image_diff::sniff(&bytes)?;
-                    Image::from_bytes(format, bytes).to_image_data(renderer.clone()).ok()
+                    image_diff::decoded(&Image::from_bytes(format, bytes), &renderer).ok()
                 });
                 (key, decoded.map_or(Found::Missing, Found::Picture))
             })

@@ -4,8 +4,8 @@ use crate::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, BoxShadow, Canvas, Context, Deferred,
-    Display, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, Pixels, Position, Render,
+    DispatchPhase, Display, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Position, Render,
     ShapedLine, SharedString, Stateful, Style, StyleRefinement, Svg, TextRun, Transformation, Window,
     canvas, deferred, div, percentage, point, prelude::*, rgb, rgba, svg,
 };
@@ -534,12 +534,31 @@ impl Btn {
         if !enabled {
             return base;
         }
+        let corner = Rc::new(Cell::new(point(px(0.), px(0.))));
+        let (placed, open) = (corner.clone(), Rc::new(open));
+        let pressed = open.clone();
         base.focusable()
             .focus(if opaque { ring } else { ring_clear })
             .tab_stop(true)
+            .child(
+                canvas(move |bounds, _, _| placed.set(bounds.bottom_left()), |_, _, _, _| ())
+                    .absolute()
+                    .top(gpui::px(1.))
+                    .left(gpui::px(-1.))
+                    .size_full(),
+            )
             .on_click(cx.listener(move |app, event: &gpui::ClickEvent, w, cx| {
                 cx.stop_propagation();
-                app.dispatch(open(event.position()), w, cx)
+                if !event.is_keyboard() {
+                    app.dispatch(open(event.position()), w, cx)
+                }
+            }))
+            .on_key_up(cx.listener(move |app, event: &gpui::KeyUpEvent, w, cx| {
+                let stroke = &event.keystroke;
+                if matches!(stroke.key.as_str(), "enter" | "space") && !stroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    app.dispatch(pressed(corner.get()), w, cx)
+                }
             }))
     }
 
@@ -581,6 +600,30 @@ pub fn pressable<T: Desk>(control: Stateful<Div>, action: Action, cx: &Context<T
         .on_action(cx.listener(move |app, _: &ActivateControl, w, cx| {
             app.dispatch(activate.clone(), w, cx)
         }))
+}
+
+pub fn pointer(listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> impl IntoElement {
+    canvas(
+        |bounds, window, cx| {
+            let inside = window.use_keyed_state("pointer", cx, |_, _| Rc::new(Cell::new(false))).read(cx).clone();
+            (window.insert_hitbox(bounds, HitboxBehavior::Normal), inside)
+        },
+        move |_, (hitbox, inside), window, _| {
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let now = !cx.has_active_drag() && hitbox.is_hovered(window);
+                if inside.replace(now) != now {
+                    listener(&now, window, cx);
+                }
+            })
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 pub fn icon_btn<T: Desk>(
