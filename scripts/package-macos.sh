@@ -120,6 +120,7 @@ tar -xOzf "$cache/$build_source" "dugite-native-$toolchain_rev/LICENSE.md" > "$l
 cp packaging/macos/git-notices.txt "$licenses/"
 cp LICENSE "$licenses/FastKraken-LICENSE"
 cp assets/openai/openai-notices.txt "$licenses/"
+cp remote/gpui-LICENSE "$licenses/GPUI-LICENSE"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 

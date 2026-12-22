@@ -1,0 +1,28 @@
+GPUI code in FastKraken's browser view
+
+FastKraken draws with GPUI, a library by Zed Industries, Inc.
+https://github.com/zed-industries/gpui
+
+Five files here follow code from GPUI 0.3.0. FastKraken changed that code: it
+was rewritten, shortened and, for the page, translated from Rust to JavaScript.
+
+client/web/input.js
+Key names, typed characters, modifier keys and the counting of clicks follow
+src/events.rs of gpui_platform_web.
+
+client/web/touch.js
+The check for a keyboard that was closed, opening it again and the Enter key
+follow src/events.rs of gpui_platform_web.
+
+host/src/window.rs
+Calling a stored callback, the input handler and a change of the active window
+follow src/window.rs of gpui_platform_web.
+
+host/src/input.rs
+The rule for which keys type text follows src/events.rs of gpui_platform_web.
+
+demo/src/field.rs
+The text field follows examples/input.rs of gpui.
+
+GPUI is Copyright 2022 - 2025 Zed Industries, Inc. and licensed under the Apache
+License, Version 2.0. The licence is in gpui-LICENSE beside this file.
