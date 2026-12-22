@@ -118,12 +118,12 @@ class Serving:
             raise RuntimeError(f"No line within {PATIENCE} s") from None
         return line and json.loads(line)
 
-    def expect(self, kind, **rest):
+    def expect(self, name, /, **rest):
         line = self.next()
         if line is None:
             self.readers[1].join(PATIENCE)
-        assert line and line["type"] == kind, (kind, line, self.errors)
-        assert all(line.get(name) == value for name, value in rest.items()), (rest, line)
+        assert line and line["type"] == name, (name, line, self.errors)
+        assert rest.items() <= line.items(), (rest, line)
         return line
 
     def ready(self):
