@@ -956,7 +956,7 @@ fn centre<T: Desk>(app: &T, shown: &Shown, total: usize, layout: &Layout, cx: &m
                 .flex()
                 .flex_col()
                 .gap_3()
-                .on_hover(cx.listener(|app, hovered: &bool, w, cx| app.dispatch(view::Action::Repos(Action::Hover(*hovered)), w, cx)))
+                .child(kit::pointer(cx.listener(|app, hovered: &bool, w, cx| app.dispatch(view::Action::Repos(Action::Hover(*hovered)), w, cx))))
                 .when_some(collection.map(|collection| collection.id), |area, id| {
                     area.drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(palette().accent)).border_dashed())
                         .border_1()

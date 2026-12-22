@@ -4,8 +4,8 @@ use crate::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, BoxShadow, Canvas, Context, Deferred,
-    Display, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, Pixels, Position, Render,
+    DispatchPhase, Display, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Position, Render,
     ShapedLine, SharedString, Stateful, Style, StyleRefinement, Svg, TextRun, Transformation, Window,
     canvas, deferred, div, percentage, point, prelude::*, rgb, rgba, svg,
 };
@@ -600,6 +600,30 @@ pub fn pressable<T: Desk>(control: Stateful<Div>, action: Action, cx: &Context<T
         .on_action(cx.listener(move |app, _: &ActivateControl, w, cx| {
             app.dispatch(activate.clone(), w, cx)
         }))
+}
+
+pub fn pointer(listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> impl IntoElement {
+    canvas(
+        |bounds, window, cx| {
+            let inside = window.use_keyed_state("pointer", cx, |_, _| Rc::new(Cell::new(false))).read(cx).clone();
+            (window.insert_hitbox(bounds, HitboxBehavior::Normal), inside)
+        },
+        move |_, (hitbox, inside), window, _| {
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let now = !cx.has_active_drag() && hitbox.is_hovered(window);
+                if inside.replace(now) != now {
+                    listener(&now, window, cx);
+                }
+            })
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 pub fn icon_btn<T: Desk>(

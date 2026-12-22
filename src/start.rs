@@ -563,11 +563,11 @@ fn recent_row<T: Desk>(row: Row, index: usize, at: bool, now: i64, cx: &Context<
             ))
         })
         .on_click(cx.listener(move |app, _, w, cx| app.dispatch(view::Action::Start(Action::Open(path.clone())), w, cx)))
-        .on_hover(cx.listener(move |app, hovered: &bool, w, cx| {
+        .child(kit::pointer(cx.listener(move |app, hovered: &bool, w, cx| {
             if *hovered {
                 app.dispatch(view::Action::Start(Action::Hover(index)), w, cx);
             }
-        }))
+        })))
 }
 
 #[cfg(test)]

@@ -2021,11 +2021,11 @@ fn ref_chips<T: Desk>(ui: &Ui, oid: &str, decorations: &str, cx: &Context<T>) ->
             let chip = kit::chip_marked(label.chip, text, &marks)
                 .id(("label", i))
                 .tooltip(kit::tip(tip))
-                .on_hover(cx.listener(move |app, hovered_now: &bool, w, cx| {
+                .child(kit::pointer(cx.listener(move |app, hovered_now: &bool, w, cx| {
                     let oid = hovered.clone();
                     let action = if *hovered_now { crate::highlight::Action::Enter(oid) } else { crate::highlight::Action::Leave(oid) };
                     app.dispatch(Action::Highlight(action), w, cx);
-                }));
+                })));
             let shown = match (label.target, carried) {
                 (Some(target), Some(carried)) => live_label(chip, oid.to_owned(), carried, target, label.remote, cx).into_any_element(),
                 _ => chip.into_any_element(),

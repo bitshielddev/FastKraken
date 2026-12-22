@@ -534,11 +534,11 @@ fn file_row<T: Desk>(found: &Found, index: usize, highlighted: bool, cx: &Contex
         .on_click(cx.listener(move |app, _, w, cx| {
             app.dispatch(view::Action::Palette(Action::Choose(Some(index))), w, cx)
         }))
-        .on_hover(cx.listener(move |app, hovered: &bool, w, cx| {
+        .child(kit::pointer(cx.listener(move |app, hovered: &bool, w, cx| {
             if *hovered {
                 app.dispatch(view::Action::Palette(Action::Hover(index)), w, cx);
             }
-        }))
+        })))
 }
 
 pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoElement + use<T>> {
@@ -688,11 +688,11 @@ fn row<T: Desk>(entry: Entry, index: usize, highlighted: bool, cx: &Context<T>) 
         .on_click(cx.listener(move |app, _, w, cx| {
             app.dispatch(view::Action::Palette(Action::Choose(Some(index))), w, cx)
         }))
-        .on_hover(cx.listener(move |app, hovered: &bool, w, cx| {
+        .child(kit::pointer(cx.listener(move |app, hovered: &bool, w, cx| {
             if *hovered {
                 app.dispatch(view::Action::Palette(Action::Hover(index)), w, cx);
             }
-        }))
+        })))
 }
 
 #[cfg(test)]
