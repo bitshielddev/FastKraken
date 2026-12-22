@@ -23,6 +23,7 @@ pub(crate) const IDLE_AFTER: Duration = Duration::from_secs(30 * 60);
 pub(crate) const IDLE_SLOWER: u32 = 4;
 pub(crate) const OFFLINE_ROW: u32 = 3;
 pub(crate) const STALE: i64 = 3_600;
+pub(crate) const BEHIND_THE_WINDOW: i64 = 30;
 pub(crate) const KEPT: usize = 400;
 pub(crate) const QUIET: Duration = Duration::from_secs(10 * 60);
 const SAID: usize = 160;

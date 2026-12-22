@@ -1169,7 +1169,8 @@ impl Cache {
                 let recorded = entry.and_then(|entry| entry.last()).filter(|last| *last <= wall);
                 let last = recorded.max(record.fetched.filter(|fetched| *fetched <= wall));
                 let due = fetch::due(last, fetch::wait(period, entry.map_or(0, |entry| entry.failures), every));
-                fetch::instant(due, wall, now).max(spread)
+                let behind = if crate::settings::serving() { fetch::BEHIND_THE_WINDOW } else { 0 };
+                fetch::instant(due.saturating_add(behind), wall, now).max(spread)
             };
             if at <= now && Self::holds(record, &common, &path, held) {
                 continue;
@@ -2894,6 +2895,28 @@ mod tests {
         }
         assert_eq!(cache.fetch_next(spread, wall + 150, &[]), (None, Some(spread + fetch::PAUSE)), "three offline results pause fetching");
         assert!(library.dir.join(".git/FETCH_HEAD").metadata().is_err() && cache.fetched(&library.dir).is_none());
+    }
+
+    #[test]
+    fn the_browser_s_server_leaves_a_fetch_that_is_due_on_both_sides_to_the_window() {
+        let begun = Instant::now();
+        let wall = 1_800_000_000;
+        let trail = Fixture::new();
+        let mut cache = shown(begun);
+        cache.list(vec![trail.dir.clone()], 1, begun, &Pace::default());
+        while cache.next(begun, &Pace::default()).is_some() {}
+        cache.land(&trail.dir, Checked { repo: Some(trail.repo.clone()), ..probed(12) }, begun);
+        cache.lane.on = true;
+        cache.lane.every = Some(Duration::from_secs(60));
+        let job = Some((trail.repo.common_dir().to_owned(), trail.dir.clone()));
+        assert_eq!(crate::settings::tests::while_serving(|| cache.fetch_next(begun, wall, &[])), (job.clone(), None), "a repository never fetched goes at once");
+        cache.records.get_mut(&trail.dir).unwrap().fetched = Some(wall);
+        let later = |seconds| begun + Duration::from_secs(seconds);
+        assert_eq!(cache.fetch_next(later(60), wall + 60, &[]), (job.clone(), None));
+        assert_eq!(crate::settings::tests::while_serving(|| cache.fetch_next(later(60), wall + 60, &[])), (None, Some(later(90))));
+        assert_eq!(crate::settings::tests::while_serving(|| cache.fetch_next(later(90), wall + 90, &[])), (job, None), "without a fetch of the window it is the server's turn");
+        cache.records.get_mut(&trail.dir).unwrap().fetched = Some(wall + 61);
+        assert_eq!(crate::settings::tests::while_serving(|| cache.fetch_next(later(90), wall + 90, &[])), (None, Some(later(151))), "the window's fetch counts for the server");
     }
 
     #[test]
