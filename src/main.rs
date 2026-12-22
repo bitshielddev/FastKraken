@@ -18,6 +18,7 @@ mod browse;
 #[cfg(feature = "remote")]
 mod browser_access;
 mod changes;
+mod chooser;
 mod cli;
 mod cleanup;
 mod clone;
@@ -136,7 +137,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Context, Focusable, IntoElement, PathPromptOptions, Render, Window,
+    App, AppContext, Bounds, Context, Focusable, IntoElement, Render, Window,
     WindowBounds, WindowOptions, px,
 };
 use repository::{Diff, Repository};
@@ -389,7 +390,10 @@ impl Tab {
                 tab.refs_dirty = false;
                 tab.follow = Follow::Head;
                 reader::remember(tab, cx);
-                tab.ui = Ui::new(cx);
+                let before = std::mem::replace(&mut tab.ui, Ui::new(cx));
+                if before.chooser.for_repository() {
+                    tab.ui.chooser = before.chooser;
+                }
                 tab.ui.root = repo.root.clone();
                 tab.ui.repo = repo
                     .root
@@ -1753,6 +1757,13 @@ impl Tab {
             commands::invoke(self, id, window, cx);
             return;
         }
+        if let Action::Chooser(action) = action {
+            chooser::dispatch(self, action, window, cx);
+            return;
+        }
+        if self.ui.chooser.open() && !chooser::passes(&action) {
+            return;
+        }
         if let Action::Activate(target) = action {
             self.ui.menu = None;
             if !self.ui.prompt.open() && !self.ui.publish.open() {
@@ -1863,33 +1874,13 @@ impl Tab {
         match action {
             Action::Open if !self.can_open() =>self.refuse(self.open_refusal(), cx),
             Action::Open => {
-                let picker = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
-                    multiple: false,
-                    prompt: Some("Open repository".into()),
-                });
-                window
-                    .spawn(cx, {
-                        let tab = cx.weak_entity();
-                        async move |cx| match picker.await {
-                            Ok(Ok(Some(paths))) => {
-                                if let Some(path) = paths.into_iter().next() {
-                                    let _ = cx.update(|window, cx| {
-                                        tab.update(cx, |tab, cx| {
-                                            tab.open(path, cx);
-                                            view::focus(&tab.ui, window, cx);
-                                        })
-                                    });
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                let _ = tab.update(cx, |tab, cx| tab.error(err.to_string(), cx));
-                            }
-                            _ => {}
-                        }
-                    })
-                    .detach();
+                let ask =
+                    chooser::Ask { title: "Open a repository", button: "Open repository", want: chooser::Want::Repository, start: None };
+                let then = |tab: &mut Tab, path, window: &mut Window, cx: &mut Context<Tab>| {
+                    tab.open(path, cx);
+                    view::focus(&tab.ui, window, cx);
+                };
+                chooser::ask(self, ask, then, window, cx);
             }
             Action::Refresh => self.refresh(true, cx),
             Action::Inspect(action) => inspection::dispatch(self, action, window, cx),
@@ -2106,6 +2097,7 @@ impl Tab {
             | Action::Activate(_)
             | Action::MenuKey(_)
             | Action::MenuHover(_)
+            | Action::Chooser(_)
             | Action::Navigate(_) => {}
             Action::AskDiscard(discard) => self.ask_discard(discard, cx),
             Action::Prompt(action) => prompt::dispatch(self, action, window, cx),

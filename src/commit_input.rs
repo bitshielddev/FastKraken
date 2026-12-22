@@ -286,6 +286,7 @@ pub struct CommitInput {
     marked: Option<Range<usize>>,
     layout: Option<InputLayout>,
     count: bool,
+    size: f32,
     scroll_top: Pixels,
     reveal_caret: bool,
     drag: Option<(Range<usize>, Unit)>,
@@ -328,6 +329,7 @@ impl CommitInput {
             layout: None,
             drag: None,
             count: false,
+            size: 1.,
             scroll_top: px(0.),
             reveal_caret: true,
             reading: None,
@@ -386,6 +388,13 @@ impl CommitInput {
 
     pub(crate) fn selected_range(&self) -> Range<usize> {
         self.editor.selection()
+    }
+
+    pub(crate) fn enlarge(&mut self, size: f32, cx: &mut Context<Self>) {
+        if self.size != size {
+            self.size = size;
+            cx.notify();
+        }
     }
 
     pub fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
@@ -896,8 +905,8 @@ impl CommitInput {
             font.weight = look.weight;
         }
         let text_system = window.text_system();
-        let font_size = px(look.map_or(12.5, |look| look.size));
-        let line_height = px(look.map_or(LINE_HEIGHT, |look| look.line));
+        let font_size = px(look.map_or(12.5 * self.size, |look| look.size));
+        let line_height = px(look.map_or(LINE_HEIGHT * self.size, |look| look.line));
         let ink = if look.is_some_and(|look| look.secondary) { palette().text_2 } else { palette().text };
         let run = |len, color| TextRun {
             len,
@@ -1061,7 +1070,7 @@ impl Render for CommitInput {
         let reading = self.reading;
         let height = match reading {
             Some(look) => look.line * self.rows.max(1) as f32,
-            None => LINE_HEIGHT * if multiline { DESCRIPTION_ROWS as f32 } else { 1. },
+            None => LINE_HEIGHT * if multiline { DESCRIPTION_ROWS as f32 } else { self.size },
         };
         let input = canvas(
             |_, _, _| (),
@@ -1122,7 +1131,7 @@ impl Render for CommitInput {
             return field.w_full().h(px(height)).cursor(pointer).child(input);
         }
         field
-            .h(px(if multiline { LINE_HEIGHT * DESCRIPTION_ROWS as f32 + 8. } else { 30. }))
+            .h(px(if multiline { LINE_HEIGHT * DESCRIPTION_ROWS as f32 + 8. } else { 30. * self.size }))
             .px(px(9.))
             .bg(rgb(palette().canvas))
             .border_1()

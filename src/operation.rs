@@ -1220,7 +1220,7 @@ pub(crate) fn allows(kind: Option<Kind>, action: &view::Action) -> std::result::
 pub(crate) fn disturbs(action: &view::Action) -> bool {
     use view::Action as A;
     let allowed = match action {
-        A::Open | A::Refresh | A::Operation(_) | A::Merge(_) | A::Conflict(_) | A::Prompt(_) => true,
+        A::Open | A::Refresh | A::Operation(_) | A::Merge(_) | A::Conflict(_) | A::Prompt(_) | A::Chooser(_) => true,
         A::Select(_) | A::Compare(_) | A::Inspect(_) | A::Search(_) | A::Reveal(_) | A::Containing(_) | A::GraphView(_) | A::Pin(_) | A::Highlight(_) | A::Changes(_) | A::Columns(_) | A::Sidebar(_) | A::More | A::OpenDiff | A::CloseDiff | A::DiffMode(_) => true,
         A::Text(_) | A::Syntax(_) | A::DiffOptions(_) | A::DiffText(_) | A::Find(_) | A::Images(_) | A::FileView(_) | A::FileHistory(_) | A::Blame(_) | A::Browse(_) | A::Reader(_) => true,
         A::FileList(_) => true,

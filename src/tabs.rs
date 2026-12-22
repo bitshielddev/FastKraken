@@ -1338,8 +1338,11 @@ fn pointer_hides_focus_rings() -> impl IntoElement {
         |_, _, _| (),
         |_, _, window, _| {
             window.on_mouse_event(|_: &MouseDownEvent, phase, window, _| {
-                if phase == DispatchPhase::Capture && crate::kit::use_keyboard_focus(false) {
-                    window.refresh();
+                if phase == DispatchPhase::Capture {
+                    crate::chooser::feel(window);
+                    if crate::kit::use_keyboard_focus(false) {
+                        window.refresh();
+                    }
                 }
             })
         },

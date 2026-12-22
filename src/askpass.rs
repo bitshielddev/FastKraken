@@ -658,7 +658,7 @@ pub(crate) fn poll(tab: &mut Tab, cx: &mut Context<Tab>) -> bool {
         prompt::withdraw(&mut tab.ui, cx);
         return true;
     }
-    if tab.ui.prompt.open() {
+    if tab.ui.prompt.open() || tab.ui.chooser.open() {
         return false;
     }
     let jobs = [tab.ui.jobs.network.as_ref(), tab.ui.jobs.write.as_ref()];

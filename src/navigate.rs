@@ -138,6 +138,10 @@ pub(crate) fn how(action: Action, page: usize) -> Option<Move> {
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
     use crate::commands::Key;
+    if tab.ui.chooser.open() {
+        crate::chooser::key(tab, action, window, cx);
+        return;
+    }
     if tab.ui.menu.is_some() {
         let key = match action {
             Action::Step(delta) if delta < 0 => Key::Up,

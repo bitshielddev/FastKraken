@@ -663,6 +663,7 @@ pub enum Action {
     ToggleAmend,
     AskDiscard(Discard),
     Prompt(crate::prompt::Action),
+    Chooser(crate::chooser::Action),
     OpenDiff,
     CloseDiff,
     DiffMode(DiffMode),
@@ -831,6 +832,7 @@ pub struct Ui {
     pub(crate) file_scroll: UniformListScrollHandle,
     pub(crate) diff_scroll: UniformListScrollHandle,
     pub(crate) navigate: crate::navigate::State,
+    pub(crate) chooser: crate::chooser::State,
     pub(crate) modal_focus: FocusHandle,
     modal_drawn: bool,
     focus_lost: Option<gpui::Subscription>,
@@ -979,6 +981,7 @@ impl Ui {
             file_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             navigate: Default::default(),
+            chooser: crate::chooser::State::new(cx),
             modal_focus: cx.focus_handle(),
             modal_drawn: false,
             focus_lost: None,
@@ -1143,7 +1146,13 @@ impl Ui {
     }
 
     pub(crate) fn dialog_open(&self) -> bool {
-        self.prompt.open() || self.publish.open() || self.refs.draft.is_some() || self.cloning.open() || self.init.open() || self.openai.open()
+        self.chooser.open()
+            || self.prompt.open()
+            || self.publish.open()
+            || self.refs.draft.is_some()
+            || self.cloning.open()
+            || self.init.open()
+            || self.openai.open()
     }
 
     pub(crate) fn window_title(&self, name: &str) -> String {
@@ -1399,6 +1408,7 @@ pub fn bindings(cx: &mut App) {
     }));
     commit_input::bindings(cx);
     crate::prompt::bindings(cx);
+    crate::chooser::bindings(cx);
 }
 
 pub(crate) const OTHER_KEYS: &[(&str, &str)] = &[
@@ -1596,7 +1606,7 @@ fn navigate<T: Desk>(app: &mut T, action: Move, w: &mut Window, cx: &mut Context
     app.dispatch(Action::Navigate(action), w, cx);
 }
 
-fn trap(ui: &Ui, forward: bool, window: &mut Window, cx: &mut App) {
+fn trap(within: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
     let started = window.focused(cx);
     for _ in 0..512 {
         if forward {
@@ -1604,14 +1614,14 @@ fn trap(ui: &Ui, forward: bool, window: &mut Window, cx: &mut App) {
         } else {
             window.focus_prev(cx);
         }
-        if ui.modal_focus.contains_focused(window, cx) {
+        if within.contains_focused(window, cx) {
             return;
         }
         if window.focused(cx) == started {
             break;
         }
     }
-    window.focus(&ui.modal_focus, cx);
+    window.focus(within, cx);
 }
 
 
@@ -3294,7 +3304,11 @@ pub fn render<T: Desk>(
         focus(app.ui(), window, cx);
         app.ui_mut().focus_on_open = false;
     }
-    crate::prompt::take_focus(app.ui_mut(), window, cx);
+    if app.ui().chooser.open() {
+        crate::chooser::take_focus(app.ui_mut(), window, cx);
+    } else {
+        crate::prompt::take_focus(app.ui_mut(), window, cx);
+    }
     if crate::start::wants_focus(app.ui(), cx) {
         crate::start::take_focus(app.ui_mut(), window, cx);
     } else if !crate::start::filter_shown(app.ui(), cx) {
@@ -3309,7 +3323,7 @@ pub fn render<T: Desk>(
         app.ui_mut().focus_lost = Some(watch);
     }
     {
-        let modal = app.ui().modal_open() && !app.ui().prompt.open();
+        let modal = app.ui().modal_open() && !app.ui().prompt.open() && !app.ui().chooser.open();
         let ui = app.ui();
         if modal && ui.modal_drawn && !ui.modal_focus.contains_focused(window, cx) {
             window.focus(&ui.modal_focus, cx);
@@ -3443,10 +3457,12 @@ pub fn render<T: Desk>(
             app.dispatch(Action::Search(crate::search::Action::Step(-1)), w, cx);
         }))
         .on_action(cx.listener(|app, _: &NextFocus, w, cx| {
-            if app.ui().prompt.open() {
+            if app.ui().chooser.open() {
+                trap(app.ui().chooser.focus(), true, w, cx);
+            } else if app.ui().prompt.open() {
                 app.dispatch(Action::Prompt(crate::prompt::Action::Next), w, cx);
             } else if app.ui().modal_open() {
-                trap(app.ui(), true, w, cx);
+                trap(&app.ui().modal_focus, true, w, cx);
             } else if crate::repos::managing(app.ui()) && app.ui().focus.is_focused(w) && app.ui().repos.focus().is_some() {
                 w.focus(&app.ui().repos.panel, cx);
             } else {
@@ -3454,10 +3470,12 @@ pub fn render<T: Desk>(
             }
         }))
         .on_action(cx.listener(|app, _: &PreviousFocus, w, cx| {
-            if app.ui().prompt.open() {
+            if app.ui().chooser.open() {
+                trap(app.ui().chooser.focus(), false, w, cx);
+            } else if app.ui().prompt.open() {
                 app.dispatch(Action::Prompt(crate::prompt::Action::Previous), w, cx);
             } else if app.ui().modal_open() {
-                trap(app.ui(), false, w, cx);
+                trap(&app.ui().modal_focus, false, w, cx);
             } else {
                 w.focus_prev(cx);
             }
@@ -3488,7 +3506,9 @@ pub fn render<T: Desk>(
                 return;
             }
             let ui = app.ui();
-            if ui.refs.filter.focus_handle(cx).is_focused(w) && !ui.prompt.open() && ui.menu.is_none() {
+            if ui.chooser.open() {
+                app.dispatch(Action::Chooser(crate::chooser::Action::Escape), w, cx);
+            } else if ui.refs.filter.focus_handle(cx).is_focused(w) && !ui.prompt.open() && ui.menu.is_none() {
                 if ui.refs.filter.read(cx).text().is_empty() {
                     focus(ui, w, cx);
                 } else {
@@ -3704,6 +3724,7 @@ pub fn render<T: Desk>(
         .children(crate::help::render(app, cx))
         .children(crate::palette::render(app, cx))
         .children(crate::prompt::render(app, window.capslock().on, cx))
+        .children(crate::chooser::render(app, window, cx))
         .children(crate::notice::stack(app, cx))
 }
 
