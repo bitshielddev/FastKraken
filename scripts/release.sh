@@ -57,7 +57,7 @@ cmp -s LICENSE "$out/unpacked/FastKraken.app/Contents/Resources/Licenses/FastKra
 
 git_version=$("$app/Contents/Helpers/git/bin/git" --version)
 {
-    echo "FastKraken $version for Apple Silicon Macs, built from $(git rev-parse --short HEAD)."
+    echo "FastKraken $version for Apple Silicon Macs with macOS 12 or later, built from $(git rev-parse --short HEAD)."
     echo
     if [[ -n $previous ]]; then
         echo "## Changes since $previous"

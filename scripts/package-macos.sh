@@ -80,6 +80,11 @@ if ! lipo -verify_arch arm64 "$binary"; then
     echo "The app needs an Apple Silicon executable." >&2
     exit 1
 fi
+least=$(plutil -extract LSMinimumSystemVersion raw packaging/macos/Info.plist)
+if [[ $(vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }') != "$least" ]]; then
+    echo "The executable is not built for macOS $least." >&2
+    exit 1
+fi
 
 app="$stage/FastKraken.app"
 contents="$app/Contents"
