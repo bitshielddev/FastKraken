@@ -173,6 +173,36 @@ impl Replay<'_> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.preferences.open() && tab.ui.preferences.section() == Section::Browser)?)
     }
 
+    fn end_notice(&mut self) -> Result<Option<u64>> {
+        Ok(self.tab.read_with(self.cx, |tab, _| {
+            let told = tab.ui.notices.items().iter().find(|notice| notice.title == "Browser access stopped");
+            told.map(|notice| notice.id)
+        })?)
+    }
+
+    async fn lost(&mut self) -> Result<u64> {
+        self.stand_in(|port| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", LEFT, "sh", &port.to_string()]);
+            command
+        });
+        self.action(act(Access::Start))?;
+        self.access_is("the end of the server", |state| matches!(state, State::Ended(_))).await?;
+        self.action(Action::Preferences(preferences::Action::Close))?;
+        self.until("the notice about the end", |tab| {
+            tab.ui.notices.items().iter().any(|notice| {
+                notice.title == "Browser access stopped"
+                    && notice.tone == Tone::Error
+                    && notice.output.as_deref() == Some("The page was lost.")
+                    && notice.actions.iter().map(|(label, _)| label.as_ref()).eq(["Start again"])
+            })
+        })
+        .await?;
+        let program = cli::executable()?;
+        self.stand_in(move |port| server(&program, port));
+        Ok(self.end_notice()?.ok_or("The notice about the end went by itself")?)
+    }
+
     pub(super) async fn browser(&mut self, dir: &Path) -> Result<()> {
         self.start("BRW01");
         let root = init(dir, "Harbour")?;
@@ -305,8 +335,11 @@ impl Replay<'_> {
         self.access_on(port, true).await?;
         second.close()?;
         self.access_on(port, false).await?;
-        self.action(act(Access::Stop))?;
+        self.action(Action::Run("app.stop-browser"))?;
         self.access_is("off", |state| *state == State::Off).await?;
+        if !self.page_open()? {
+            return Err("The command that stops browser access closed Preferences".into());
+        }
         self.pass();
 
         self.start("BRW07");
@@ -354,31 +387,19 @@ impl Replay<'_> {
         self.pass();
 
         self.start("BRW09");
-        self.stand_in(|port| {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", LEFT, "sh", &port.to_string()]);
-            command
-        });
+        self.lost().await?;
         self.action(act(Access::Start))?;
-        self.access_is("the end of the server", |state| matches!(state, State::Ended(_))).await?;
-        self.action(Action::Preferences(preferences::Action::Close))?;
-        self.until("the notice about the end", |tab| {
-            tab.ui.notices.items().iter().any(|notice| {
-                notice.title == "Browser access stopped"
-                    && notice.tone == Tone::Error
-                    && notice.output.as_deref() == Some("The page was lost.")
-                    && notice.actions.iter().map(|(label, _)| label.as_ref()).eq(["Start again"])
-            })
-        })
-        .await?;
-        let program = cli::executable()?;
-        self.stand_in(move |port| server(&program, port));
-        let id = self.tab.read_with(self.cx, |tab, _| tab.ui.notices.items().iter().find(|notice| notice.title == "Browser access stopped").map(|notice| notice.id))?;
-        self.action(Action::Notice(notice::Action::Take(id.ok_or("The notice went by itself")?, 0)))?;
         self.access_on(port, false).await?;
-        let left = self.tab.read_with(self.cx, |tab, _| tab.ui.notices.items().iter().any(|notice| notice.title == "Browser access stopped"))?;
-        if left || !self.page_open()? {
-            return Err("Start again left its notice or did not open the page".into());
+        if self.end_notice()?.is_some() || !self.page_open()? {
+            return Err("Starting again left the notice about the end or did not open the page".into());
+        }
+        self.action(act(Access::Stop))?;
+        self.access_is("off", |state| *state == State::Off).await?;
+        let notice = self.lost().await?;
+        self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
+        self.access_on(port, false).await?;
+        if self.end_notice()?.is_some() || !self.page_open()? {
+            return Err("Start again in the notice left it or did not open the page".into());
         }
         self.pass();
 
