@@ -2,6 +2,16 @@
 
 ![FastKraken showing the branch graph and the files changed in a selected commit](assets/screenshots/fastkraken.png)
 
+## Use FastKraken in a browser
+
+Open **Preferences**, select **Browser access**, and choose **Start**. FastKraken then answers at an address that only this Mac can reach. **Open in browser** opens it here, and **Copy address** copies it. Whoever has the address can use FastKraken as you. It changes each time you start, and **Stop** or quitting FastKraken ends the access.
+
+The browser shows its own tabs, starting from the ones open on the Mac, and shares repositories and preferences. A globe button in the toolbar shows that browser access is on.
+
+To use another device, turn on Remote Login on the Mac, run the `ssh` command the page shows on that device, and open the address there in Chrome. A sleeping Mac cuts the connection.
+
+`fastkraken --serve [repository]` does the same from a terminal and prints the address.
+
 ## Local MCP access
 
 With the worktree open, go to **Preferences** and select its name under **This repository**. In **Agent access**, enter the client name, choose the grant level, and copy the setup into your MCP host. Keep the generated credential in the host's private configuration. Each client gets its own credential. Choose **Revoke** next to the client to end access, including existing sessions.
