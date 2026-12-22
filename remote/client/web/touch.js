@@ -2,6 +2,8 @@ import { capture, place } from "./input.js";
 
 const HOLD_TIME = 500;
 const HOLD_DISTANCE = 8;
+const DOUBLE_TAP_TIME = 300;
+const DOUBLE_TAP_DISTANCE = 24;
 const TAP_ANSWER_TIME = 700;
 const REOPEN_DELAY = 250;
 const KEYBOARD_HEIGHT = 80;
@@ -31,6 +33,7 @@ function listenToFingers(page, typing) {
   const { stage } = page;
   const fingers = new Map();
   let nextId = Date.now();
+  let lastTap = null;
 
   function touch(finger, phase, event) {
     page.input({ type: "touch", id: finger.id, phase, ...place(page, event) });
@@ -41,6 +44,14 @@ function listenToFingers(page, typing) {
     clearTimeout(finger?.timer);
     fingers.delete(pointerId);
     return finger;
+  }
+
+  function startOf(event) {
+    const start = { clientX: event.clientX, clientY: event.clientY };
+    if (!lastTap || event.timeStamp - lastTap.time > DOUBLE_TAP_TIME) return start;
+    const { clientX, clientY } = lastTap.start;
+    const near = Math.hypot(event.clientX - clientX, event.clientY - clientY) <= DOUBLE_TAP_DISTANCE;
+    return near ? { clientX, clientY } : start;
   }
 
   function hold(finger) {
@@ -56,8 +67,9 @@ function listenToFingers(page, typing) {
     if (event.pointerType !== "touch") return;
     event.preventDefault();
     typing.touched();
-    const start = { clientX: event.clientX, clientY: event.clientY };
-    const finger = { id: nextId, start, moved: false, held: false, timer: 0 };
+    const start = startOf(event);
+    const finger = { id: nextId, start, x: event.clientX, y: event.clientY, moved: false, held: false, timer: 0 };
+    lastTap = null;
     nextId += 1;
     capture(stage, event);
     for (const other of fingers.values()) clearTimeout(other.timer);
@@ -72,7 +84,7 @@ function listenToFingers(page, typing) {
     const finger = fingers.get(event.pointerId);
     if (!finger || finger.held) return;
     if (!finger.moved) {
-      const distance = Math.hypot(event.clientX - finger.start.clientX, event.clientY - finger.start.clientY);
+      const distance = Math.hypot(event.clientX - finger.x, event.clientY - finger.y);
       if (distance <= HOLD_DISTANCE) return;
       finger.moved = true;
       clearTimeout(finger.timer);
@@ -85,7 +97,10 @@ function listenToFingers(page, typing) {
     event.preventDefault();
     const finger = forget(event.pointerId);
     if (!finger || finger.held) return;
-    if (!finger.moved) typing.tapped(place(page, finger.start));
+    if (!finger.moved) {
+      typing.tapped(place(page, finger.start));
+      lastTap = { time: event.timeStamp, start: finger.start };
+    }
     touch(finger, "ended", finger.moved ? event : finger.start);
   });
 
