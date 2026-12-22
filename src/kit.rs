@@ -5,7 +5,7 @@ use crate::{
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, BoxShadow, Canvas, Context, Deferred,
     DispatchPhase, Display, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Position, Render,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, Position, Render,
     ShapedLine, SharedString, Stateful, Style, StyleRefinement, Svg, TextRun, Transformation, Window,
     canvas, deferred, div, percentage, point, prelude::*, rgb, rgba, svg,
 };
@@ -609,6 +609,13 @@ pub fn pointer(listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> imp
             (window.insert_hitbox(bounds, HitboxBehavior::Normal), inside)
         },
         move |_, (hitbox, inside), window, _| {
+            let listener = Rc::new(listener);
+            let (left, told) = (inside.clone(), listener.clone());
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && left.replace(false) {
+                    told(&false, window, cx);
+                }
+            });
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;

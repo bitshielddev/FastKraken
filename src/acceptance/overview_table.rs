@@ -346,6 +346,24 @@ impl Replay<'_> {
         self.pass();
         self.start("OVW39");
         let before = self.table()?.lines.iter().position(|line| line.row().is_some_and(|row| row.row.path == tangle));
+        for (inside, what) in [(true, "The pointer over the table did not hold its order"), (false, "The order stayed held after the pointer left the window")] {
+            self.cx.update_window(self.tab.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let size = window.viewport_size();
+                let (position, modifiers) = (gpui::point(size.width / 2., size.height / 2.), gpui::Modifiers::default());
+                window.dispatch_event(
+                    if inside {
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button: None, modifiers })
+                    } else {
+                        gpui::PlatformInput::MouseExited(gpui::MouseExitEvent { position, pressed_button: None, modifiers })
+                    },
+                    cx,
+                );
+            })?;
+            if self.tab.read_with(self.cx, |tab, _| tab.ui.repos.held())? != inside {
+                return Err(what.into());
+            }
+        }
         self.action(Action::Repos(repos::Action::Hover(true)))?;
         if !self.tab.read_with(self.cx, |tab, _| tab.ui.repos.held())? {
             return Err("Pointing at the table did not hold its order".into());

@@ -1,7 +1,7 @@
 use crate::theme::*;
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Position, ScrollHandle, Style, Task, UniformListScrollHandle, Window,
     fill, point, rgb, size,
 };
@@ -208,6 +208,7 @@ struct Memory {
     seen: Option<f32>,
     moved: Option<Instant>,
     grab: Option<f32>,
+    left: bool,
     wake: Option<(Instant, Task<()>)>,
 }
 
@@ -307,7 +308,7 @@ impl Element for Scrollbar {
         let hitbox = extent.scrollable().then(|| {
             let shown = always
                 || state.grab.is_some()
-                || strip.contains(&window.mouse_position())
+                || !state.left && strip.contains(&window.mouse_position())
                 || opacity(false, false, state.moved.map(|moved| moved.elapsed()), fade()) > 0.;
             let behavior = if shown {
                 HitboxBehavior::BlockMouseExceptScroll
@@ -344,7 +345,7 @@ impl Element for Scrollbar {
         let view = window.current_view();
         let (held, alpha, moved) = {
             let state = frame.memory.borrow();
-            let held = state.grab.is_some() || hitbox.is_hovered(window);
+            let held = state.grab.is_some() || !state.left && hitbox.is_hovered(window);
             (held, opacity(frame.always, held, state.moved.map(|moved| moved.elapsed()), fade()), state.moved)
         };
         if alpha > 0. {
@@ -405,6 +406,7 @@ impl Element for Scrollbar {
                 return;
             }
             let mut state = memory.borrow_mut();
+            state.left = false;
             let Some(grab) = state.grab else {
                 if target.is_hovered(window) != held {
                     cx.notify(view);
@@ -423,6 +425,12 @@ impl Element for Scrollbar {
             state.moved = Some(Instant::now());
             cx.stop_propagation();
             cx.notify(view);
+        });
+        let memory = frame.memory.clone();
+        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx: &mut App| {
+            if phase == DispatchPhase::Bubble && !std::mem::replace(&mut memory.borrow_mut().left, true) && held {
+                cx.notify(view);
+            }
         });
         let memory = frame.memory.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx: &mut App| {
