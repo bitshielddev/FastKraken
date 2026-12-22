@@ -12,6 +12,10 @@ unsafe extern "C" {
 pub(crate) fn available() -> bool {
     #[cfg(target_os = "macos")]
     {
+        #[cfg(feature = "remote")]
+        if crate::serve::active() {
+            return false;
+        }
         static PACKAGED: OnceLock<bool> = OnceLock::new();
         !cfg!(test) && !crate::acceptance::replaying()
             && *PACKAGED.get_or_init(|| unsafe { fastkraken_check_alerts_available() })

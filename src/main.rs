@@ -105,6 +105,8 @@ mod rewrite;
 mod scene;
 mod scrollbar;
 mod search;
+#[cfg(feature = "remote")]
+mod serve;
 mod settings;
 mod sidebar;
 mod signing;
@@ -2187,6 +2189,8 @@ const FLAGS: &[&str] = &[
     "--measure-edits",
     "--measure-edits-offscreen",
     "--hold",
+    #[cfg(feature = "remote")]
+    serve::FLAG,
 ];
 
 fn unknown_flag(args: &[std::ffi::OsString]) -> Option<String> {
@@ -2240,6 +2244,12 @@ fn main() {
         eprintln!("fastkraken: unknown option {flag}. Run fastkraken --help to list the options.");
         std::process::exit(2);
     }
+    #[cfg(feature = "remote")]
+    let serve = serve::requested(&all);
+    #[cfg(feature = "remote")]
+    let serving = serve.is_some();
+    #[cfg(not(feature = "remote"))]
+    let serving = false;
     let mut args = all.into_iter();
     let first = args.next();
     let flag = first.as_deref().and_then(|s| s.to_str());
@@ -2284,7 +2294,7 @@ fn main() {
     };
     let path = if let Some(dir) = &fixture {
         Some(dir.path().as_os_str().to_owned())
-    } else if benchmark {
+    } else if benchmark || serving {
         args.next()
     } else {
         first
@@ -2293,6 +2303,8 @@ fn main() {
         println!(
             "fastkraken [repository]           Open the repository, in a tab of the FastKraken already running\nfastkraken                        Through the installed command: open the folder you are in\nfastkraken --mcp                  Serve an authorized local MCP client over stdin and stdout\nfastkraken --acceptance-wave-1    Replay the first 16 core Git scenarios in temporary repositories\nfastkraken --acceptance-wave-2    Replay 13 stash, merge, reset and revert scenarios\nfastkraken --acceptance-wave-3    Replay five sync scenarios against local bare remotes\nfastkraken --acceptance-gap-NN    Run additional acceptance suite NN (01 to 13)\nfastkraken --acceptance-overview  Replay the scenarios for the Overview of many repositories\nfastkraken --acceptance-reader    Replay the scenarios for reading changes locally\nfastkraken --measure repository   Measure a read-only walkthrough\nfastkraken --measure-edits        Measure staging and committing in a new temporary repo\nAppend -offscreen to a measure option to time native scene builds without display presentation."
         );
+        #[cfg(feature = "remote")]
+        println!("{}", serve::HELP);
         return;
     }
     let extra = args.next();
@@ -2303,7 +2315,7 @@ fn main() {
     }
     let started = if edits { Instant::now() } else { launched };
     let scene = std::env::var_os("FASTKRAKEN_SCENE").and_then(|value| value.into_string().ok());
-    let single = !benchmark && scene.is_none();
+    let single = !benchmark && !serving && scene.is_none();
     let path = if single { hand_over(&argv0, path) } else { path };
     let state_dir = if benchmark || (scene.is_some() && storage::override_directory().is_none()) {
         None
@@ -2311,7 +2323,11 @@ fn main() {
         storage::directory().ok()
     };
     let (handed, handed_urls) = async_channel::unbounded::<Vec<String>>();
-    let application = gpui_platform::application().with_assets(assets::Assets);
+    #[cfg(feature = "remote")]
+    let application = serve.map_or_else(gpui_platform::application, serve::application);
+    #[cfg(not(feature = "remote"))]
+    let application = gpui_platform::application();
+    let application = application.with_assets(assets::Assets);
     application.on_open_urls(move |urls| {
         let _ = handed.try_send(urls);
     });
@@ -2337,7 +2353,7 @@ fn main() {
         .detach();
         cx.on_window_closed(|cx, _| if cx.windows().is_empty() { cx.quit(); }).detach();
         let least = zoom::min_window_size(cx);
-        let (display_id, window_bounds) = match settings::placement(cx) {
+        let (display_id, window_bounds) = match settings::placement(cx).filter(|_| !serving) {
             Some((display, bounds)) => (Some(display), bounds),
             None => (None, WindowBounds::Windowed(Bounds::centered(None, zoom::opening_size(least), cx))),
         };
@@ -2354,7 +2370,9 @@ fn main() {
             let bench = benchmark.then(|| perf::Run::new(started, fixture, offscreen, hold));
             let mut desk = tabs::Workspace::new(window, cx, bench);
             desk.launch(path.map(PathBuf::from), window, cx);
-            cx.observe_window_bounds(window, |_, window, cx| settings::remember_window(window, cx)).detach();
+            if !serving {
+                cx.observe_window_bounds(window, |_, window, cx| settings::remember_window(window, cx)).detach();
+            }
             desk
         }));
         cx.spawn(async move |cx| {
@@ -2427,6 +2445,7 @@ mod tests {
         assert_eq!(unknown(&["--acceptance-reader"]), None);
         assert_eq!(unknown(&["--acceptance-readers"]).as_deref(), Some("--acceptance-readers"));
         assert_eq!(unknown(&["--acceptance-overviews"]).as_deref(), Some("--acceptance-overviews"));
+        assert_eq!(unknown(&["--serve"]).is_none(), cfg!(feature = "remote"));
     }
 
     #[test]

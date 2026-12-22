@@ -8,6 +8,7 @@ publish = false
 
 [features]
 publish-replay = []
+remote = ["dep:fk_remote_host"]
 
 [dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
@@ -33,6 +34,7 @@ jsonwebtoken = { version = "12", default-features = false }
 signature = "3"
 ring = "0.17"
 base64 = "0.23"
+fk_remote_host = { path = "remote/host", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"

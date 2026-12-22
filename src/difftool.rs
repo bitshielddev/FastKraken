@@ -581,6 +581,17 @@ struct Prepared {
 }
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
+    #[cfg(feature = "remote")]
+    if crate::serve::active() {
+        let mode = match &action {
+            Action::Choose(..) => None,
+            Action::Diff { .. } => Some(Mode::Diff),
+            Action::Merge(_) => Some(Mode::Merge),
+        };
+        if let Some(mode) = mode {
+            return refuse(tab, format!("The {} would open on the Mac, out of reach of this browser", mode.what()), cx);
+        }
+    }
     match action {
         Action::Choose(mode, id) => {
             let chosen = Some(id);

@@ -15,6 +15,10 @@ pub(super) fn watch(cx: &mut gpui::App, model: &gpui::Entity<super::Overview>) {
     if crate::acceptance::replaying() {
         return;
     }
+    #[cfg(feature = "remote")]
+    if crate::serve::active() {
+        return;
+    }
     let mut shown = 0;
     cx.observe(model, move |model, cx| {
         let model = model.read(cx);
