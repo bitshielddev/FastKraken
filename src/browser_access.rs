@@ -1,6 +1,6 @@
 mod page;
 
-pub(crate) use page::{Action, Page, commands, dispatch, preferences, pretend, shown, sign, toolbar};
+pub(crate) use page::{Action, DOUBLE_PRESS, Page, commands, dispatch, preferences, pretend, shown, sign, toolbar};
 
 use crate::{
     askpass, cli, rewrite,

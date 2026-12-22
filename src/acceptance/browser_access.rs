@@ -1,6 +1,6 @@
 use super::{Replay, Result, init, record};
 use crate::{
-    browser_access::{self, Action as Access, Failure, State},
+    browser_access::{self, Action as Access, DOUBLE_PRESS, Failure, State},
     cli, commands, handoff, notice,
     preferences::{self, Section},
     serve, settings,
@@ -169,6 +169,21 @@ impl Replay<'_> {
         Ok(self.tab.update(self.cx, |tab, window, _| tab.ui.preferences.browser.at_control(window))?)
     }
 
+    async fn to_control(&mut self) -> Result<()> {
+        for _ in 0..40 {
+            if self.at_control()? {
+                return Ok(());
+            }
+            self.key("tab")?;
+        }
+        Err("Tab does not reach the button that starts and stops".into())
+    }
+
+    async fn press_apart(&mut self, action: Action) -> Result<()> {
+        self.cx.background_executor().timer(DOUBLE_PRESS).await;
+        self.action(action)
+    }
+
     fn page_open(&mut self) -> Result<bool> {
         Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.preferences.open() && tab.ui.preferences.section() == Section::Browser)?)
     }
@@ -186,7 +201,7 @@ impl Replay<'_> {
             command.args(["-c", LEFT, "sh", &port.to_string()]);
             command
         });
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_is("the end of the server", |state| matches!(state, State::Ended(_))).await?;
         self.action(Action::Preferences(preferences::Action::Close))?;
         self.until("the notice about the end", |tab| {
@@ -230,16 +245,12 @@ impl Replay<'_> {
         self.start("BRW02");
         let port = free_port()?;
         self.use_port(Some(port));
-        for _ in 0..40 {
-            if self.at_control()? {
-                break;
-            }
-            self.key("tab")?;
-        }
-        if !self.at_control()? {
-            return Err("Tab does not reach the Start button".into());
-        }
+        self.to_control().await?;
         self.key("enter")?;
+        self.key("enter")?;
+        if self.access() != State::Starting {
+            return Err(format!("After Enter twice on Start browser access is {:?}", self.access()).into());
+        }
         self.action(act(Access::Start))?;
         self.access_on(port, false).await?;
         let address = self.address().ok_or("No address while browser access is on")?;
@@ -309,7 +320,7 @@ impl Replay<'_> {
         if !rows.iter().any(|row| row.id == "app.stop-browser") || !self.page_open()? {
             return Err("Stopping from the palette is not offered or leaves the page".into());
         }
-        self.action(act(Access::Stop))?;
+        self.press_apart(act(Access::Stop)).await?;
         self.access_is("off", |state| *state == State::Off).await?;
         let farewell = visitor.farewell()?;
         if !farewell.contains("Browser access was stopped on the Mac.") {
@@ -318,13 +329,17 @@ impl Replay<'_> {
         let refused = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).err().map(|error| error.kind());
         let offered = self.offered_commands()?;
         let sign = self.cx.update(|cx| browser_access::sign(cx));
+        self.action(act(Access::Start))?;
+        if self.access() != State::Off {
+            return Err("The second press of a double press on Stop started browser access again".into());
+        }
         if refused != Some(ErrorKind::ConnectionRefused) || offered != ["app.browser"] || sign.is_some() || self.address().is_some() {
             return Err(format!("After Stop: {refused:?}, {offered:?}, {sign:?}").into());
         }
         self.pass();
 
         self.start("BRW06");
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_on(port, false).await?;
         let renewed = self.address().ok_or("No address after the second start")?;
         let (_, old) = Visitor::admitted(port, &secret)?;
@@ -335,7 +350,7 @@ impl Replay<'_> {
         self.access_on(port, true).await?;
         second.close()?;
         self.access_on(port, false).await?;
-        self.action(Action::Run("app.stop-browser"))?;
+        self.press_apart(Action::Run("app.stop-browser")).await?;
         self.access_is("off", |state| *state == State::Off).await?;
         if !self.page_open()? {
             return Err("The command that stops browser access closed Preferences".into());
@@ -346,7 +361,7 @@ impl Replay<'_> {
         let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let taken = held.local_addr()?.port();
         self.use_port(Some(taken));
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_is("the taken port", |state| matches!(state, State::Failed(Failure::PortTaken { port, .. }) if *port == taken)).await?;
         let State::Failed(Failure::PortTaken { free: Some(free), .. }) = self.access() else {
             return Err("No other port was offered".into());
@@ -355,20 +370,28 @@ impl Replay<'_> {
         if kept != Some(taken) || free == taken {
             return Err(format!("The port was changed silently to {kept:?}").into());
         }
-        self.action(act(Access::StartAt(free)))?;
+        self.to_control().await?;
+        self.key("shift-tab")?;
+        if self.at_control()? {
+            return Err("Shift-Tab does not reach the button for another port".into());
+        }
+        self.key("enter")?;
         self.access_on(free, false).await?;
+        if !self.at_control()? {
+            return Err("The focus was lost after another port had been chosen".into());
+        }
         if self.cx.update(|cx| settings::settings(cx).browser_port) != Some(free) {
             return Err("The chosen port was not kept".into());
         }
-        self.action(act(Access::Stop))?;
+        self.press_apart(act(Access::Stop)).await?;
         self.access_is("off", |state| *state == State::Off).await?;
         self.use_port(Some(taken));
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_is("the port still taken", |state| matches!(state, State::Failed(Failure::PortTaken { .. }))).await?;
         drop(held);
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_on(taken, false).await?;
-        self.action(act(Access::Stop))?;
+        self.press_apart(act(Access::Stop)).await?;
         self.access_is("off", |state| *state == State::Off).await?;
         self.pass();
 
@@ -382,21 +405,21 @@ impl Replay<'_> {
             command.env(serve::CLIENT, &empty);
             command
         });
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_is("the missing page", |state| *state == State::Failed(Failure::PageMissing)).await?;
         self.pass();
 
         self.start("BRW09");
         self.lost().await?;
-        self.action(act(Access::Start))?;
+        self.press_apart(act(Access::Start)).await?;
         self.access_on(port, false).await?;
         if self.end_notice()?.is_some() || !self.page_open()? {
             return Err("Starting again left the notice about the end or did not open the page".into());
         }
-        self.action(act(Access::Stop))?;
+        self.press_apart(act(Access::Stop)).await?;
         self.access_is("off", |state| *state == State::Off).await?;
         let notice = self.lost().await?;
-        self.action(Action::Notice(notice::Action::Take(notice, 0)))?;
+        self.press_apart(Action::Notice(notice::Action::Take(notice, 0))).await?;
         self.access_on(port, false).await?;
         if self.end_notice()?.is_some() || !self.page_open()? {
             return Err("Start again in the notice left it or did not open the page".into());

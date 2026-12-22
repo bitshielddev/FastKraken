@@ -18,6 +18,7 @@ use std::{
     ops::Range,
     process::{Command as Program, Stdio},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 const ABOUT: &str = "Use FastKraken in Chrome, on this Mac or on another device. Your repositories stay on this Mac. The browser shows its own tabs, starting from the ones open on the Mac, and shares repositories and preferences.";
@@ -28,6 +29,7 @@ const SOMEBODY: &str = "A browser is connected.";
 const TUNNEL: &str = "ssh -N -o ServerAliveInterval=15 -o ExitOnForwardFailure=yes";
 const ANY_MAC: &str = "you@your-mac.local";
 const ROOM: f32 = 1000.;
+pub(crate) const DOUBLE_PRESS: Duration = Duration::from_millis(600);
 const SQUARE: f32 = 4.;
 const BORDER: usize = 4;
 
@@ -86,6 +88,7 @@ pub(crate) struct Page {
     control: FocusHandle,
     code: Option<Squares>,
     destination: Option<String>,
+    pressed: Option<(bool, Instant)>,
     _heard: Subscription,
 }
 
@@ -104,7 +107,7 @@ impl Page {
             }
             cx.notify();
         });
-        Self { control: cx.focus_handle().tab_stop(true), code: None, destination: None, _heard: heard }
+        Self { control: cx.focus_handle().tab_stop(true), code: None, destination: None, pressed: None, _heard: heard }
     }
 
     pub(crate) fn close(&mut self) {
@@ -120,11 +123,27 @@ impl Page {
     }
 }
 
+fn doubled(pressed: &mut Option<(bool, Instant)>, start: bool, now: Instant) -> bool {
+    let doubled = pressed.is_some_and(|(before, at)| before != start && now.duration_since(at) < DOUBLE_PRESS);
+    *pressed = Some((start != doubled, now));
+    doubled
+}
+
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
+    let start_or_stop = match action {
+        Action::Start | Action::StartAt(_) => Some(true),
+        Action::Stop => Some(false),
+        _ => None,
+    };
+    let page = &mut tab.ui.preferences.browser;
+    if start_or_stop.is_some_and(|start| doubled(&mut page.pressed, start, Instant::now())) {
+        return;
+    }
     match action {
         Action::Start | Action::StartAt(_) => {
             if let Action::StartAt(port) = action {
                 Settings::update(cx, |settings| settings.browser_port = Some(port));
+                window.focus(&tab.ui.preferences.browser.control, cx);
             }
             let page = &tab.ui.preferences;
             if !page.open() || page.section() != Section::Browser {
@@ -497,6 +516,20 @@ mod tests {
             taken(Some(8152)).offers,
             [("Use port 8152".to_owned(), Action::StartAt(8152)), ("Try again".to_owned(), Action::Start)]
         );
+    }
+
+    #[test]
+    fn the_second_press_of_a_double_press_does_not_undo_the_first() {
+        let began = Instant::now();
+        let mut pressed = None;
+        let mut meant = |start, after| !doubled(&mut pressed, start, began + Duration::from_millis(after));
+        assert!(meant(true, 0));
+        assert!(meant(true, 100), "the same again changes nothing and is let through");
+        assert!(!meant(false, 350));
+        assert!(!meant(false, 900), "a row of presses is one");
+        assert!(meant(false, 1500));
+        assert!(!meant(true, 1700));
+        assert!(meant(true, 2300));
     }
 
     #[test]
