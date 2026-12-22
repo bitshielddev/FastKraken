@@ -12,9 +12,10 @@ const LONGEST_SILENCE = 4000;
 const LONGEST_ANSWER = 4000;
 const LONGEST_GREETING = 10000;
 const CURSOR = /^[a-z-]{1,20}$/;
-const STRANGER = "This address is no longer valid. Open the address the app printed when it started.";
+const STRANGER = "This address is no longer valid. Copy the new one in FastKraken, under Preferences, Browser access.";
 
 const options = new URLSearchParams(location.search);
+const invited = options.has("token");
 const token = options.get("token") ?? sessionStorage.getItem(TOKEN_KEY) ?? history.state?.token ?? "";
 const stage = document.getElementById("stage");
 const notices = createNotices();
@@ -167,6 +168,7 @@ async function post(kind, body) {
 
 async function afterFirstFrame() {
   lens.invite();
+  if (!invited) return;
   if (options.get("shot") === "1") {
     const wait = Number(options.get("shot_after") ?? 0);
     if (wait > 0) await new Promise((done) => setTimeout(done, wait));

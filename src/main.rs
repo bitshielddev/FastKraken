@@ -15,6 +15,9 @@ mod autostash;
 mod blame;
 mod branch;
 mod browse;
+#[cfg(feature = "remote")]
+#[allow(dead_code)]
+mod browser_access;
 mod changes;
 mod cli;
 mod cleanup;
@@ -2191,6 +2194,8 @@ const FLAGS: &[&str] = &[
     "--hold",
     #[cfg(feature = "remote")]
     serve::FLAG,
+    #[cfg(feature = "remote")]
+    serve::FROM_APP,
 ];
 
 fn unknown_flag(args: &[std::ffi::OsString]) -> Option<String> {
@@ -2248,6 +2253,8 @@ fn main() {
     let serve = serve::requested(&all);
     #[cfg(feature = "remote")]
     let serving = serve.is_some();
+    #[cfg(feature = "remote")]
+    let all = all.into_iter().filter(|arg| arg != serve::FROM_APP).collect::<Vec<_>>();
     #[cfg(not(feature = "remote"))]
     let serving = false;
     let mut args = all.into_iter();
@@ -2346,6 +2353,8 @@ fn main() {
             overview::remember(cx);
             tabs::remember_reading(cx);
             settings::flush(cx);
+            #[cfg(feature = "remote")]
+            browser_access::let_go(cx);
             repository::stop_running();
             askpass::stop();
             instance::stop();
@@ -2447,6 +2456,7 @@ mod tests {
         assert_eq!(unknown(&["--acceptance-readers"]).as_deref(), Some("--acceptance-readers"));
         assert_eq!(unknown(&["--acceptance-overviews"]).as_deref(), Some("--acceptance-overviews"));
         assert_eq!(unknown(&["--serve"]).is_none(), cfg!(feature = "remote"));
+        assert_eq!(unknown(&["--serve", "--from-app"]).is_none(), cfg!(feature = "remote"));
     }
 
     #[test]

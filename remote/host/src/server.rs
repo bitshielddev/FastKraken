@@ -1,12 +1,13 @@
 use std::convert::Infallible;
-use std::io::IsTerminal;
+use std::fmt;
+use std::io::{ErrorKind, IsTerminal};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Error, Result, ensure};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{FromRequestParts, Request};
@@ -19,7 +20,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use qrcode::render::unicode::Dense1x2;
-use qrcode::{EcLevel, QrCode};
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -34,6 +34,7 @@ use crate::stream::{Watched, Written};
 
 pub const DEFAULT_PORT: u16 = 8137;
 pub const SHOTS_VARIABLE: &str = "FASTKRAKEN_REMOTE_SHOTS";
+pub(crate) const HAS_QUIT: &str = "The application has quit.";
 
 const MOST_CONNECTIONS: usize = 64;
 const LARGEST_HEAD: usize = 16 * 1024;
@@ -65,7 +66,7 @@ pub enum Event {
     Connected { id: u64, sink: SocketSink },
     Message { id: u64, message: ClientMessage },
     Disconnected { id: u64 },
-    Stop,
+    Stop { reason: &'static str },
 }
 
 pub struct SocketSink(UnboundedSender<Outgoing>);
@@ -75,6 +76,31 @@ impl Sink for SocketSink {
         self.0.send(message).ok();
     }
 }
+
+#[derive(Clone)]
+pub struct Stopper(async_channel::Sender<Event>);
+
+impl Stopper {
+    pub fn stop(&self, reason: &'static str) {
+        self.0.send_blocking(Event::Stop { reason }).ok();
+    }
+}
+
+#[derive(Debug)]
+pub enum StartError {
+    PortTaken(Error),
+    PageMissing(Error),
+    Other(Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::PortTaken(error) | Self::PageMissing(error) | Self::Other(error)) = self;
+        write!(formatter, "{error:#}")
+    }
+}
+
+impl std::error::Error for StartError {}
 
 struct Shots {
     folder: PathBuf,
@@ -93,21 +119,33 @@ struct Context {
 pub struct Server {
     port: u16,
     token: Arc<Token>,
+    stopper: Stopper,
     pub(crate) events: async_channel::Receiver<Event>,
 }
 
+fn listen(port: u16) -> Result<std::net::TcpListener, StartError> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    std::net::TcpListener::bind(address).map_err(|error| {
+        let kind = if error.kind() == ErrorKind::AddrInUse { StartError::PortTaken } else { StartError::Other };
+        kind(Error::new(error).context(format!("cannot listen on {address}")))
+    })
+}
+
 impl Server {
-    pub fn start(options: Options) -> Result<Self> {
+    pub fn start(options: Options) -> Result<Self, StartError> {
         Self::start_with(options, LIMITS)
     }
 
-    fn start_with(options: Options, limits: Limits) -> Result<Self> {
-        let files = StaticFiles::read(&options.client)?;
-        if let Some(folder) = &options.shots {
+    fn start_with(options: Options, limits: Limits) -> Result<Self, StartError> {
+        let files = StaticFiles::read(&options.client).map_err(StartError::PageMissing)?;
+        let listener = listen(options.port)?;
+        Self::serve(listener, files, options.shots, limits).map_err(StartError::Other)
+    }
+
+    fn serve(listener: std::net::TcpListener, files: StaticFiles, shots: Option<PathBuf>, limits: Limits) -> Result<Self> {
+        if let Some(folder) = &shots {
             ensure!(folder.is_dir(), "{SHOTS_VARIABLE} does not name a folder: {}", folder.display());
         }
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
-        let listener = std::net::TcpListener::bind(address).with_context(|| format!("cannot listen on {address}"))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let token = Arc::new(Token::random()?);
@@ -116,30 +154,35 @@ impl Server {
             challenges: Challenges::new(token.clone(), std::time::Instant::now()),
             limits,
             files,
-            shots: options.shots.map(|folder| Shots { folder, count: AtomicU32::new(0) }),
+            shots: shots.map(|folder| Shots { folder, count: AtomicU32::new(0) }),
             events: sender,
             connections: AtomicU64::new(0),
         });
         std::thread::Builder::new().name("remote files".into()).spawn(context.files.pack())?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let stop = context.events.clone();
+        let stopper = Stopper(context.events.clone());
+        let stop = stopper.clone();
         std::thread::Builder::new().name("remote server".into()).spawn(move || {
             if let Err(error) = runtime.block_on(run(listener, context)) {
                 note!("remote: the server has stopped: {error}");
             }
-            stop.send_blocking(Event::Stop).ok();
+            stop.stop(HAS_QUIT);
         })?;
-        Ok(Self { port, token, events })
+        Ok(Self { port, token, stopper, events })
     }
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/?token={}", self.port, self.token.reveal())
     }
 
+    pub fn stopper(&self) -> Stopper {
+        self.stopper.clone()
+    }
+
     pub fn announce(&self) {
         let url = self.url();
         note!("{url}\n");
-        if let Ok(code) = QrCode::with_error_correction_level(&url, EcLevel::L) {
+        if let Some(code) = crate::qr::code(&url) {
             let coloured = std::io::stderr().is_terminal();
             for line in code.render::<Dense1x2>().build().lines() {
                 if coloured {
@@ -199,7 +242,7 @@ async fn stop_on_signal(events: async_channel::Sender<Event>) {
     };
     asked().await;
     tokio::select! {
-        _ = events.send(Event::Stop) => asked().await,
+        _ = events.send(Event::Stop { reason: HAS_QUIT }) => asked().await,
         _ = asked() => {}
     }
     std::process::exit(1);
@@ -405,10 +448,15 @@ mod tests {
         stall: Duration::from_millis(500),
     };
 
-    fn start(name: &str) -> Server {
+    fn page(name: &str) -> PathBuf {
         let client = std::env::temp_dir().join(format!("fk-remote-server-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&client).unwrap();
         std::fs::write(client.join("index.html"), "<!doctype html>").unwrap();
+        client
+    }
+
+    fn start(name: &str) -> Server {
+        let client = page(name);
         std::fs::write(client.join("large.bin"), vec![0; LARGE]).unwrap();
         let server = Server::start_with(Options { port: 0, client: client.clone(), shots: None }, SHORT).unwrap();
         std::fs::remove_dir_all(client).unwrap();
@@ -440,6 +488,28 @@ mod tests {
         }
         assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
         stream
+    }
+
+    #[test]
+    fn a_taken_port_and_a_missing_page_are_told_apart() {
+        let client = page("refused");
+        let other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let refused = |client: &PathBuf| Server::start(Options { port, client: client.clone(), shots: None }).err().unwrap();
+        let taken = refused(&client);
+        assert!(matches!(taken, StartError::PortTaken(_)), "{taken:?}");
+        assert!(taken.to_string().starts_with(&format!("cannot listen on 127.0.0.1:{port}: ")), "{taken}");
+        std::fs::remove_file(client.join("index.html")).unwrap();
+        assert!(matches!(refused(&client), StartError::PageMissing(_)));
+        std::fs::remove_dir_all(&client).unwrap();
+        assert!(matches!(refused(&client), StartError::PageMissing(_)));
+    }
+
+    #[test]
+    fn a_stop_from_outside_carries_its_reason() {
+        let server = start("stopped");
+        server.stopper().stop("enough");
+        assert!(matches!(server.events.recv_blocking(), Ok(Event::Stop { reason: "enough" })));
     }
 
     #[test]
