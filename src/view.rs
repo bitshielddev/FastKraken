@@ -704,6 +704,8 @@ pub enum Action {
     Repos(crate::repos::Action),
     Collections(crate::collections::Action),
     CommitOptions(crate::commit_options::Action),
+    #[cfg(feature = "remote")]
+    BrowserAccess(crate::browser_access::Action),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3365,6 +3367,9 @@ pub fn render<T: Desk>(
     }
     let ui = app.ui();
     let open = !ui.repo.is_empty();
+    let bar = toolbar(app, cx);
+    #[cfg(feature = "remote")]
+    let bar = crate::browser_access::toolbar(bar, window, cx);
     let root = div()
         .id("desk")
         .track_focus(&ui.focus)
@@ -3586,7 +3591,7 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Refs(crate::refs::Action::Escape), w, cx);
             }
         }))
-        .child(toolbar(app, cx))
+        .child(bar)
         .children(crate::tabs::render(app, cx));
 
     let body = if ui.preferences.open() {

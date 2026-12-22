@@ -1,3 +1,7 @@
+mod page;
+
+pub(crate) use page::{Action, Page, commands, dispatch, preferences, pretend, shown, sign, toolbar};
+
 use crate::{
     askpass, cli, rewrite,
     serve::{self, Line, Trouble},
@@ -11,6 +15,7 @@ use std::{
     collections::VecDeque,
     fmt,
     io::{self, BufRead, BufReader},
+    net::{Ipv4Addr, TcpListener},
     os::unix::process::CommandExt,
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     rc::Rc,
@@ -24,6 +29,7 @@ const NOT_FOR_THE_SERVER: [&str; 5] =
 const LAST_WORDS: usize = 3;
 const LONGEST_LINE: usize = 300;
 const LONGEST_REST: Duration = Duration::from_secs(1);
+const PORTS_TRIED: u16 = 50;
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -61,7 +67,7 @@ pub(crate) enum State {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
-    PortTaken(u16),
+    PortTaken { port: u16, free: Option<u16> },
     PageMissing,
     Other(String),
 }
@@ -110,7 +116,15 @@ pub(crate) fn start(port: u16, cx: &mut App) {
     let run = access.run;
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
-            cx.update(|cx| cx.default_global::<BrowserAccess>().hear(run, event));
+            cx.update(|cx| {
+                let had_ended = matches!(state(cx), State::Ended(_));
+                cx.default_global::<BrowserAccess>().hear(run, event);
+                if let State::Ended(reason) = state(cx)
+                    && !had_ended
+                {
+                    page::tell(&reason, cx);
+                }
+            });
         }
     })
     .detach();
@@ -186,7 +200,7 @@ impl BrowserAccess {
             (Event::Said(Line::Failed { kind, text }), State::Starting) => {
                 self.end();
                 self.state = State::Failed(match kind {
-                    Trouble::PortTaken => Failure::PortTaken(self.port),
+                    Trouble::PortTaken => Failure::PortTaken { port: self.port, free: free_after(self.port) },
                     Trouble::PageMissing => Failure::PageMissing,
                     Trouble::Other => Failure::Other(text),
                 });
@@ -204,6 +218,10 @@ impl BrowserAccess {
             }
         }
     }
+}
+
+fn free_after(port: u16) -> Option<u16> {
+    (port.checked_add(1)?..=port.saturating_add(PORTS_TRIED)).find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
 }
 
 fn command(port: u16) -> Result<Command, String> {
@@ -396,13 +414,23 @@ mod tests {
     #[test]
     fn a_server_that_cannot_start_says_why() {
         let failed = |kind| ended(&format!(r#"echo '{{"type":"failed","kind":"{kind}","text":"because"}}'; exit 1"#));
-        assert_eq!(failed("port_taken"), State::Failed(Failure::PortTaken(PORT)));
+        let taken = failed("port_taken");
+        assert!(matches!(taken, State::Failed(Failure::PortTaken { port: PORT, free: Some(free) }) if free > PORT), "{taken:?}");
         assert_eq!(failed("page_missing"), State::Failed(Failure::PageMissing));
         assert_eq!(failed("other"), State::Failed(Failure::Other("because".into())));
         let mut access = BrowserAccess { command: Rc::new(|_| Ok(Command::new("/nowhere"))), ..BrowserAccess::default() };
         assert!(access.begin(PORT).is_none());
         assert!(matches!(&access.state, State::Failed(Failure::Other(text)) if !text.is_empty()), "{:?}", access.state);
         assert!(access.can_start());
+    }
+
+    #[test]
+    fn the_next_port_that_nobody_holds_is_offered() {
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let taken = held.local_addr().unwrap().port();
+        assert_ne!(free_after(taken - 1), Some(taken));
+        assert!(free_after(taken).is_none_or(|free| free > taken && free - taken <= PORTS_TRIED));
+        assert_eq!(free_after(u16::MAX), None);
     }
 
     #[test]

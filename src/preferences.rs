@@ -36,6 +36,8 @@ pub(crate) enum Section {
     Diff,
     Tools,
     OpenAi,
+    #[cfg(feature = "remote")]
+    Browser,
     Shortcuts,
     Repository,
 }
@@ -53,6 +55,8 @@ impl Section {
             Section::Diff => "Diff".into(),
             Section::Tools => "External tools".into(),
             Section::OpenAi => "OpenAI".into(),
+            #[cfg(feature = "remote")]
+            Section::Browser => "Browser access".into(),
             Section::Shortcuts => "Shortcuts".into(),
             Section::Repository => ui.repo.clone(),
         }
@@ -71,8 +75,12 @@ pub(crate) fn sections(repository: bool) -> Vec<Section> {
         Section::Diff,
         Section::Tools,
         Section::OpenAi,
+        #[cfg(feature = "remote")]
+        Section::Browser,
         Section::Shortcuts,
     ];
+    #[cfg(feature = "remote")]
+    listed.retain(|section| *section != Section::Browser || !settings::serving());
     if repository {
         listed.push(Section::Repository);
     }
@@ -96,6 +104,8 @@ pub(crate) enum Action {
 
 pub(crate) struct State {
     pub(crate) agent: crate::agent_ui::Settings,
+    #[cfg(feature = "remote")]
+    pub(crate) browser: crate::browser_access::Page,
     open: bool,
     section: Section,
     pub(crate) branch: Entity<CommitInput>,
@@ -115,6 +125,8 @@ impl State {
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         Self {
             agent: crate::agent_ui::Settings::new(cx),
+            #[cfg(feature = "remote")]
+            browser: crate::browser_access::Page::new(cx),
             open: false,
             section: Section::General,
             branch,
@@ -137,6 +149,11 @@ impl State {
 
     pub(crate) fn saved(&self) -> Option<&Result<Vec<Entry>, String>> {
         self.saved.as_ref()
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn scroll_to_end(&self) {
+        self.page_scroll.scroll_to_bottom();
     }
 
     pub(crate) fn shows_branch(&self) -> bool {
@@ -177,6 +194,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Close => {
             tab.ui.preferences.open = false;
             tab.ui.preferences.agent.close();
+            #[cfg(feature = "remote")]
+            tab.ui.preferences.browser.close();
             crate::publish::hide_account(tab);
             view::focus(&tab.ui, window, cx);
         }
@@ -243,6 +262,8 @@ fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
     let was = state.section;
     state.section = section;
     if was == Section::Repository { state.agent.close(); }
+    #[cfg(feature = "remote")]
+    if section != Section::Browser { state.browser.close(); }
     state.list_scroll.scroll_to_item(row_of(section));
     if was == Section::Accounts && section != Section::Accounts {
         crate::publish::hide_account(tab);
@@ -258,6 +279,8 @@ fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
         }
         Section::Diff => crate::diff_text::look(tab, cx),
         Section::OpenAi => crate::openai::shown(tab, cx),
+        #[cfg(feature = "remote")]
+        Section::Browser => crate::browser_access::shown(tab, cx),
         Section::Repository => {
             crate::agent_ui::show(tab, cx);
             crate::lfs::read_patterns(tab, cx);
@@ -418,6 +441,8 @@ pub(crate) fn page<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 Section::Diff => crate::diff_text::preferences(ui, cx),
                 Section::Tools => crate::tools::preferences(ui, cx),
                 Section::OpenAi => crate::openai::preferences(ui, cx),
+                #[cfg(feature = "remote")]
+                Section::Browser => crate::browser_access::preferences(ui, cx),
                 _ => repository(ui, cx),
             };
             div()
@@ -838,11 +863,13 @@ mod tests {
                 Section::Diff,
                 Section::Tools,
                 Section::OpenAi,
+                #[cfg(feature = "remote")]
+                Section::Browser,
                 Section::Shortcuts
             ]
         );
         assert_eq!(sections(true).last(), Some(&Section::Repository));
-        assert_eq!(sections(true).len(), 12);
+        assert_eq!(sections(true).len(), if cfg!(feature = "remote") { 13 } else { 12 });
     }
 
     #[test]
@@ -902,7 +929,14 @@ mod tests {
         assert_eq!(command.shortcut, Some("cmd-,"));
         assert_eq!(command.bar, Some(Bar::App));
         let app: Vec<_> = commands::in_bar(Bar::App).into_iter().map(|c| c.id).collect();
-        assert_eq!(app, ["app.about", "app.updates", "app.preferences", "app.install-command"]);
+        assert_eq!(app, [
+            "app.about",
+            "app.updates",
+            "app.preferences",
+            #[cfg(feature = "remote")]
+            "app.browser",
+            "app.install-command"
+        ]);
         assert_eq!(commands::bar_index(Bar::App, "app.preferences"), Some(3));
         let forget = commands::find("app.forget-credentials").expect("the forget command");
         assert_eq!(forget.bar, None);

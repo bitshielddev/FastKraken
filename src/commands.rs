@@ -324,6 +324,8 @@ pub(crate) fn all() -> impl Iterator<Item = &'static Command> {
         crate::diagnostics::COMMANDS,
         crate::updates::COMMANDS,
         crate::preferences::COMMANDS,
+        #[cfg(feature = "remote")]
+        crate::browser_access::commands(),
         crate::appearance::COMMANDS,
         crate::identity::COMMANDS,
         crate::keys::COMMANDS,
@@ -1163,7 +1165,14 @@ mod tests {
     #[test]
     fn the_menu_bar_lists_its_commands_by_group() {
         let ids = |bar| in_bar(bar).into_iter().map(|command| command.id).collect::<Vec<_>>();
-        assert_eq!(ids(Bar::App), ["app.about", "app.updates", "app.preferences", "app.install-command"]);
+        assert_eq!(ids(Bar::App), [
+            "app.about",
+            "app.updates",
+            "app.preferences",
+            #[cfg(feature = "remote")]
+            "app.browser",
+            "app.install-command"
+        ]);
         assert_eq!(
             ids(Bar::File),
             [

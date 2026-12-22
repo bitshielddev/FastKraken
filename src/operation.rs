@@ -1267,6 +1267,8 @@ pub(crate) fn disturbs(action: &view::Action) -> bool {
         | A::Navigate(_)
         | A::Journal(_)
         | A::Worktree(_) => true,
+        #[cfg(feature = "remote")]
+        A::BrowserAccess(_) => true,
         A::Lfs(action) => action.during_operation(),
         A::Files(action) => action.during_operation(),
         A::Maintenance(action) => action.during_operation(),

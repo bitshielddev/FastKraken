@@ -323,6 +323,7 @@ pub struct Btn {
     tip: Option<SharedString>,
     warn: bool,
     bare: bool,
+    lit: bool,
 }
 
 pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Btn {
@@ -341,6 +342,7 @@ pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Btn {
         tip: None,
         warn: false,
         bare: false,
+        lit: false,
     }
 }
 
@@ -401,6 +403,11 @@ impl Btn {
         self.warn = warn;
         self
     }
+    #[cfg(feature = "remote")]
+    pub fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
+        self
+    }
     pub fn bare(mut self, bare: bool) -> Self {
         self.bare = bare && self.icon.is_some() && !self.label.is_empty();
         if self.bare {
@@ -430,6 +437,7 @@ impl Btn {
         };
         let icon_color = match self.tone {
             Tone::Primary | Tone::Danger | Tone::Destructive => fg,
+            _ if self.lit => palette().accent,
             _ => palette().text_2,
         };
         let enabled = self.enabled;

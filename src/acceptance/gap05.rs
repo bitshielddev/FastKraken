@@ -829,6 +829,8 @@ impl Replay<'_> {
                     Section::Diff,
                     Section::Tools,
                     Section::OpenAi,
+                    #[cfg(feature = "remote")]
+                    Section::Browser,
                     Section::Shortcuts,
                     Section::Repository,
                 ]

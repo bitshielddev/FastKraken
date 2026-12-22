@@ -352,8 +352,15 @@ mod tests {
     #[test]
     fn install_is_in_the_fastkraken_menu_after_preferences() {
         let ids: Vec<_> = crate::commands::in_bar(Bar::App).into_iter().map(|command| command.id).collect();
-        assert_eq!(ids, ["app.about", "app.updates", "app.preferences", "app.install-command"]);
-        assert_eq!(crate::commands::bar_index(Bar::App, "app.install-command"), Some(4));
+        assert_eq!(ids, [
+            "app.about",
+            "app.updates",
+            "app.preferences",
+            #[cfg(feature = "remote")]
+            "app.browser",
+            "app.install-command"
+        ]);
+        assert_eq!(crate::commands::bar_index(Bar::App, "app.install-command"), Some(if cfg!(feature = "remote") { 5 } else { 4 }));
         let command = crate::commands::find("app.install-command").unwrap();
         assert_eq!(crate::commands::title_case("Install command line tool…"), "Install Command Line Tool…");
         assert_eq!(command.shortcut, None);

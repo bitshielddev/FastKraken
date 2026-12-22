@@ -16,7 +16,6 @@ mod blame;
 mod branch;
 mod browse;
 #[cfg(feature = "remote")]
-#[allow(dead_code)]
 mod browser_access;
 mod changes;
 mod cli;
@@ -1719,7 +1718,17 @@ impl Tab {
                 find::dispatch(self, find::Action::Front, window, cx);
                 return;
             }
-            if self.ui.preferences.open() && !matches!(id, "app.palette" | "app.shortcuts" | "app.reader-help" | "app.about" | "app.updates") {
+            let stays = matches!(
+                id,
+                "app.palette"
+                    | "app.shortcuts"
+                    | "app.reader-help"
+                    | "app.about"
+                    | "app.updates"
+                    | "app.stop-browser"
+                    | "app.copy-browser-address"
+            );
+            if self.ui.preferences.open() && !stays {
                 preferences::dispatch(self, preferences::Action::Close, window, cx);
                 if id == "app.preferences" || closing {
                     return;
@@ -1782,6 +1791,8 @@ impl Tab {
                 | Action::Guide(_)
                 | Action::Links(_)
         );
+        #[cfg(feature = "remote")]
+        let chrome = chrome || matches!(action, Action::BrowserAccess(_));
         if self.ui.prompt.open() {
             let choosing = matches!(action, Action::Worktree(worktree::Action::ChooseFolder));
             if !chrome && !choosing && !matches!(action, Action::Prompt(_) | Action::Open | Action::Refresh) {
@@ -2066,6 +2077,8 @@ impl Tab {
             Action::Links(action) => links::dispatch(self, action, window, cx),
             Action::Repos(action) => repos::dispatch(self, action, window, cx),
             Action::Collections(action) => collections::dispatch(self, action, window, cx),
+            #[cfg(feature = "remote")]
+            Action::BrowserAccess(action) => browser_access::dispatch(self, action, window, cx),
             Action::Palette(action) => palette::dispatch(self, action, window, cx),
             Action::ToggleSidebar => {
                 let hidden = !self.ui.sidebar_hidden;

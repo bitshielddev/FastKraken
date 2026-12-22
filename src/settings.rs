@@ -122,6 +122,9 @@ pub(crate) struct Settings {
     #[serde(deserialize_with = "storage::lenient")]
     #[serde(skip_serializing_if = "crate::reader::Format::is_default")]
     pub(crate) walkthrough: crate::reader::Format,
+    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) browser_port: Option<u16>,
 }
 
 impl Settings {
@@ -194,6 +197,7 @@ impl Default for Settings {
             check_spelling: true,
             reader: crate::reader::Look::default(),
             walkthrough: crate::reader::Format::default(),
+            browser_port: None,
         }
     }
 }
@@ -1043,6 +1047,7 @@ pub(crate) mod tests {
             check_spelling: false,
             reader: crate::reader::Look { size: 17, wrap: false, numbers: false, marks: false, body: false, column: false, whole: true },
             walkthrough: crate::reader::Format::Markdown,
+            browser_port: Some(8138),
         };
         let memory = sample_memory();
         write_files(&folder.0, &settings, &memory, None).unwrap();

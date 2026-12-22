@@ -242,6 +242,11 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             crate::openai::pose(tab, argument, cx);
             None
         }
+        #[cfg(feature = "remote")]
+        "browser" => {
+            crate::browser_access::pretend(tab, argument, cx);
+            None
+        }
         "askshow" => Some(ask(Step::Open)),
         "askexact" => Some(ask(Step::Exact(argument != "back"))),
         "asktick" | "askuntick" | "asklook" => {
@@ -374,6 +379,8 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
                 "diff" => Section::Diff,
                 "tools" => Section::Tools,
                 "openai" => Section::OpenAi,
+                #[cfg(feature = "remote")]
+                "browser" => Section::Browser,
                 "shortcuts" => Section::Shortcuts,
                 "repository" => Section::Repository,
                 _ => Section::General,
