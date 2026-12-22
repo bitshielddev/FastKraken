@@ -627,6 +627,7 @@ impl Probe {
         browser.key("!", Some("!"), shift).await;
         self.until(&mut browser, "hi!", |seen| seen.text == "hi!").await?;
         browser.wait("a moved caret", |browser| browser.caret().is_some_and(|caret| caret.x > start + 10.)).await?;
+        browser.watch(MOMENT).await;
         let wide = browser.caret().map_or(0., |caret| caret.x);
         browser.key("backspace", None, PLAIN).await;
         self.until(&mut browser, "hi", |seen| seen.text == "hi").await?;
