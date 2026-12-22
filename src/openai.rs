@@ -342,6 +342,11 @@ fn sign_in(tab: &mut Tab, office: Arc<Office>, who: Who, cx: &mut Context<Tab>) 
         tab.ui.openai.directory = None;
     }
     tab.ui.openai.turn(Page::Waiting(String::new()), cx);
+    #[cfg(feature = "remote")]
+    if crate::serve::active() {
+        let told = "OpenAI sends its answer to the Mac FastKraken runs on. From another computer, connect with an API key instead.";
+        tab.ui.notices.show(Notice::new(Tone::Info, "Finish this sign-in in a browser on that Mac", told).sticky());
+    }
     let new = matches!(who, Who::New { .. });
     let (attempt, heard) = signin::begin(office, who);
     tab.ui.openai.attempt = Some(attempt);
