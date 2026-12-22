@@ -134,8 +134,8 @@ pub(crate) fn stand_in(command: impl Fn(u16) -> Command + 'static, cx: &mut App)
 
 pub(crate) fn pose(state: State, address: Option<Address>, cx: &mut App) {
     let access = cx.default_global::<BrowserAccess>();
-    let run = access.run + 1;
-    *access = BrowserAccess { state, address, run, ..BrowserAccess::default() };
+    let (run, command) = (access.run + 1, access.command.clone());
+    *access = BrowserAccess { state, address, run, command, ..BrowserAccess::default() };
 }
 
 impl BrowserAccess {
