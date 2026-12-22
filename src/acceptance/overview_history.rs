@@ -36,8 +36,14 @@ impl Replay<'_> {
             target: crate::commands::Target::Commit(target.clone()),
             at: Default::default(),
         })))?;
-        self.action(Action::More)?;
         let expected = git(&root, &["log", "-1", &format!("--skip={PAGE}"), "--format=%H"])?;
+        let started = Instant::now();
+        while self.tab.read_with(self.cx, |tab, _| tab.ui.history.len() <= PAGE)? && started.elapsed() < Duration::from_secs(10) {
+            if self.tab.read_with(self.cx, |tab, _| !tab.loading_page)? {
+                self.action(Action::More)?;
+            }
+            self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
         self.until("the first unloaded commit is appended", move |tab| {
             tab.ui.history.get(PAGE - 1).map(|commit| &commit.oid) == before.as_ref()
                 && tab.ui.history.get(PAGE).is_some_and(|commit| commit.oid == expected.trim())

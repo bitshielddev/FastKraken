@@ -1563,8 +1563,10 @@ impl Replay<'_> {
         record(&root, "trail.txt", WAYPOINT, "Move main on")?;
         let head = oid(&root, "HEAD")?;
         self.open(&root)?;
-        self.until("Switcher open on main", |tab| tab.ui.repo == "Switcher" && tab.ui.history.len() == 2)
-            .await?;
+        self.until("Switcher open on main with its branches", |tab| {
+            tab.ui.repo == "Switcher" && tab.ui.history.len() == 2 && tab.ui.refs.branch("feature/map").is_some()
+        })
+        .await?;
         let draft = |tab: &Tab| tab.ui.refs.draft_target().map(|(kind, oid)| (kind, oid.to_owned()));
 
         self.select_commit(&first).await?;

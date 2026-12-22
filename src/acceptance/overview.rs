@@ -6,10 +6,12 @@ use crate::{
     settings::Memory,
 };
 use gpui::ScrollStrategy;
-use std::os::unix::fs::MetadataExt;
+use notify::{RecursiveMode, Watcher};
+use std::{os::unix::fs::MetadataExt, sync::mpsc};
 
 const MANY: usize = 30;
 pub(super) const CALM: Duration = Duration::from_millis(700);
+const REPORTED: Duration = Duration::from_secs(4);
 const BURST: usize = 1_000;
 const FILES: usize = 4_000;
 
@@ -176,13 +178,17 @@ impl Replay<'_> {
     }
 
     pub(super) async fn calm(&mut self, description: &str, predicate: impl Fn(&Overview) -> bool) -> Result<()> {
+        self.calm_for(CALM, description, predicate).await
+    }
+
+    async fn calm_for(&mut self, length: Duration, description: &str, predicate: impl Fn(&Overview) -> bool) -> Result<()> {
         let start = Instant::now();
         let mut since: Option<Instant> = None;
         loop {
             self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let ready = self.overview_read(|_, model, _| model.settled() && predicate(model))?;
             match since {
-                Some(at) if ready && at.elapsed() >= CALM => return Ok(()),
+                Some(at) if ready && at.elapsed() >= length => return Ok(()),
                 None if ready => since = Some(Instant::now()),
                 _ if !ready => since = None,
                 _ => {}
@@ -191,6 +197,29 @@ impl Replay<'_> {
                 return Err(format!("Timed out waiting for {description} with the status checks settled").into());
             }
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
+    }
+
+    async fn reported(&mut self, folder: &Path) -> Result<()> {
+        let folder = fs::canonicalize(folder)?;
+        let mark = folder.join("mark");
+        let (tell, told) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(tell)?;
+        watcher.watch(&folder, RecursiveMode::Recursive)?;
+        let started = Instant::now();
+        let mut written: Option<Instant> = None;
+        loop {
+            if written.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                fs::write(&mark, "mark\n")?;
+                written = Some(Instant::now());
+            }
+            if told.try_iter().flatten().any(|event| event.paths.contains(&mark)) {
+                return Ok(());
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                return Err("macOS did not report the files written so far".into());
+            }
+            self.pause(Duration::from_millis(20)).await?;
         }
     }
 
@@ -601,6 +630,7 @@ impl Replay<'_> {
         if unwatched != (0, true) {
             return Err(format!("The Library alone is watched live: {unwatched:?}").into());
         }
+        self.reported(&origins).await?;
         let live = self.watch_as("Live", &listed)?;
         self.until("the Live collection shown", |tab| tab.ui.repos.shown() == Some(live)).await?;
         self.calm("Larch and Rowan checked and watched", |model| {
@@ -613,7 +643,7 @@ impl Replay<'_> {
             shown(tab, cx, &larch).is_some_and(|(_, live)| cells(&live).3 == Some("1 changed"))
         })
         .await?;
-        self.calm("Larch settled after the edit", |_| true).await?;
+        self.calm_for(REPORTED, "Larch settled after the edit", |_| true).await?;
         let after = self.tally(&larch)?;
         if (after.processes, after.probes, after.counts) != (before.processes + 1, before.probes + 1, before.counts) {
             return Err(format!("Seeing Larch's edit cost {before:?} to {after:?}").into());
@@ -629,7 +659,7 @@ impl Replay<'_> {
             model.cache().record(&larch).is_some_and(|record| record.checks > before.checks && record.fetched.is_some())
         })
         .await?;
-        self.calm("Larch settled after FETCH_HEAD", |_| true).await?;
+        self.calm_for(REPORTED, "Larch settled after FETCH_HEAD", |_| true).await?;
         let after = self.tally(&larch)?;
         if fetched.is_some() || (after.processes, after.probes) != (before.processes, before.probes) {
             return Err(format!("A new FETCH_HEAD alone cost {before:?} to {after:?}, fetched before {fetched:?}").into());
@@ -640,7 +670,7 @@ impl Replay<'_> {
             shown(tab, cx, &rowan).is_some_and(|(_, live)| cells(&live).3 == Some("1 changed"))
         })
         .await?;
-        self.calm("Rowan settled after the edit", |_| true).await?;
+        self.calm_for(REPORTED, "Rowan settled after the edit", |_| true).await?;
         let after = self.tally(&rowan)?;
         let live = self.live(&rowan)?;
         if (after.processes, after.probes) != (before.processes + 1, before.probes + 1) || live.branch.0 != "Detached at v1.0" {
@@ -652,7 +682,7 @@ impl Replay<'_> {
         let before = self.tally(&larch)?;
         let traffic = self.overview_read(|_, model, _| model.traffic(&larch))?;
         burst(&larch.join("target/debug/deps"), "unit")?;
-        self.calm("the build folder asked about once", |model| model.cache().record(&larch).is_some_and(|record| record.questions > before.questions))
+        self.calm_for(REPORTED, "the build folder asked about once", |model| model.cache().record(&larch).is_some_and(|record| record.questions > before.questions))
             .await?;
         let asked = self.tally(&larch)?;
         let learned = self.overview_read(|_, model, _| model.traffic(&larch))?;
@@ -662,7 +692,7 @@ impl Replay<'_> {
         burst(&larch.join("target/debug/incremental"), "step")?;
         self.until_overview("the second build seen", |_, model, _| model.traffic(&larch).ignored > learned.ignored).await?;
         self.pause(CALM).await?;
-        self.calm("Larch settled after the second build", |_| true).await?;
+        self.calm_for(REPORTED, "Larch settled after the second build", |_| true).await?;
         let after = self.tally(&larch)?;
         let quiet = self.overview_read(|_, model, _| model.traffic(&larch))?;
         if after != asked || quiet.kept != learned.kept {
@@ -687,6 +717,7 @@ impl Replay<'_> {
         let services: Vec<PathBuf> = (1..=MANY).map(|number| many.join(format!("service-{number:02}"))).collect();
         self.action(Action::Repos(repos::Action::UseProjects(many.to_owned())))?;
         self.until("the services listed again", |tab| !tab.ui.repos.scanning() && tab.ui.repos.found().len() == MANY).await?;
+        self.reported(&dir.join("overview/live-origins")).await?;
         let gathered = self.watch_as("Services", &services)?;
         self.calm("the services checked and watched", |model| {
             model.watched().len() == MANY + 2
