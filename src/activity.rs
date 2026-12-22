@@ -233,7 +233,7 @@ fn arguments(command: &Command) -> Vec<String> {
 }
 
 pub(crate) fn redact(text: &str) -> String {
-    passwords(&userinfo(text))
+    ["password=", "token="].into_iter().fold(userinfo(text), |text, key| masked(&text, key))
 }
 
 fn userinfo(text: &str) -> String {
@@ -259,13 +259,12 @@ fn userinfo(text: &str) -> String {
     shown
 }
 
-fn passwords(text: &str) -> String {
-    const KEY: &str = "password=";
+fn masked(text: &str, key: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut shown = String::with_capacity(text.len());
     let (mut from, mut search) = (0, 0);
-    while let Some(found) = lower[search..].find(KEY) {
-        let start = search + found + KEY.len();
+    while let Some(found) = lower[search..].find(key) {
+        let start = search + found + key.len();
         let end = text[start..]
             .find(|c: char| c.is_whitespace() || "&;'\"".contains(c))
             .map_or(text.len(), |n| start + n);
@@ -817,6 +816,7 @@ mod tests {
             "fatal: unable to access 'https://•••@github.com/o/r.git/': 403\nPassword=•••&next"
         );
         assert_eq!(redact("To https://example.invalid/o/r.git"), "To https://example.invalid/o/r.git");
+        assert_eq!(redact("GET http://127.0.0.1:8150/?token=0123abcd refused"), "GET http://127.0.0.1:8150/?token=••• refused");
         assert_eq!(redact("git@example.invalid:o/r.git"), "git@example.invalid:o/r.git");
     }
 
