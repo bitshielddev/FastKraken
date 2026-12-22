@@ -19,7 +19,7 @@ const LONGEST_GREETING = 10000;
 const CURSOR = /^[a-z-]{1,20}$/;
 
 const options = new URLSearchParams(location.search);
-const token = options.get("token") ?? sessionStorage.getItem(TOKEN_KEY) ?? "";
+const token = options.get("token") ?? sessionStorage.getItem(TOKEN_KEY) ?? history.state?.token ?? "";
 const stage = document.getElementById("stage");
 const notices = createNotices();
 const stats = createStats(options.get("stats") === "1");
@@ -265,7 +265,7 @@ function connect() {
     sessionStorage.setItem(TOKEN_KEY, token);
     options.delete("token");
     const rest = options.toString();
-    history.replaceState(history.state, "", rest ? `${location.pathname}?${rest}` : location.pathname);
+    history.replaceState({ ...history.state, token }, "", rest ? `${location.pathname}?${rest}` : location.pathname);
     client.reset();
     const { width, height, scale } = page.view;
     send({ type: "hello", width, height, scale, mac: page.mac, touch: page.touch });

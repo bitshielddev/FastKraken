@@ -35,7 +35,7 @@ function listenToBack(page) {
 
   function guard() {
     if (guarded || page.options.has("token") || !navigator.userActivation?.isActive) return;
-    history.pushState({ guard: true }, "");
+    history.pushState({ ...history.state, guard: true }, "");
     guarded = true;
   }
 
