@@ -207,11 +207,11 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
         Action::Open if tab.repo.is_some() && ui.refs.draft.is_none() && !ui.prompt.open() => {
             state.open = true;
             ui.diff_open = false;
-            window.focus(&state.input.focus_handle(cx));
+            window.focus(&state.input.focus_handle(cx), cx);
         }
         Action::Close if state.open => {
             state.hide(cx);
-            view::focus(ui, window);
+            view::focus(ui, window, cx);
             if let Some(Selection::Commit(oid)) = ui.selection.clone() {
                 crate::reveal::dispatch(tab, crate::reveal::Action::Commit(oid), window, cx);
             }
@@ -240,7 +240,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             };
             if let Some(row) = row {
                 let oid = row.oid.clone();
-                view::focus(ui, window);
+                view::focus(ui, window, cx);
                 crate::reveal::dispatch(tab, crate::reveal::Action::Commit(oid), window, cx);
             }
         }
@@ -252,7 +252,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             state.in_graph = true;
             state.marked = state.shown().iter().map(|row| row.oid.clone()).collect();
             ui.diff_open = false;
-            window.focus(&state.input.focus_handle(cx));
+            window.focus(&state.input.focus_handle(cx), cx);
             let current = state.selected(ui.selection.as_ref()).unwrap_or(0);
             let oid = state.rows[current].oid.clone();
             crate::reveal::dispatch(tab, crate::reveal::Action::Commit(oid), window, cx);
@@ -263,7 +263,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             if let Some(index) = state.selected(ui.selection.as_ref()) {
                 state.scroll.scroll_to_item(index, ScrollStrategy::Center);
             }
-            window.focus(&state.input.focus_handle(cx));
+            window.focus(&state.input.focus_handle(cx), cx);
         }
         Action::Step(delta) if state.visible() => {
             let count = state.matches();
@@ -420,7 +420,7 @@ pub fn results<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                     }).collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(state.scroll.clone())
+            .track_scroll(&state.scroll)
             .flex_1()
             .min_h_0(),
         )

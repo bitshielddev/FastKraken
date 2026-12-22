@@ -312,7 +312,7 @@ pub(crate) fn scroll_lines(handle: &UniformListScrollHandle, action: Action) {
     let state = handle.0.borrow();
     let handle = &state.base_handle;
     let height = handle.bounds().size.height;
-    let bottom = -handle.max_offset().height;
+    let bottom = -handle.max_offset().y;
     let offset = handle.offset();
     let y = match action {
         Action::Home => px(0.),
@@ -324,7 +324,7 @@ pub(crate) fn scroll_lines(handle: &UniformListScrollHandle, action: Action) {
 }
 
 fn select(tab: &mut Tab, selection: Selection, window: &mut Window, cx: &mut Context<Tab>) {
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     tab.dispatch(view::Action::Select(selection), window, cx);
 }
 
@@ -516,7 +516,7 @@ fn sideways(tab: &mut Tab, zone: Zone, right: bool, window: &mut Window, cx: &mu
             }
         }
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     cx.notify();
 }
 

@@ -662,7 +662,7 @@ fn edit_remote(tab: &mut Tab, edit: RemoteEdit, window: &mut Window, cx: &mut Co
     state.message.clear();
     if let RemoteEdit::Rename(name) = &edit {
         set(&state.name, name, cx);
-        window.focus(&state.name.focus_handle(cx));
+        window.focus(&state.name.focus_handle(cx), cx);
     }
     state.remote_edit = Some(edit);
     cx.notify();
@@ -800,7 +800,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     if (tab.repo.is_none() && !account) || tab.ui.busy() {
         return;
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     match action {
         Action::Escape => {
             let state = &mut tab.ui.publish;
@@ -826,7 +826,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 crate::refs::dispatch(tab, crate::refs::Action::ToggleList, window, cx);
             } else {
                 tab.dispatch(view::Action::ViewChanges, window, cx);
-                window.focus(&tab.ui.input.focus_handle(cx));
+                window.focus(&tab.ui.input.focus_handle(cx), cx);
             }
             cx.notify();
         }

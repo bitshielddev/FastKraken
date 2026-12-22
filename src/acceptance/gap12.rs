@@ -199,7 +199,7 @@ impl Replay<'_> {
     async fn until_tab_total(&mut self, description: &str, count: usize, front: usize) -> Result<()> {
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let seen = self.tab.tabs(self.cx)?;
             if seen == (count, front) {
                 return Ok(());
@@ -1347,13 +1347,13 @@ impl Replay<'_> {
             return Err("The passphrase does not open the new key".into());
         }
 
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         let copy = self.tab.read_with(self.cx, |tab, _| {
             tab.ui.notices.items().iter().find(|n| n.title == "SSH key generated").and_then(|n| n.actions.first().map(|(_, action)| action.clone()))
         })?;
         self.action(copy.ok_or("The key notice has no copy offer")?)?;
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))));
         if copied.as_deref() != Some(text.trim()) {
             return Err(format!("Copy public key copied {copied:?}").into());
         }
@@ -1440,22 +1440,22 @@ impl Replay<'_> {
         self.action(Action::Preferences(preferences::Action::Show(preferences::Section::Git)))?;
         let crew = Profile { name: "Trail crew".into(), user_name: "Cairn Crew".into(), email: "crew@trail.invalid".into(), ..Profile::default() };
         let added = crew.clone();
-        self.cx.update(|cx| crate::settings::Settings::update(cx, move |s| s.profiles.push(added)))?;
-        let index = self.cx.update(|cx| profiles::listed(cx).len())? - 1;
+        self.cx.update(|cx| crate::settings::Settings::update(cx, move |s| s.profiles.push(added)));
+        let index = self.cx.update(|cx| profiles::listed(cx).len()) - 1;
         let kept = |cx: &mut gpui::App, crew: &Profile| profiles::listed(cx).contains(crew);
         self.action(Action::Profiles(P::Remove(index)))?;
         let asked = self.tab.read_with(self.cx, |tab, _| prompt::shown(&tab.ui).map(|spec| (spec.title.clone(), spec.danger, prompt::first(&spec))))?;
-        if asked != Some(("Remove profile Trail crew?".to_owned(), true, prompt::Stop::Cancel)) || !self.cx.update(|cx| kept(cx, &crew))? {
+        if asked != Some(("Remove profile Trail crew?".to_owned(), true, prompt::Stop::Cancel)) || !self.cx.update(|cx| kept(cx, &crew)) {
             return Err(format!("Remove on a profile asks {asked:?}").into());
         }
         self.action(Action::Prompt(prompt::Action::Cancel))?;
-        if !self.cx.update(|cx| kept(cx, &crew))? {
+        if !self.cx.update(|cx| kept(cx, &crew)) {
             return Err("Cancelling the removal removed the profile".into());
         }
         self.action(Action::Profiles(P::Remove(index)))?;
         self.action(Action::Prompt(prompt::Action::Confirm))?;
         let removed = self.notice_titled("Profile removed")?.map(|(_, detail, _, _)| detail);
-        if self.cx.update(|cx| kept(cx, &crew))? || removed.as_deref() != Some("Trail crew is gone. Repositories that used it keep their settings.") {
+        if self.cx.update(|cx| kept(cx, &crew)) || removed.as_deref() != Some("Trail crew is gone. Repositories that used it keep their settings.") {
             return Err(format!("Confirming the removal says {removed:?}").into());
         }
         self.action(Action::Preferences(preferences::Action::Close))?;
@@ -1551,7 +1551,7 @@ impl Replay<'_> {
             return Err(format!("External tools shows the merge tool at {shown:?}").into());
         }
         self.action(Action::DiffTool(D::Choose(Mode::Merge, "smerge".into())))?;
-        let saved = self.cx.update(|cx| crate::settings::settings(cx).merge_tool)?;
+        let saved = self.cx.update(|cx| crate::settings::settings(cx).merge_tool);
         if saved.as_deref() != Some("smerge") {
             return Err(format!("The chosen merge tool was saved as {saved:?}").into());
         }
@@ -1745,7 +1745,7 @@ impl Replay<'_> {
         if repository::git_in_use().as_deref() != Some(wrapper.as_path()) {
             return Err(format!("FastKraken runs {:?}", repository::git_in_use()).into());
         }
-        let saved = self.cx.update(|cx| crate::settings::settings(cx).git_program)?;
+        let saved = self.cx.update(|cx| crate::settings::settings(cx).git_program);
         if saved != GitProgram::System {
             return Err(format!("The Git choice was saved as {saved:?}").into());
         }
@@ -1778,7 +1778,7 @@ impl Replay<'_> {
         if problem.as_deref() != Some(refused.as_str()) {
             return Err(format!("Preferences shows the refusal as {problem:?}").into());
         }
-        let saved = self.cx.update(|cx| crate::settings::settings(cx).git_program)?;
+        let saved = self.cx.update(|cx| crate::settings::settings(cx).git_program);
         if saved != GitProgram::System || repository::git_in_use().as_deref() != Some(wrapper.as_path()) {
             return Err(format!("After the refusal the choice is {saved:?} running {:?}", repository::git_in_use()).into());
         }
@@ -1793,7 +1793,7 @@ impl Replay<'_> {
         if detail != format!("Git connects with {command}.") {
             return Err(format!("Choosing the SSH program says {detail:?}").into());
         }
-        let saved = self.cx.update(|cx| crate::settings::settings(cx).ssh_command)?;
+        let saved = self.cx.update(|cx| crate::settings::settings(cx).ssh_command);
         if saved != command || repository::ssh_program().as_deref() != Some(command) {
             return Err(format!("The SSH program was saved as {saved:?}").into());
         }
@@ -1810,7 +1810,7 @@ impl Replay<'_> {
             return Err(format!("The fetch ran with the SSH program as {fetches:?}").into());
         }
         self.action(Action::Engine(E::SystemSsh))?;
-        if self.cx.update(|cx| crate::settings::settings(cx).ssh_command)? != "" || repository::ssh_program().is_some() {
+        if self.cx.update(|cx| crate::settings::settings(cx).ssh_command) != "" || repository::ssh_program().is_some() {
             return Err("Choosing the system's ssh kept the own command".into());
         }
 
@@ -1891,7 +1891,7 @@ impl Replay<'_> {
         if detail != format!("FastKraken runs its own Git {bundled_version} again.") || repository::git_in_use().is_some() {
             return Err(format!("Switching back says {detail:?}").into());
         }
-        if self.cx.update(|cx| crate::settings::settings(cx).git_program)? != GitProgram::Bundled {
+        if self.cx.update(|cx| crate::settings::settings(cx).git_program) != GitProgram::Bundled {
             return Err("The bundled Git was not saved as the choice".into());
         }
         self.action(Action::Preferences(preferences::Action::Close))?;

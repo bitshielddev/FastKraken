@@ -44,16 +44,16 @@ fn folder_open(tab: &Tab, key: &str) -> Option<bool> {
 impl Replay<'_> {
     pub(super) async fn relaunch(&mut self) -> Result<()> {
         let old = self.tab;
-        self.launch()?;
+        self.launch().await?;
         old.update(self.cx, |_, window, _| window.remove_window())?;
         Ok(())
     }
 
-    pub(super) fn launch(&mut self) -> Result<()> {
+    pub(super) async fn launch(&mut self) -> Result<()> {
         self.cx.update(|cx| {
             settings::flush(cx);
             settings::load(storage::override_directory(), cx);
-        })?;
+        });
         self.tab = crate::tabs::Front(self.cx.update(|cx| {
             cx.open_window(hidden(cx), |window, cx| {
                 cx.new(|cx| {
@@ -62,7 +62,7 @@ impl Replay<'_> {
                     desk
                 })
             })
-        })??);
+        }).await?);
         Ok(())
     }
 
@@ -216,14 +216,14 @@ impl Replay<'_> {
 
         self.start("GAP0103");
         self.select_commit(&head).await?;
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         let copy = self.action(crate::inspection::copy_sha(&head));
         let copied = self
             .cx
-            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
         self.cx.update(|cx| {
             cx.write_to_clipboard(saved.unwrap_or_else(|| ClipboardItem::new_string(String::new())))
-        })?;
+        });
         copy?;
         if copied.as_deref() != Some(head.as_str()) || head.len() != 40 {
             return Err(format!("The clipboard held {copied:?}, not {head}").into());
@@ -419,7 +419,7 @@ impl Replay<'_> {
 
     pub(super) fn run_command(&mut self, id: &'static str) -> Result<()> {
         self.cx.update_window(self.tab.into(), |_, window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             window.dispatch_action(Box::new(commands::Run { id }), cx);
         })?;
         Ok(())
@@ -635,7 +635,7 @@ impl Replay<'_> {
     }
 
     pub(super) async fn copied(&mut self, copy: Action, notice: &str) -> Result<Option<String>> {
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         let ran = self.action(copy);
         let confirmed = match ran {
             Ok(()) => {
@@ -646,10 +646,10 @@ impl Replay<'_> {
             }
             Err(error) => Err(error),
         };
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
         self.cx.update(|cx| {
             cx.write_to_clipboard(saved.unwrap_or_else(|| ClipboardItem::new_string(String::new())))
-        })?;
+        });
         confirmed?;
         Ok(copied)
     }
@@ -873,12 +873,12 @@ impl Replay<'_> {
             return Err(format!("Up, Right and Up left the highlight at {cursor:?}").into());
         }
         let copied = {
-            let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+            let saved = self.cx.update(|cx| cx.read_from_clipboard());
             let pressed = self.key("enter");
-            let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+            let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
             self.cx.update(|cx| {
                 cx.write_to_clipboard(saved.unwrap_or_else(|| ClipboardItem::new_string(String::new())))
-            })?;
+            });
             pressed?;
             copied
         };
@@ -1178,7 +1178,7 @@ impl Replay<'_> {
     }
 
     fn bar_menu(&mut self, name: &str) -> Result<Vec<String>> {
-        let menus = self.cx.update(|cx| cx.get_menus())?.ok_or("The menu bar was never set")?;
+        let menus = self.cx.update(|cx| cx.get_menus()).ok_or("The menu bar was never set")?;
         let menu = menus.into_iter().find(|menu| menu.name == name).ok_or_else(|| format!("No {name} menu"))?;
         Ok(menu
             .items
@@ -1192,7 +1192,7 @@ impl Replay<'_> {
 
     pub(super) fn window_title(&mut self) -> Result<String> {
         Ok(self.cx.update_window(self.tab.into(), |_, window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             window.window_title()
         })?)
     }
@@ -1238,7 +1238,7 @@ impl Replay<'_> {
         self.key("cmd-k")?;
         self.until("the panel back", |tab| tab.ui.sidebar_hidden && !tab.ui.panel_hidden).await?;
 
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let (chosen, _) = saved(&state)?;
         if chosen["sidebar_hidden"] != true || chosen["panel_hidden"] != false {
             return Err(format!("settings.json holds {chosen}").into());
@@ -1267,7 +1267,7 @@ impl Replay<'_> {
         if drawn != (sidebar, centre, panel) {
             return Err(format!("With the sidebar back the columns are {drawn:?}").into());
         }
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let (chosen, _) = saved(&state)?;
         if chosen["sidebar_hidden"] != false {
             return Err(format!("settings.json holds {chosen}").into());
@@ -1307,7 +1307,7 @@ impl Replay<'_> {
     }
 
     fn patch_offset(&mut self) -> Result<f32> {
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         Ok(self.tab.read_with(self.cx, |tab, _| f32::from(tab.ui.diff_scroll.0.borrow().base_handle.offset().y))?)
     }
 
@@ -1855,7 +1855,7 @@ impl Replay<'_> {
         .await?;
         let second = |tab: &Tab| tab.ui.notices.items().iter().any(|n| n.title == "A second error");
         self.tab.update(self.cx, |tab, window, cx| {
-            window.focus(&tab.ui.input.focus_handle(cx));
+            window.focus(&tab.ui.input.focus_handle(cx), cx);
             tab.ui.notices.show(notice::Notice::new(Tone::Error, "A second error", "It stays too."));
         })?;
         self.key("escape")?;
@@ -1869,7 +1869,7 @@ impl Replay<'_> {
         self.until("the next Esc dismissed the second error", |tab| !second(tab)).await?;
         let gone = self.tab.update(self.cx, |_, window, cx| {
             let gone = cx.focus_handle();
-            window.focus(&gone);
+            window.focus(&gone, cx);
             gone
         })?;
         self.key("j")?;

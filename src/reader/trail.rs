@@ -196,7 +196,7 @@ pub(super) fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
             chapters::turn(tab, oid, aim, cx);
         }
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 pub(super) fn switch(tab: &mut Tab, mode: Mode, window: &mut Window, cx: &mut Context<Tab>) {
@@ -218,7 +218,7 @@ pub(super) fn switch(tab: &mut Tab, mode: Mode, window: &mut Window, cx: &mut Co
             if open.telling && open.walkthrough.is_some() {
                 let aim = open.chapters.told.take().unwrap_or_else(|| Landing::Top.into());
                 telling::turn(tab, aim);
-                return view::focus(&tab.ui, window);
+                return view::focus(&tab.ui, window, cx);
             }
             let first = match &open.at {
                 At::Commit(oid) => Some(oid.clone()),
@@ -249,7 +249,7 @@ pub(super) fn switch(tab: &mut Tab, mode: Mode, window: &mut Window, cx: &mut Co
             }
         }
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 impl State {

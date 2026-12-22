@@ -14,16 +14,11 @@ actions!(fastkraken_prompt, [Return, Accept]);
 const ITEMS_HEIGHT: f32 = 240.;
 
 pub(crate) fn bindings(cx: &mut App) {
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     let prompt = Some("Prompt");
     cx.bind_keys([
         KeyBinding::new("enter", Return, prompt),
         KeyBinding::new("enter", Return, Some("Prompt > DeskButton")),
-        KeyBinding::new(&format!("{modifier}-enter"), Accept, prompt),
+        KeyBinding::new(crate::view::key("cmd-enter", "ctrl-enter"), Accept, prompt),
         KeyBinding::new("enter", NoAction, Some("PromptLines > CommitField")),
     ]);
 }
@@ -503,7 +498,7 @@ pub(crate) fn refocus(ui: &mut Ui) {
     }
 }
 
-pub(crate) fn take_focus(ui: &mut Ui, window: &mut Window, cx: &App) {
+pub(crate) fn take_focus(ui: &mut Ui, window: &mut Window, cx: &mut App) {
     if !ui.prompt.focus_pending {
         return;
     }
@@ -514,11 +509,11 @@ pub(crate) fn take_focus(ui: &mut Ui, window: &mut Window, cx: &App) {
     let spec = describe(kind, ui);
     ui.prompt.restore = window.focused(cx);
     if let Some(handle) = ui.prompt.handle(first(&spec), cx) {
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 }
 
-fn close(tab: &mut Tab, window: &mut Window) {
+fn close(tab: &mut Tab, window: &mut Window, cx: &mut App) {
     let state = &mut tab.ui.prompt;
     if let Some(Kind::Askpass(ask)) = state.asked.take() {
         crate::askpass::cancelled(ask);
@@ -530,8 +525,8 @@ fn close(tab: &mut Tab, window: &mut Window) {
     state.focus_pending = false;
     let restore = state.restore.take();
     match restore {
-        Some(handle) if tab.ui.publish.open() => window.focus(&handle),
-        _ => view::focus(&tab.ui, window),
+        Some(handle) if tab.ui.publish.open() => window.focus(&handle, cx),
+        _ => view::focus(&tab.ui, window, cx),
     }
 }
 
@@ -549,7 +544,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         action => action,
     };
     match action {
-        Action::Cancel => close(tab, window),
+        Action::Cancel => close(tab, window, cx),
         Action::Confirm if can_confirm => answer(tab, text, second, None, window, cx),
         Action::Choose(i) if free && i < spec.choices.len() => answer(tab, text, second, Some(i), window, cx),
         Action::Confirm | Action::Return | Action::Choose(_) => {}
@@ -568,7 +563,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let from = tab.ui.prompt.focused(window, cx);
             let to = cycle(&stops, from, matches!(action, Action::Next));
             if let Some(handle) = tab.ui.prompt.handle(to, cx) {
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
         }
     }
@@ -586,7 +581,7 @@ fn answer(tab: &mut Tab, text: String, second: String, choice: Option<usize>, wi
     let Some(kind) = tab.ui.prompt.asked.take() else {
         return;
     };
-    close(tab, window);
+    close(tab, window, cx);
     confirm(tab, kind, answer, window, cx);
 }
 

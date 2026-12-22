@@ -546,23 +546,23 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             let picker = &mut tab.ui.author_picker;
             if picker.open {
                 picker.open = false;
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             } else {
                 picker.open = true;
                 picker.pick = None;
                 tab.ui.menu = None;
                 let filter = picker.filter.clone();
                 filter.update(cx, |field, cx| field.clear(cx));
-                window.focus(&filter.focus_handle(cx));
+                window.focus(&filter.focus_handle(cx), cx);
             }
         }
         Action::CloseAuthors => {
             tab.ui.author_picker.open = false;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Author(person) => {
             tab.ui.author_picker.open = false;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             change(tab, false, window, cx, |view| view.author = person);
         }
         Action::Clear => {

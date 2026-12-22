@@ -170,17 +170,17 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             crate::diff_text::opened(tab, cx);
             tab.ui.menu = None;
             show(tab, section, cx);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Close => {
             tab.ui.preferences.open = false;
             tab.ui.preferences.agent.close();
             crate::publish::hide_account(tab);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Show(section) => {
             show(tab, section, cx);
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Agent(action) => crate::agent_ui::dispatch(tab, action, cx),
         Action::ToggleReopen => Settings::update(cx, |s| s.reopen_last = !s.reopen_last),

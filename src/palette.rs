@@ -300,7 +300,7 @@ impl State {
 
 pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
     match action {
-        Action::Open(mode) if tab.ui.palette.open && tab.ui.palette.mode == mode => close(tab, window),
+        Action::Open(mode) if tab.ui.palette.open && tab.ui.palette.mode == mode => close(tab, window, cx),
         Action::Open(mode) => {
             tab.ui.menu = None;
             tab.ui.palette.open = true;
@@ -311,14 +311,14 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 field.set_placeholder(mode.placeholder(), cx);
             });
             tab.ui.palette.scroll.scroll_to_item(0, ScrollStrategy::Top);
-            window.focus(&tab.ui.palette.field.focus_handle(cx));
+            window.focus(&tab.ui.palette.field.focus_handle(cx), cx);
             if matches!(mode, Mode::Files(_)) {
                 load_files(tab, cx);
             } else {
                 tab.ui.palette.finder = Finder::default();
             }
         }
-        Action::Close => close(tab, window),
+        Action::Close => close(tab, window, cx),
         Action::Choose(index) => choose(tab, index, window, cx),
         Action::Hover(row) => {
             let pick = Some((typed(&tab.ui, cx), row));
@@ -331,10 +331,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     cx.notify();
 }
 
-fn close(tab: &mut Tab, window: &mut Window) {
+fn close(tab: &mut Tab, window: &mut Window, cx: &mut App) {
     tab.ui.palette.open = false;
     tab.ui.palette.finder.stop();
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
 }
 
 fn choose(tab: &mut Tab, index: Option<usize>, window: &mut Window, cx: &mut Context<Tab>) {
@@ -342,7 +342,7 @@ fn choose(tab: &mut Tab, index: Option<usize>, window: &mut Window, cx: &mut Con
         let len = tab.ui.palette.finder.count();
         let Some(at) = index.or_else(|| highlighted(&tab.ui, len, cx)) else { return };
         let Some(path) = tab.ui.palette.finder.at(at).map(Path::to_path_buf) else { return };
-        close(tab, window);
+        close(tab, window, cx);
         tab.ui.palette.finder = Finder::default();
         match file_action(&tab.ui, goal, &path) {
             Some(action) => tab.dispatch(action, window, cx),
@@ -361,7 +361,7 @@ fn choose(tab: &mut Tab, index: Option<usize>, window: &mut Window, cx: &mut Con
     let row = rows.swap_remove(at);
     match row.action {
         Some(action) => {
-            close(tab, window);
+            close(tab, window, cx);
             tab.dispatch(action, window, cx);
         }
         None => {
@@ -583,7 +583,7 @@ pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoE
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(ui.palette.scroll.clone())
+            .track_scroll(&ui.palette.scroll)
             .flex_1()
             .min_h_0(),
         )
@@ -605,7 +605,7 @@ pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoE
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(ui.palette.scroll.clone())
+            .track_scroll(&ui.palette.scroll)
             .flex_1()
             .min_h_0(),
         )

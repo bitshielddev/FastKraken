@@ -31,7 +31,7 @@ fn toggled(path: &Path) -> Result<()> {
 
 impl Replay<'_> {
     fn strip_titles(&mut self) -> Result<Vec<String>> {
-        Ok(self.cx.update(|cx| tabs::bar_titles(cx))?)
+        Ok(self.cx.update(|cx| tabs::bar_titles(cx)))
     }
 
     fn newest(&mut self) -> Result<Option<String>> {
@@ -41,7 +41,7 @@ impl Replay<'_> {
     async fn arranged(&mut self, description: &str, wanted: (usize, usize), predicate: impl Fn(&Tab) -> bool) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let tabs = self.tab.tabs(self.cx)?;
             if tabs == wanted && self.tab.read_with(self.cx, |tab, _| tab.settled() && predicate(tab))? {
                 return Ok(());
@@ -58,7 +58,7 @@ impl Replay<'_> {
     async fn strip_shows(&mut self, description: &str, wanted: &[&str]) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let titles = self.strip_titles()?;
             if titles.get(1..).is_some_and(|rest| rest.iter().map(String::as_str).eq(wanted.iter().copied())) {
                 return Ok(());
@@ -85,13 +85,13 @@ impl Replay<'_> {
 
     async fn relaunch_with(&mut self, edit: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let path = state.join("state.json");
         let mut memory: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         edit(&mut memory);
         fs::write(&path, serde_json::to_vec(&memory)?)?;
         let old = self.tab;
-        self.cx.update(|cx| settings::load(storage::override_directory(), cx))?;
+        self.cx.update(|cx| settings::load(storage::override_directory(), cx));
         self.tab = tabs::Front(self.cx.update(|cx| {
             cx.open_window(hidden(cx), |window, cx| {
                 cx.new(|cx| {
@@ -100,14 +100,14 @@ impl Replay<'_> {
                     desk
                 })
             })
-        })??);
+        }).await?);
         old.update(self.cx, |_, window, _| window.remove_window())?;
         Ok(())
     }
 
     fn pinned_memory(&mut self) -> Result<serde_json::Value> {
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let memory: serde_json::Value = serde_json::from_slice(&fs::read(state.join("state.json"))?)?;
         Ok(memory["overview"].clone())
     }
@@ -167,7 +167,7 @@ impl Replay<'_> {
         self.arranged("Cmd-1 showing Larch, the first repository tab", (2, 1), |tab| tab.ui.repo == "Larch").await?;
         self.key("cmd-2")?;
         self.refused_with("Cmd-2 with one repository tab", "There is no tab 2").await?;
-        let rows = self.cx.update(|cx| tabs::bar_rows(cx).len())?;
+        let rows = self.cx.update(|cx| tabs::bar_rows(cx).len());
         if rows != 2 {
             return Err(format!("The Window menu holds {rows} rows for two tabs").into());
         }
@@ -257,7 +257,7 @@ impl Replay<'_> {
         let handed = fir.clone();
         self.cx.update(move |cx| {
             tabs::ask(cx, tabs::Request::Handed(handed));
-        })?;
+        });
         self.arranged("Fir handed over in a new tab", (5, 4), |tab| tab.ui.repo == "Fir").await?;
         self.overview_first("a folder handed over", page)?;
         self.key("ctrl-cmd-o")?;
@@ -265,7 +265,7 @@ impl Replay<'_> {
         let address = text_of(&base.join("origins/Alder.git"))?;
         self.cx.update(move |cx| {
             tabs::ask(cx, tabs::Request::Clone(address));
-        })?;
+        });
         self.arranged("the linked clone in a new tab", (6, 5), |tab| tab.repo.is_none() && tab.ui.cloning.linked()).await?;
         self.overview_first("a clone link", page)?;
         let cloning = self.tab.read_tab(self.cx, 0, |tab, _| tab.ui.cloning.open())?;
@@ -361,7 +361,7 @@ impl Replay<'_> {
         if !self.cx.update(|cx| {
             tabs::open_elsewhere(picked.clone(), move |tab, cx| tab.choose(Selection::Commit(commit), cx), cx)
                 && tabs::open_elsewhere(picked, |_, _| {}, cx)
-        })? {
+        }) {
             return Err("The workspace refused to open the commit in the sleeping tab".into());
         }
         self.arranged("Rowan's commit opened in its restored tab", (3, 1), |tab| {
@@ -385,11 +385,11 @@ impl Replay<'_> {
         })
         .await?;
         self.arranged("no Overview without it in state.json", (2, 1), |tab| tab.ui.repo == "Larch").await?;
-        if self.cx.update(|cx| tabs::pinned(cx))? {
+        if self.cx.update(|cx| tabs::pinned(cx)) {
             return Err("The relaunch made an Overview that state.json did not hold".into());
         }
         self.until_overview("the status checks stopped with no Overview", |_, model, _| stopped(model)).await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if settings::reload(&state).overview.is_some() {
             return Err("state.json remembers an Overview that is not open".into());
         }
@@ -406,7 +406,7 @@ impl Replay<'_> {
             let mut made = Err("FastKraken could not keep the collection".to_owned());
             Memory::update(cx, |memory| made = collections::make(&mut memory.collections, collections::seed(), "Pines", None, &paths));
             made
-        })??;
+        })?;
         self.key("cmd-1")?;
         self.arranged("Rowan in front", (2, 0), |tab| tab.ui.repo == "Rowan").await?;
         self.action(Action::Collections(collections::Action::AddTo(pines, Some(0))))?;
@@ -462,7 +462,7 @@ impl Replay<'_> {
         }
         planted.push(init(&suggest, "lone")?);
         let saved = self.kept_now()?;
-        self.cx.update(|cx| Memory::update(cx, |memory| memory.collections.clear()))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.collections.clear()));
         self.key("ctrl-cmd-o")?;
         self.arranged("the Overview on its start page with no collection", (3, 0), |tab| {
             tabs::is_overview(tab) && tab.ui.repos.page() == Page::New
@@ -537,7 +537,7 @@ impl Replay<'_> {
         if !listed {
             return Err("Choose repositories did not list the projects folder".into());
         }
-        self.cx.update(move |cx| Memory::update(cx, |memory| memory.collections = saved.into_iter().filter(|collection| collection.id != pines).collect()))?;
+        self.cx.update(move |cx| Memory::update(cx, |memory| memory.collections = saved.into_iter().filter(|collection| collection.id != pines).collect()));
         self.pass();
         self.overview_library(&planted, base).await
     }
@@ -556,7 +556,7 @@ impl Replay<'_> {
                 memory.add_recent(&recent, 2);
                 memory.add_recent(&marked, 3);
             })
-        })?;
+        });
         let counts = |tab: &Tab, cx: &App| {
             let memory = settings::memory(cx);
             [
@@ -610,7 +610,7 @@ impl Replay<'_> {
             return Err(format!("Opening a missing repository left the tabs {:?}", self.strip_titles()?).into());
         }
         let forgotten = ghost.clone();
-        self.cx.update(move |cx| Memory::update(cx, |memory| memory.remove_recent(&forgotten)))?;
+        self.cx.update(move |cx| Memory::update(cx, |memory| memory.remove_recent(&forgotten)));
         self.pass();
         self.overview_table(base).await
     }

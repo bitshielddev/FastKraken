@@ -469,7 +469,7 @@ fn open(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     ui.search.hide(cx);
     ui.activity.seen = 0;
     ui.activity.sync();
-    view::focus(ui, window);
+    view::focus(ui, window, cx);
     watch(tab, cx);
 }
 
@@ -488,7 +488,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         }
         Action::Close => {
             tab.ui.activity.close();
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Show(id) => {
             if find(id).is_some_and(|entry| entry.read_only) {
@@ -667,7 +667,7 @@ pub(crate) fn render<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(state.scroll.clone())
+            .track_scroll(&state.scroll)
             .flex_1()
             .min_h_0(),
         )
@@ -763,7 +763,7 @@ fn detail<T: Desk>(app: &T, entry: &Entry, cx: &mut Context<T>) -> Div {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(state.output_scroll.clone())
+                .track_scroll(&state.output_scroll)
                 .flex_1()
                 .min_h_0(),
             )

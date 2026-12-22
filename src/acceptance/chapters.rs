@@ -401,7 +401,7 @@ impl Replay<'_> {
 
     pub(super) async fn launched_again(&mut self, atlas: &Atlas, branch: &str) -> Result<()> {
         self.tab.update(self.cx, |_, window, _| window.remove_window())?;
-        self.launch()?;
+        self.launch().await?;
         let (root, tip, branch) = (atlas.root.clone(), atlas.id(branch)?, super::reader::local(branch));
         self.until("the atlas after a relaunch", move |tab| {
             tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&branch) == Some(tip.as_str())
@@ -410,7 +410,7 @@ impl Replay<'_> {
     }
 
     fn places_kept(&mut self) -> Result<serde_json::Value> {
-        let held = self.cx.update(|cx| settings::memory(cx).map(|memory| serde_json::to_value(&memory.reading)))?;
+        let held = self.cx.update(|cx| settings::memory(cx).map(|memory| serde_json::to_value(&memory.reading)));
         Ok(held.ok_or("Nothing is remembered")??)
     }
 
@@ -482,7 +482,7 @@ impl Replay<'_> {
         let survey = Self::survey(atlas)?;
         self.tip_listed(BRANCH, &survey.many).await?;
         let saved = |replay: &mut Self| replay.cx.update(|cx| settings::settings(cx).reader);
-        let look = saved(self)?;
+        let look = saved(self);
         let ordinary = self.ordinary()?;
         self.open_survey(&survey, "the survey").await?;
         self.places_are_kept_while_reading(atlas, &survey).await?;
@@ -494,7 +494,7 @@ impl Replay<'_> {
         self.read_action(Read::Size(2))?;
         self.read_action(Read::Set(Choice::Numbers, false))?;
         self.landed("the heights in larger type").await?;
-        let chosen = saved(self)?;
+        let chosen = saved(self);
         same("The choices kept under Aa", &(chosen.size, chosen.numbers), &(look.size + 2, false))?;
         let spot = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?.ok_or("No line is being read")?;
         let words = |text: &str, line: u32| text.lines().nth(line as usize - 1).map(str::to_owned);
@@ -503,7 +503,7 @@ impl Replay<'_> {
         self.launched_again(atlas, BRANCH).await?;
         same("Reader after a relaunch", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.open())?, &false)?;
         let shown = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.look())?;
-        same("The choices under Aa after a relaunch", &(saved(self)?, shown), &(chosen, chosen))?;
+        same("The choices under Aa after a relaunch", &(saved(self), shown), &(chosen, chosen))?;
         same("The ordinary diff after a relaunch", &self.ordinary()?, &ordinary)?;
         self.open_survey(&survey, "the survey after a relaunch").await?;
         let now = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.spot())?.ok_or("No line is read after a relaunch")?;
@@ -537,7 +537,7 @@ impl Replay<'_> {
         self.read_action(Read::Size(-2))?;
         self.read_action(Read::Set(Choice::Numbers, true))?;
         self.landed("the heights as they were").await?;
-        same("The choices under Aa taken back", &saved(self)?, &look)?;
+        same("The choices under Aa taken back", &saved(self), &look)?;
         self.read_closed().await
     }
 
@@ -660,8 +660,8 @@ impl Replay<'_> {
     }
 
     fn nothing_kept_but_places(&mut self, atlas: &Atlas) -> Result<()> {
-        self.cx.update(tabs::remember_reading)?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(tabs::remember_reading);
+        self.cx.update(|cx| settings::flush(cx));
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
         let memory: serde_json::Value = serde_json::from_slice(&fs::read(state.join("state.json"))?)?;
         let reading = memory["reading"].to_string();

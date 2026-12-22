@@ -607,14 +607,14 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Filter(panel) => {
             tab.ui.file_list.asked[panel.slot()] = true;
             let input = tab.ui.file_list.input(panel).clone();
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
             input.update(cx, |input, cx| input.choose(FieldCommand::SelectAll, window, cx));
         }
         Action::CloseFilter(panel) => {
             tab.ui.file_list.asked[panel.slot()] = false;
             let input = tab.ui.file_list.input(panel).clone();
             input.update(cx, |input, cx| input.clear(cx));
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Folder { which, path, verb } => {
             let paths = under(&tab.ui, which, &path);

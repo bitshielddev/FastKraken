@@ -151,7 +151,7 @@ impl Replay<'_> {
     pub(super) async fn until_overview(&mut self, description: &str, predicate: impl Fn(&Tab, &Overview, &App) -> bool) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let done = self.tab.read_with(self.cx, |tab, cx| {
                 overview::shared(cx).is_some_and(|model| predicate(tab, model.read(cx), cx))
             })?;
@@ -179,7 +179,7 @@ impl Replay<'_> {
         let start = Instant::now();
         let mut since: Option<Instant> = None;
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let ready = self.overview_read(|_, model, _| model.settled() && predicate(model))?;
             match since {
                 Some(at) if ready && at.elapsed() >= CALM => return Ok(()),
@@ -197,7 +197,7 @@ impl Replay<'_> {
     pub(super) async fn pause(&mut self, length: Duration) -> Result<()> {
         let start = Instant::now();
         while start.elapsed() < length {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
         }
         Ok(())
@@ -230,14 +230,14 @@ impl Replay<'_> {
             let mut made = Err("FastKraken could not keep the collection".to_owned());
             Memory::update(cx, |memory| made = collections::make(&mut memory.collections, collections::seed(), &named, None, &paths));
             made
-        })?;
+        });
         let id = made?;
         self.action(Action::Repos(repos::Action::Show(Page::Collection(id))))?;
         Ok(id)
     }
 
     pub(super) fn forget_collection(&mut self, id: u64) -> Result<()> {
-        self.cx.update(|cx| Memory::update(cx, |memory| memory.collections.retain(|collection| collection.id != id)))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.collections.retain(|collection| collection.id != id)));
         Ok(())
     }
 
@@ -317,7 +317,7 @@ impl Replay<'_> {
         let gone = fs::canonicalize(&gone)?;
         fs::remove_dir(&gone)?;
         let now = view::now();
-        self.cx.update(|cx| Memory::update(cx, |memory| memory.add_recent(&gone, now)))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.add_recent(&gone, now)));
         let moved = dir.join("overview/Hazel elsewhere");
         fs::rename(hazel, &moved)?;
         self.until_overview("the missing folders listed", |tab, _, cx| {
@@ -410,7 +410,7 @@ impl Replay<'_> {
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
         }
         let begun = |model: &Overview, paths: &[PathBuf]| paths.iter().filter(|path| model.cache().record(path).is_some_and(|record| record.turn > 0)).count();
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let running = self.overview_read(|_, model, _| (model.cache().limiter().running(), begun(model, &paths)))?;
         self.action(Action::Repos(repos::Action::Close))?;
         if running.0 > overview::LIMIT || running.1 >= MANY {
@@ -448,7 +448,7 @@ impl Replay<'_> {
         let mut busiest = 0;
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let (running, done) = self.overview_read(|_, model, _| {
                 let done = paths.iter().all(|path| model.cache().record(path).is_some_and(|record| record.summary().is_some()));
                 (model.cache().limiter().running(), done && model.cache().pending() == 0)
@@ -559,7 +559,7 @@ impl Replay<'_> {
         let named = name.to_owned();
         let found = self.cx.update(move |cx| {
             crate::settings::memory(cx).and_then(|memory| memory.collections.iter().find(|collection| collection.name == named).map(|collection| collection.id))
-        })?;
+        });
         found.ok_or_else(|| format!("No collection is called {name}").into())
     }
 
@@ -567,7 +567,7 @@ impl Replay<'_> {
         self.cx.update(|cx| {
             let model = overview::model(cx);
             model.update(cx, |overview, _| overview.set_pace(pace));
-        })?;
+        });
         Ok(())
     }
 
@@ -693,7 +693,7 @@ impl Replay<'_> {
                 && services.iter().all(|path| model.watched().contains(path) && model.cache().record(path).is_some_and(|record| record.summary().is_some()))
         })
         .await?;
-        self.cx.update(|cx| crate::tabs::activation_changed(false, cx))?;
+        self.cx.update(|cx| crate::tabs::activation_changed(false, cx));
         let idle = self.overview_read(|_, model, _| (model.active(), model.cache().limiter().cap()))?;
         if idle != (false, overview::IDLE_LIMIT) {
             return Err(format!("With the window in the background the checks are {idle:?}").into());
@@ -703,7 +703,7 @@ impl Replay<'_> {
         let mut busiest = 0;
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let (running, done) = self.overview_read(|_, model, _| {
                 let done = checks(model, &services).iter().zip(&before).all(|(now, then)| now.1 > then.1);
                 (model.cache().limiter().running(), done && model.cache().pending() == 0)
@@ -721,7 +721,7 @@ impl Replay<'_> {
             return Err(format!("{busiest} checks ran at once in the background").into());
         }
         let before = self.overview_read(|_, model, _| checks(model, &services))?;
-        self.cx.update(|cx| crate::tabs::activation_changed(true, cx))?;
+        self.cx.update(|cx| crate::tabs::activation_changed(true, cx));
         self.calm("every service swept on activation", |model| checks(model, &services).iter().zip(&before).all(|(now, then)| now.0 > then.0)).await?;
         let after = self.overview_read(|_, model, _| (model.active(), model.cache().limiter().cap(), checks(model, &services)))?;
         if (after.0, after.1) != (true, overview::LIMIT) || after.2.iter().zip(&before).any(|(now, then)| now.1 != then.1) {
@@ -733,7 +733,7 @@ impl Replay<'_> {
                 let slept = std::time::SystemTime::now() - Duration::from_secs(600);
                 model.update(cx, |overview, cx| overview.tick(Duration::from_secs(60), slept, cx));
             }
-        })?;
+        });
         self.calm("every service swept after a timer that woke late", |model| {
             checks(model, &services).iter().zip(&before).all(|(now, then)| now.0 > then.0)
         })
@@ -793,7 +793,7 @@ impl Replay<'_> {
             health.ok_or_else(|| "The fresh clone has no record".into())
         };
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let health = health(self)?;
             if seen.last() != Some(&health.index) {
                 seen.push(health.index);
@@ -818,7 +818,7 @@ impl Replay<'_> {
         self.run_command("overview.show")?;
         self.until("the Overview in front after closing the clone", |tab| tab.ui.repos.open).await?;
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let health = health(self)?;
             if seen.last() != Some(&health.index) {
                 seen.push(health.index);
@@ -846,7 +846,7 @@ impl Replay<'_> {
         }
         git_is(&spruce, &["--no-optional-locks", "status", "--porcelain=v1"], &porcelain)?;
         git_is(&spruce, &["rev-parse", "HEAD"], &format!("{head}\n"))?;
-        self.cx.update(|cx| Memory::update(cx, |memory| memory.remove_recent(&spruce)))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.remove_recent(&spruce)));
         self.set_pace(Pace::default())?;
         self.pass();
         self.overview_lifetime(dir, larch, rowan).await

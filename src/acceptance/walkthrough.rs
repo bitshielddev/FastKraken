@@ -311,7 +311,7 @@ impl Replay<'_> {
         let earlier = courier.sent().swap_remove(sent - 1);
         same("The material in the other format", &request.input, &earlier.input)?;
         same("The format sent", &(request.identity.format(), request.instruction.contains("GitHub Flavored Markdown")), &(Format::Markdown, true))?;
-        same("The format remembered", &self.cx.update(|cx| crate::settings::settings(cx).walkthrough)?, &Format::Markdown)
+        same("The format remembered", &self.cx.update(|cx| crate::settings::settings(cx).walkthrough), &Format::Markdown)
     }
 
     async fn change_the_account(&mut self, courier: &Arc<Rehearsal>) -> Result<()> {
@@ -553,7 +553,7 @@ impl Replay<'_> {
     async fn the_other_tab(&mut self, second: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {
         let count = self.tab.tabs(self.cx)?.0;
         let (path, root) = (second.root.clone(), second.root.clone());
-        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx))?;
+        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx));
         self.until("the other repository in front", move |tab| {
             tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&local("main")).is_some()
         })

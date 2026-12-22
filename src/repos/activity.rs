@@ -833,7 +833,7 @@ pub(crate) fn page<T: Desk>(app: &T, width: f32, cx: &mut Context<T>) -> Div {
                         .child(format!("Last looked {}", previous.map(crate::dates::short).unwrap_or_default())),
                 }
             }).collect::<Vec<_>>()
-        })).track_scroll(state.scroll.clone()).flex_1().min_h_0())
+        })).track_scroll(&state.scroll).flex_1().min_h_0())
     };
     let footer = div().px_2().py_1().flex().items_center().gap_2().border_t_1().border_color(rgb(palette.line))
         .when(capped, |d| d.child(kit::muted(format!("Up to {PER_REPOSITORY} recent commits per repository"))))

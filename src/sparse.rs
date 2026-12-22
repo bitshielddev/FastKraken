@@ -828,7 +828,7 @@ pub(crate) fn preferences<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> Div {
             rows.into_iter().map(|(index, row)| tree_row(index, &row, enabled, cx)).collect::<Vec<_>>()
         }),
     )
-    .track_scroll(state.scroll.clone())
+    .track_scroll(&state.scroll)
     .w_full()
     .h(height);
     let changed = state.edited();

@@ -613,7 +613,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     if tab.repo.is_none() && !matches!(action, Action::TogglePrune) || writes && tab.ui.busy() {
         return;
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     match action {
         Action::PushBranch { name, tip } => {
             let Some(branch) = utf8(tab, &name, cx) else { return };

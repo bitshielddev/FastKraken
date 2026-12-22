@@ -236,7 +236,6 @@ fn listen(
                         .ok_or_else(no_view)
                         .and_then(|tab| {
                             tab.update(cx, |tab, cx| reserve_write(tab, client, cx))
-                                .unwrap_or_else(|_| Err(no_view()))
                         });
                     let _ = reply.send(result);
                 }

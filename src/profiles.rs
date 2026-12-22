@@ -253,19 +253,19 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             tab.ui.profiles.editing = Some(Editing::New);
             tab.ui.profiles.error = None;
             tab.ui.profiles.fill(&Profile::default(), cx);
-            window.focus(&tab.ui.profiles.title.focus_handle(cx));
+            window.focus(&tab.ui.profiles.title.focus_handle(cx), cx);
         }
         Action::Edit(index) => {
             let Some(profile) = listed(cx).get(index).cloned() else { return };
             tab.ui.profiles.editing = Some(Editing::At(index));
             tab.ui.profiles.error = None;
             tab.ui.profiles.fill(&profile, cx);
-            window.focus(&tab.ui.profiles.title.focus_handle(cx));
+            window.focus(&tab.ui.profiles.title.focus_handle(cx), cx);
         }
         Action::Cancel => {
             tab.ui.profiles.editing = None;
             tab.ui.profiles.error = None;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Fill => {
             let mut profile = tab.ui.profiles.typed(cx);
@@ -302,7 +302,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             tab.ui.profiles.editing = None;
             tab.ui.profiles.error = None;
             tab.ui.notices.show(Notice::new(Tone::Success, "Profile saved", format!("{name} is ready to use for a repository.")));
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::Remove(index) => {
             let Some(profile) = listed(cx).get(index).cloned() else { return };

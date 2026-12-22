@@ -51,7 +51,7 @@ impl Replay<'_> {
         let previous: activity::Saved = serde_json::from_value(json!({
             "collection": collection, "looked": time - HOUR, "period": "day"
         }))?;
-        self.cx.update(|cx| Memory::update(cx, |memory| memory.activity.push(previous)))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.activity.push(previous)));
 
         self.action(Action::Repos(repos::Action::OpenRepository(harbor.clone())))?;
         self.until("Harbor open at its local default branch", |tab| {

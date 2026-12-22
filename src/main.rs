@@ -132,7 +132,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, Focusable, IntoElement, PathPromptOptions, Render, Window,
+    App, AppContext, Bounds, Context, Focusable, IntoElement, PathPromptOptions, Render, Window,
     WindowBounds, WindowOptions, px,
 };
 use repository::{Diff, Repository};
@@ -1119,7 +1119,7 @@ impl Tab {
             (amend.head.clone(), amend.reference.clone(), unchanged)
         });
         let (progress, notice) = if amend.is_some() {
-            view::focus(&self.ui, window);
+            view::focus(&self.ui, window, cx);
             ("Amending the last commit…", "Last commit amended")
         } else {
             ("Committing…", "Changes committed")
@@ -1862,7 +1862,7 @@ impl Tab {
                                     let _ = cx.update(|window, cx| {
                                         tab.update(cx, |tab, cx| {
                                             tab.open(path, cx);
-                                            view::focus(&tab.ui, window);
+                                            view::focus(&tab.ui, window, cx);
                                         })
                                     });
                                 }
@@ -1951,7 +1951,7 @@ impl Tab {
                         },
                         cx,
                     );
-                    view::focus(&self.ui, window);
+                    view::focus(&self.ui, window, cx);
                 }
             }
             Action::StageAll => self.mutate(cx, |repo| repo.stage_all()),
@@ -1970,19 +1970,19 @@ impl Tab {
             }
             Action::CloseDiff if self.ui.blame.open() => {
                 blame::dispatch(self, blame::Action::Close, window, cx);
-                view::focus(&self.ui, window);
+                view::focus(&self.ui, window, cx);
             }
             Action::CloseDiff if self.ui.file_history.open() => {
                 file_history::dispatch(self, file_history::Action::Close, window, cx);
-                view::focus(&self.ui, window);
+                view::focus(&self.ui, window, cx);
             }
             Action::CloseDiff if browse::showing(&self.ui) => {
                 browse::dispatch(self, browse::Action::Back, window, cx);
-                view::focus(&self.ui, window);
+                view::focus(&self.ui, window, cx);
             }
             Action::CloseDiff if repos::peek::held(&self.ui) => {
                 repos::peek::close(self);
-                view::focus(&self.ui, window);
+                view::focus(&self.ui, window, cx);
                 cx.notify();
             }
             Action::CloseDiff => {
@@ -1990,13 +1990,13 @@ impl Tab {
                 if matches!(self.ui.selection, Some(Selection::File { .. })) {
                     self.select(Selection::Changes, cx);
                 }
-                view::focus(&self.ui, window);
+                view::focus(&self.ui, window, cx);
                 cx.notify();
             }
             Action::Menu(menu) => {
                 self.ui.refs.list_open = false;
                 if menu.is_some() {
-                    view::focus(&self.ui, window);
+                    view::focus(&self.ui, window, cx);
                 }
                 self.ui.menu = menu;
                 self.ui.menu_cursor = Default::default();
@@ -2025,7 +2025,7 @@ impl Tab {
                     graph_view::dispatch(self, graph_view::Action::CloseAuthors, window, cx);
                 }
                 reader::dismiss(&mut self.ui);
-                view::focus(&self.ui, window);
+                view::focus(&self.ui, window, cx);
                 cx.notify();
             }
             Action::Notice(action) => notice::dispatch(self, action, window, cx),
@@ -2082,7 +2082,7 @@ impl Tab {
                 if !self.ui.working() {
                     self.dispatch(Action::Select(Selection::Changes), window, cx);
                 }
-                window.focus(&self.ui.input.focus_handle(cx));
+                window.focus(&self.ui.input.focus_handle(cx), cx);
             }
             Action::Run(_)
             | Action::Activate(_)
@@ -2311,7 +2311,7 @@ fn main() {
         storage::directory().ok()
     };
     let (handed, handed_urls) = async_channel::unbounded::<Vec<String>>();
-    let application = Application::new().with_assets(assets::Assets);
+    let application = gpui_platform::application().with_assets(assets::Assets);
     application.on_open_urls(move |urls| {
         let _ = handed.try_send(urls);
     });
@@ -2335,7 +2335,7 @@ fn main() {
             async {}
         })
         .detach();
-        cx.on_window_closed(|cx| if cx.windows().is_empty() { cx.quit(); }).detach();
+        cx.on_window_closed(|cx, _| if cx.windows().is_empty() { cx.quit(); }).detach();
         let least = zoom::min_window_size(cx);
         let (display_id, window_bounds) = match settings::placement(cx) {
             Some((display, bounds)) => (Some(display), bounds),
@@ -2350,41 +2350,47 @@ fn main() {
             }),
             window_min_size: Some(least),
             ..Default::default() };
-        let handle=cx.open_window(options, move |window, cx| cx.new(|cx| {
+        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| {
             let bench = benchmark.then(|| perf::Run::new(started, fixture, offscreen, hold));
             let mut desk = tabs::Workspace::new(window, cx, bench);
             desk.launch(path.map(PathBuf::from), window, cx);
             cx.observe_window_bounds(window, |_, window, cx| settings::remember_window(window, cx)).detach();
             desk
-        })).expect("Could not open the native application window");
-        let handle = tabs::Front(handle);
-        if benchmark {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs(30)).await;
-                if handle.read_with(cx, |tab,_| tab.bench.is_some()).unwrap_or(false) {
-                    eprintln!("Native measurement timed out. Visible measurements require an awake, unlocked display.");
-                    std::process::exit(1);
-                }
-            }).detach();
-        }
+        }));
         cx.spawn(async move |cx| {
-            while let Ok(urls) = handed_urls.recv().await {
-                let _ = cx.update(|cx| links::follow(urls, cx));
-            }
+            let handle = opening.await.expect("Could not open the native application window");
+            let handle = tabs::Front(handle);
+            cx.update(|cx| {
+                if benchmark {
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(30)).await;
+                        if handle.read_with(cx, |tab,_| tab.bench.is_some()).unwrap_or(false) {
+                            eprintln!("Native measurement timed out. Visible measurements require an awake, unlocked display.");
+                            std::process::exit(1);
+                        }
+                    }).detach();
+                }
+                cx.spawn(async move |cx| {
+                    while let Ok(urls) = handed_urls.recv().await {
+                        let _ = cx.update(|cx| links::follow(urls, cx));
+                    }
+                })
+                .detach();
+                if let Some(state) = listen {
+                    if let Err(error) = agent_ui::start(&state, handle, cx) {
+                        eprintln!("FastKraken agent access is unavailable: {error}");
+                    }
+                    if let Err(error) = instance::serve_app(&state, cx) {
+                        eprintln!("FastKraken cannot take folders from a second launch: {error}");
+                    }
+                }
+                if let Some(scene) = scene {
+                    scene::drive(handle, scene, cx);
+                }
+                if offscreen { perf::drive_offscreen(handle, cx); } else { cx.activate(true); }
+            });
         })
         .detach();
-        if let Some(state) = listen {
-            if let Err(error) = agent_ui::start(&state, handle, cx) {
-                eprintln!("FastKraken agent access is unavailable: {error}");
-            }
-            if let Err(error) = instance::serve_app(&state, cx) {
-                eprintln!("FastKraken cannot take folders from a second launch: {error}");
-            }
-        }
-        if let Some(scene) = scene {
-            scene::drive(handle, scene, cx);
-        }
-        if offscreen { perf::drive_offscreen(handle, cx); } else { cx.activate(true); }
     });
 }
 

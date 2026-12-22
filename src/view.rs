@@ -1264,8 +1264,8 @@ impl Ui {
     }
 }
 
-pub fn focus(ui: &Ui, window: &mut Window) {
-    window.focus(&ui.focus);
+pub fn focus(ui: &Ui, window: &mut Window, cx: &mut App) {
+    window.focus(&ui.focus, cx);
 }
 
 pub trait Desk: Render {
@@ -1306,12 +1306,11 @@ actions!(
     ]
 );
 
+pub(crate) fn key(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { other }
+}
+
 pub fn bindings(cx: &mut App) {
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     cx.on_action(|_: &QuitApp, cx| cx.quit());
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -1319,7 +1318,7 @@ pub fn bindings(cx: &mut App) {
     let desk = Some("Desk");
     let lists = Some("Desk && !CommitField");
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-q"), QuitApp, None),
+        KeyBinding::new(key("cmd-q", "ctrl-q"), QuitApp, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, desk),
@@ -1382,8 +1381,19 @@ pub fn bindings(cx: &mut App) {
     ]);
     cx.bind_keys(crate::commands::bindings());
     cx.bind_keys(crate::find::bindings());
-    cx.bind_keys((0..crate::tabs::NUMBERED).map(|index| {
-        KeyBinding::new(&format!("{modifier}-{}", index + 1), crate::tabs::ShowTab { index }, desk)
+    let numbered: [&str; crate::tabs::NUMBERED] = [
+        key("cmd-1", "ctrl-1"),
+        key("cmd-2", "ctrl-2"),
+        key("cmd-3", "ctrl-3"),
+        key("cmd-4", "ctrl-4"),
+        key("cmd-5", "ctrl-5"),
+        key("cmd-6", "ctrl-6"),
+        key("cmd-7", "ctrl-7"),
+        key("cmd-8", "ctrl-8"),
+        key("cmd-9", "ctrl-9"),
+    ];
+    cx.bind_keys(numbered.into_iter().enumerate().map(|(index, keys)| {
+        KeyBinding::new(keys, crate::tabs::ShowTab { index }, desk)
     }));
     commit_input::bindings(cx);
     crate::prompt::bindings(cx);
@@ -1447,7 +1457,7 @@ pub(crate) fn menu_bar(ui: &Ui, recents: &[(String, PathBuf)], field: bool, cx: 
     edit.extend(bar_items(ui, Bar::Edit));
     let mut view = bar_items(ui, Bar::View);
     let at = bar_index(Bar::View, "view.sidebar").map_or(view.len(), |at| (at + 1).min(view.len()));
-    view.insert(at, MenuItem::submenu(Menu { name: "Sidebar Sections".into(), items: crate::sidebar::bar_items(ui) }));
+    view.insert(at, MenuItem::submenu(Menu { name: "Sidebar Sections".into(), items: crate::sidebar::bar_items(ui), disabled: false }));
     if let Some(zoom) = bar_index(Bar::View, "view.zoom-in").map(|zoom| if zoom >= at { zoom + 1 } else { zoom }) {
         view.insert(zoom.min(view.len()), MenuItem::separator());
     }
@@ -1458,14 +1468,14 @@ pub(crate) fn menu_bar(ui: &Ui, recents: &[(String, PathBuf)], field: bool, cx: 
     let mut repository = bar_items(ui, Bar::Repository);
     repository.extend([MenuItem::separator(), crate::maintenance::bar_menu(ui)]);
     vec![
-        Menu { name: "FastKraken".into(), items: app },
-        Menu { name: "File".into(), items: file },
-        Menu { name: "Edit".into(), items: edit },
-        Menu { name: "View".into(), items: view },
-        Menu { name: "Repository".into(), items: repository },
-        Menu { name: "Branch".into(), items: bar_items(ui, Bar::Branch) },
-        Menu { name: "Window".into(), items: window_items(ui, cx) },
-        Menu { name: "Help".into(), items: bar_items(ui, Bar::Help) },
+        Menu { name: "FastKraken".into(), items: app, disabled: false },
+        Menu { name: "File".into(), items: file, disabled: false },
+        Menu { name: "Edit".into(), items: edit, disabled: false },
+        Menu { name: "View".into(), items: view, disabled: false },
+        Menu { name: "Repository".into(), items: repository, disabled: false },
+        Menu { name: "Branch".into(), items: bar_items(ui, Bar::Branch), disabled: false },
+        Menu { name: "Window".into(), items: window_items(ui, cx), disabled: false },
+        Menu { name: "Help".into(), items: bar_items(ui, Bar::Help), disabled: false },
     ]
 }
 
@@ -1554,14 +1564,14 @@ fn file_selection(f: &FileRow) -> Selection {
 }
 
 fn select<T: Desk>(app: &mut T, selected: Selection, w: &mut Window, cx: &mut Context<T>) {
-    focus(app.ui(), w);
+    focus(app.ui(), w, cx);
     app.dispatch(Action::Select(selected), w, cx);
 }
 
 fn click_commit<T: Desk>(app: &mut T, oid: &str, modifiers: gpui::Modifiers, w: &mut Window, cx: &mut Context<T>) {
     match crate::compare::how(modifiers) {
         Some(how) => {
-            focus(app.ui(), w);
+            focus(app.ui(), w, cx);
             let rev = crate::compare::Rev::Commit(oid.to_owned());
             app.dispatch(Action::Compare(crate::compare::Action::Pick { rev, how }), w, cx);
         }
@@ -1584,13 +1594,13 @@ fn navigate<T: Desk>(app: &mut T, action: Move, w: &mut Window, cx: &mut Context
     app.dispatch(Action::Navigate(action), w, cx);
 }
 
-fn trap(ui: &Ui, forward: bool, window: &mut Window, cx: &App) {
+fn trap(ui: &Ui, forward: bool, window: &mut Window, cx: &mut App) {
     let started = window.focused(cx);
     for _ in 0..512 {
         if forward {
-            window.focus_next();
+            window.focus_next(cx);
         } else {
-            window.focus_prev();
+            window.focus_prev(cx);
         }
         if ui.modal_focus.contains_focused(window, cx) {
             return;
@@ -1599,7 +1609,7 @@ fn trap(ui: &Ui, forward: bool, window: &mut Window, cx: &App) {
             break;
         }
     }
-    window.focus(&ui.modal_focus);
+    window.focus(&ui.modal_focus, cx);
 }
 
 
@@ -1937,7 +1947,7 @@ fn live_label<T: Desk>(
                 click_commit(app, &oid, event.modifiers(), w, cx);
                 return;
             }
-            focus(app.ui(), w);
+            focus(app.ui(), w, cx);
             app.dispatch(label_click(&oid, &target, event.click_count()), w, cx);
         }))
         .on_mouse_down(
@@ -2242,7 +2252,7 @@ fn graph_cell<T: Desk>(
         .child(lane_art)
         .when(limit > 0. && pointed, |d| {
             let tab = cx.weak_entity();
-            d.on_scroll_wheel(cx.listener(move |app, event: &gpui::ScrollWheelEvent, _, cx| {
+            d.on_scroll(cx.listener(move |app, event: &gpui::ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(ROW));
                 let (across, down) = (unzoomed(delta.x), unzoomed(delta.y));
                 if across == 0. {
@@ -2638,7 +2648,7 @@ fn history<T: Desk>(app: &T, centre_width: f32, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(ui.history_scroll.clone())
+    .track_scroll(&ui.history_scroll)
     .flex_1()
     .min_h_0();
 
@@ -2704,7 +2714,7 @@ fn history<T: Desk>(app: &T, centre_width: f32, cx: &mut Context<T>) -> Div {
                     )
                     .on_click(cx.listener(|app, event: &gpui::ClickEvent, w, cx| match crate::compare::how(event.modifiers()) {
                         Some(how) => {
-                            focus(app.ui(), w);
+                            focus(app.ui(), w, cx);
                             let rev = crate::compare::Rev::WorkingTree;
                             app.dispatch(Action::Compare(crate::compare::Action::Pick { rev, how }), w, cx);
                         }
@@ -2900,7 +2910,7 @@ fn changes<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                             };
                             match how {
                                 Some(how) => {
-                                    focus(app.ui(), w);
+                                    focus(app.ui(), w, cx);
                                     let path = path.clone();
                                     app.dispatch(Action::Picked(crate::picked::Action::Click { path, staged, how }), w, cx)
                                 }
@@ -2937,7 +2947,7 @@ fn changes<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(ui.file_scroll.clone())
+    .track_scroll(&ui.file_scroll)
     .flex_1()
     .min_h_0();
 
@@ -3279,7 +3289,7 @@ pub fn render<T: Desk>(
     cx: &mut Context<T>,
 ) -> impl IntoElement + use<T> {
     if app.ui().focus_on_open {
-        focus(app.ui(), window);
+        focus(app.ui(), window, cx);
         app.ui_mut().focus_on_open = false;
     }
     crate::prompt::take_focus(app.ui_mut(), window, cx);
@@ -3291,7 +3301,7 @@ pub fn render<T: Desk>(
     if app.ui().focus_lost.is_none() {
         let watch = cx.on_focus_lost(window, |app, window, cx| {
             if crate::tabs::in_front(cx.entity_id(), cx) {
-                focus(app.ui(), window)
+                focus(app.ui(), window, cx)
             }
         });
         app.ui_mut().focus_lost = Some(watch);
@@ -3300,10 +3310,10 @@ pub fn render<T: Desk>(
         let modal = app.ui().modal_open() && !app.ui().prompt.open();
         let ui = app.ui();
         if modal && ui.modal_drawn && !ui.modal_focus.contains_focused(window, cx) {
-            window.focus(&ui.modal_focus);
+            window.focus(&ui.modal_focus, cx);
         }
         if !modal && ui.modal_drawn && ui.modal_focus.contains_focused(window, cx) {
-            focus(ui, window);
+            focus(ui, window, cx);
         }
         app.ui_mut().modal_drawn = modal;
     }
@@ -3350,7 +3360,7 @@ pub fn render<T: Desk>(
             || (ui.message.focused(window, cx)
                 && (ui.panel_hidden || !matches!(ui.selection, Some(Selection::Commit(_))) || crate::operation::owns_panel(ui)));
         if gone {
-            focus(ui, window);
+            focus(ui, window, cx);
         }
     }
     let ui = app.ui();
@@ -3433,9 +3443,9 @@ pub fn render<T: Desk>(
             } else if app.ui().modal_open() {
                 trap(app.ui(), true, w, cx);
             } else if crate::repos::managing(app.ui()) && app.ui().focus.is_focused(w) && app.ui().repos.focus().is_some() {
-                w.focus(&app.ui().repos.panel);
+                w.focus(&app.ui().repos.panel, cx);
             } else {
-                w.focus_next();
+                w.focus_next(cx);
             }
         }))
         .on_action(cx.listener(|app, _: &PreviousFocus, w, cx| {
@@ -3444,7 +3454,7 @@ pub fn render<T: Desk>(
             } else if app.ui().modal_open() {
                 trap(app.ui(), false, w, cx);
             } else {
-                w.focus_prev();
+                w.focus_prev(cx);
             }
         }))
         .capture_any_mouse_down(cx.listener(|app, _, _, _| press_started(app.ui_mut())))
@@ -3475,7 +3485,7 @@ pub fn render<T: Desk>(
             let ui = app.ui();
             if ui.refs.filter.focus_handle(cx).is_focused(w) && !ui.prompt.open() && ui.menu.is_none() {
                 if ui.refs.filter.read(cx).text().is_empty() {
-                    focus(ui, w);
+                    focus(ui, w, cx);
                 } else {
                     app.dispatch(Action::Sidebar(crate::sidebar::Action::ClearFilter), w, cx);
                 }
@@ -3485,7 +3495,7 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Browse(crate::browse::Action::ClearFilter), w, cx);
             } else if crate::repos::managing(ui) && ui.repos.filter.focus_handle(cx).is_focused(w) && !ui.prompt.open() && ui.menu.is_none() {
                 if ui.repos.filter.read(cx).text().is_empty() {
-                    focus(ui, w);
+                    focus(ui, w, cx);
                     app.dispatch(Action::Repos(crate::repos::Action::Overlay(false)), w, cx);
                 } else {
                     app.dispatch(Action::Repos(crate::repos::Action::ClearFilter), w, cx);
@@ -3549,7 +3559,7 @@ pub fn render<T: Desk>(
             } else if ui.search.open() {
                 app.dispatch(Action::Search(crate::search::Action::Close), w, cx);
             } else if crate::repos::managing(ui) && ui.repos.panel.is_focused(w) {
-                focus(ui, w);
+                focus(ui, w, cx);
             } else if crate::repos::managing(ui) && !ui.repos.picked().is_empty() {
                 app.dispatch(Action::Repos(crate::repos::Action::PickNone), w, cx);
             } else if crate::repos::managing(ui) && crate::repos::filtered(ui, cx) {
@@ -3561,13 +3571,13 @@ pub fn render<T: Desk>(
             } else if crate::start::clear_filter(ui, cx) {
             } else if !ui.refs.filter.read(cx).text().is_empty() {
                 ui.refs.filter.clone().update(cx, |filter, cx| filter.clear(cx));
-                focus(app.ui(), w);
+                focus(app.ui(), w, cx);
             } else if ui.input.focus_handle(cx).is_focused(w)
                 || ui.description.focus_handle(cx).is_focused(w)
                 || ui.refs.filter.focus_handle(cx).is_focused(w)
                 || ui.message.focused(w, cx)
             {
-                focus(ui, w);
+                focus(ui, w, cx);
             } else if crate::sidebar::picked(ui).is_some() {
                 app.dispatch(Action::Sidebar(crate::sidebar::Action::Unpick), w, cx);
             } else if let Some(id) = ui.notices.dismissable() {
@@ -3673,7 +3683,7 @@ pub fn render<T: Desk>(
                 .absolute()
                 .inset_0()
                 .on_any_mouse_down(cx.listener(|app, _, w, cx| pressed_outside(app, w, cx)))
-                .on_scroll_wheel(cx.listener(|app, _, w, cx| {
+                .on_scroll(cx.listener(|app, _, w, cx| {
                     app.dispatch(Action::Dismiss, w, cx);
                 })),
         )

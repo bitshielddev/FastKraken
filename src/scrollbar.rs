@@ -1,7 +1,7 @@
 use crate::theme::*;
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Position, ScrollHandle, Style, Task, UniformListScrollHandle, Window,
     fill, point, rgb, size,
 };
@@ -39,8 +39,8 @@ impl Extent {
         let most = handle.max_offset();
         let offset = handle.offset();
         let (viewport, travel, offset) = match axis {
-            Axis::Vertical => (bounds.size.height, most.height, offset.y),
-            Axis::Horizontal => (bounds.size.width, most.width, offset.x),
+            Axis::Vertical => (bounds.size.height, most.y, offset.y),
+            Axis::Horizontal => (bounds.size.width, most.x, offset.x),
         };
         let viewport = unzoomed(viewport);
         Self { viewport, content: viewport + unzoomed(travel), offset: -unzoomed(offset) }
@@ -251,13 +251,6 @@ pub struct Frame {
     strip: Bounds<Pixels>,
     always: bool,
     memory: Rc<RefCell<Memory>>,
-}
-
-impl IntoElement for Scrollbar {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Scrollbar {

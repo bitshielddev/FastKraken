@@ -1262,7 +1262,7 @@ impl Replay<'_> {
         let lake = owned(&["- lake/ (2)", "  lake/dock.txt", "  lake/map.txt"]);
         self.until("the lake folder and its two files", |tab| drawn(tab, Which::Commit) == lake).await?;
         self.action(Action::FileList(file_list::Action::Show(Mode::List)))?;
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.file_list.input(Panel::Commit).focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.file_list.input(Panel::Commit).focus_handle(cx), cx))?;
         self.key("escape")?;
         let mut everything: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
         everything.sort();

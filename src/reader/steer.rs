@@ -560,7 +560,7 @@ pub(crate) fn arrange(ui: &mut Ui, window: &Window) {
         }
     }
     if let Some((cast, _)) = &cast {
-        let most = f32::from(text.scroll.max_offset().height);
+        let most = f32::from(text.scroll.max_offset().y);
         let ended = text.landing.is_none() && top > 0. && most > 0. && top >= most - 1. && head == before.head;
         let now = text.spread(cast, top, ended);
         if now != top {
@@ -730,7 +730,7 @@ pub(super) fn scroll(open: &mut Open, action: Key) {
     let text = &mut open.text;
     text.landing = None;
     let (top, sight) = (text.top(), text.sight);
-    let most = f32::from(text.scroll.max_offset().height);
+    let most = f32::from(text.scroll.max_offset().y);
     let wanted = match action {
         Key::Step(by) => top + by as f32 * STEP * text.pace,
         Key::Page(by) => top + by as f32 * (sight.height - f32::from(px(BAR + ABOUT)) - text.pace).max(text.pace),
@@ -742,7 +742,7 @@ pub(super) fn scroll(open: &mut Open, action: Key) {
 
 pub(crate) fn scroll_to(ui: &Ui, part: f32) {
     if let Some(text) = ui.reader.open.as_ref().map(|open| &open.text) {
-        text.set_top(part * f32::from(text.scroll.max_offset().height));
+        text.set_top(part * f32::from(text.scroll.max_offset().y));
     }
 }
 
@@ -788,7 +788,7 @@ fn table(open: &Open) -> Option<(usize, f32, f32)> {
 
 pub(crate) fn slides(ui: &Ui) -> bool {
     let Some(open) = ui.reader.open.as_ref() else { return false };
-    if open.lines().is_some() { open.text.frame.cells.is_none() && f32::from(open.text.pan.max_offset().width) > 0. } else { table(open).is_some() }
+    if open.lines().is_some() { open.text.frame.cells.is_none() && f32::from(open.text.pan.max_offset().x) > 0. } else { table(open).is_some() }
 }
 
 pub(crate) fn slide(ui: &mut Ui, right: bool) {
@@ -798,7 +798,7 @@ pub(crate) fn slide(ui: &mut Ui, right: bool) {
         Some((grid, room, width)) => (open.text.slides.entry(grid).or_default().clone(), room, width - room),
         None if open.lines().is_some() => {
             let pan = open.text.pan.clone();
-            let (room, most) = (f32::from(pan.bounds().size.width), f32::from(pan.max_offset().width));
+            let (room, most) = (f32::from(pan.bounds().size.width), f32::from(pan.max_offset().x));
             (pan, room, most)
         }
         None => return,

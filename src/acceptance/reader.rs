@@ -951,7 +951,7 @@ impl Replay<'_> {
         self.landed("the net result again").await?;
         let at = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.at().cloned())?;
         same("The net result after the revisions", &(at, self.line_read()?, self.top()?), &(Some(At::Together), net[1], before))?;
-        self.tab.update(self.cx, |tab, window, _| crate::view::focus(&tab.ui, window))?;
+        self.tab.update(self.cx, |tab, window, cx| crate::view::focus(&tab.ui, window, cx))?;
         let (toolbar, fold) = (8, 1);
         for _ in 0..toolbar + fold + 1 {
             self.key("tab")?;
@@ -995,12 +995,12 @@ impl Replay<'_> {
     }
 
     async fn copy_while_reading(&mut self, atlas: &Atlas, file: &str) -> Result<()> {
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         self.key("cmd-a")?;
         self.key("cmd-c")?;
         self.seen("the file copied").await?;
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))));
         let whole = atlas.git(&["show", file])?;
         same("The copied file", &copied.map(|text| text + "\n"), &Some(whole.clone()))?;
         self.copy_two_lines(&whole).await?;
@@ -1011,14 +1011,14 @@ impl Replay<'_> {
     async fn copy_two_lines(&mut self, whole: &str) -> Result<()> {
         use crate::diff_select::{Action as Text, Column, Edge, Spot};
         let rows: Vec<&str> = whole.lines().collect();
-        let saved = self.cx.update(|cx| cx.read_from_clipboard())?;
+        let saved = self.cx.update(|cx| cx.read_from_clipboard());
         self.action(Action::Text(Text::Press { column: Column::Reader, spot: Spot { row: 298, at: 6 }, clicks: 1, extend: false }))?;
         self.action(Action::Text(Text::DragTo { spot: Spot { row: 299, at: 5 }, edge: Edge::Inside }))?;
         self.action(Action::Text(Text::Release))?;
         self.key("cmd-c")?;
         self.seen("two lines copied").await?;
-        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))))?;
+        let copied = self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        self.cx.update(|cx| cx.write_to_clipboard(saved.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new()))));
         same("Text dragged over in the file", &copied, &Some(format!("{}\n{}", &rows[298][6..], &rows[299][..5])))
     }
 
@@ -1537,7 +1537,7 @@ impl Replay<'_> {
         })?;
         self.action(Action::Select(Selection::Changes))?;
         self.until("the changes panel", |tab| tab.ui.selection == Some(Selection::Changes) && !tab.ui.loading_diff()).await?;
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.input.read(cx).focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.input.read(cx).focus_handle(cx), cx))?;
         self.read_action(Read::Open(Scope::Commit(first.labels.clone())))?;
         self.seen("one commit from the commit box").await?;
         self.read_closed().await?;
@@ -1555,7 +1555,7 @@ impl Replay<'_> {
 
         let second = Self::sheet(dir, "still", Remote::Plain)?;
         let path = second.root.clone();
-        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx))?;
+        self.cx.update(move |cx| tabs::open_elsewhere(path, |_, _| {}, cx));
         let root = second.root.clone();
         self.until("the second repository in front", move |tab| {
             tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.refs.oid_of(&local("main")).is_some()

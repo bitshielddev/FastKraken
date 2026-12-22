@@ -37,7 +37,7 @@ impl Replay<'_> {
         self.cx.update(|cx| {
             let model = crate::overview::model(cx);
             model.update(cx, |overview, cx| overview.set_fetching(on, Some(EVERY), quick(), cx));
-        })?;
+        });
         Ok(())
     }
 
@@ -49,7 +49,7 @@ impl Replay<'_> {
                     let _ = collection.add(&added);
                 }
             })
-        })?;
+        });
         Ok(())
     }
 
@@ -85,7 +85,7 @@ impl Replay<'_> {
                 memory.collections.clear();
                 memory.favourites.push(favourite);
             })
-        })?;
+        });
         self.set_pace(Pace { confirm: Duration::from_secs(60), glimpse: Duration::from_millis(400), ..Pace::default() })?;
         let id = self.watch_as("Springs", &[brook.clone(), creek.clone()])?;
         self.until("the Springs collection shown", |tab| tab.ui.repos.page() == Page::Collection(id)).await?;
@@ -173,7 +173,7 @@ impl Replay<'_> {
         self.until_overview("both counted in Needs you at once", move |_, model, _| model.needs(&paths).0 == 2).await?;
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             if self.needs()?.is_some_and(|(count, _)| count == 2) {
                 break;
             }
@@ -224,7 +224,7 @@ impl Replay<'_> {
         self.start("OVW51");
         self.action(Action::Repos(repos::Action::SignIn(fen.clone())))?;
         self.sign_in_asked("the sign-in asked in the Overview", &format!("Sign in to {host}")).await?;
-        self.cx.update(|cx| tabs::ask(cx, tabs::Request::CloseOverview(false)))?;
+        self.cx.update(|cx| tabs::ask(cx, tabs::Request::CloseOverview(false)));
         let refusal = "Finish or cancel the sign-in before closing the Overview";
         self.during("Close Overview refused while the sign-in waits", move |tab| {
             tabs::is_overview(tab) && tab.ui.notices.items().iter().any(|notice| notice.title == refusal) && tab.ui.prompt.open()
@@ -307,7 +307,7 @@ impl Replay<'_> {
         self.cx.update(|cx| {
             crate::overview::remember(cx);
             settings::flush(cx);
-        })?;
+        });
         let reloaded = settings::reload(&state);
         let paths = [brook.to_owned(), fen.to_owned(), dune.to_owned()];
         let live: Vec<Option<Fetched>> = self.overview_read(move |_, model, _| paths.iter().map(|path| history(model, path)).collect())?;

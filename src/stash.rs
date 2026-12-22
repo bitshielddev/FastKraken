@@ -1481,9 +1481,9 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
                     cx.observe(&input, |_, _, cx| cx.notify()).detach();
                     input
                 });
-                window.focus(&field.focus_handle(cx));
+                window.focus(&field.focus_handle(cx), cx);
             } else {
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
             }
             cx.notify();
             return;
@@ -1517,7 +1517,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             let staged = tab.ui.stash.staged_only.then(|| staged_paths(&tab.ui));
             let files = if tab.ui.stash.files_only { selected_files(&tab.ui) } else { None };
             tab.ui.stash.options_open = false;
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             push(tab, Push { message, staged, files }, cx);
             cx.notify();
             return;
@@ -1946,7 +1946,7 @@ pub fn details<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(ui.stash.files_scroll.clone())
+    .track_scroll(&ui.stash.files_scroll)
     .flex_1()
     .min_h_0();
     div()

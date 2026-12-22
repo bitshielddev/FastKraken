@@ -372,7 +372,7 @@ mod tests {
         editor
     }
 
-    fn press(editor: &mut Editor, keys: &str, now: Instant) {
+    fn press(editor: &mut Editor, keys: &'static str, now: Instant) {
         for key in keys.split_whitespace() {
             let stroke = Keystroke::parse(key).unwrap();
             let command = command(&stroke).unwrap_or_else(|| panic!("{key} is not a text command"));

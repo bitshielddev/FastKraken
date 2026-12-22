@@ -110,13 +110,13 @@ impl Replay<'_> {
         self.until("the panel dragged wider", |tab| tab.ui.repos.drawn().panel == 450.).await?;
         self.action(Action::Repos(repos::Action::Resize(Edge::Sidebar, 240.)))?;
         self.until("the sidebar dragged wider", |tab| tab.ui.repos.drawn().side == 240.).await?;
-        let kept = self.cx.update(|cx| crate::settings::memory(cx).and_then(|memory| memory.overview_sides))?;
+        let kept = self.cx.update(|cx| crate::settings::memory(cx).and_then(|memory| memory.overview_sides));
         if kept != Some(Sides { sidebar: 240., panel: 450. }) {
             return Err(format!("The dragged widths were kept as {kept:?}").into());
         }
         self.action(Action::Repos(repos::Action::Resize(Edge::Panel, 0.)))?;
         self.until("the table keeps its least width", |tab| (tab.ui.repos.drawn().table - TABLE_MIN).abs() < 0.5).await?;
-        self.cx.update(|cx| Memory::update(cx, |memory| memory.overview_sides = None))?;
+        self.cx.update(|cx| Memory::update(cx, |memory| memory.overview_sides = None));
         let usual = repos::table::layout(drawn.window, None);
         self.until("the usual widths back", move |tab| tab.ui.repos.drawn() == usual).await?;
         self.pass();

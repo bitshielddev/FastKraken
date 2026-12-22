@@ -371,7 +371,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let state = &mut tab.ui.identity;
             state.editing = true;
             state.fill(cx);
-            window.focus(&tab.ui.identity.name.focus_handle(cx));
+            window.focus(&tab.ui.identity.name.focus_handle(cx), cx);
             crate::profiles::read_locals(tab, cx);
         }
         Action::Cancel => {
@@ -381,7 +381,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             if !state.missing() {
                 state.filled = false;
             }
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
         }
         Action::SetScope(scope) => {
             tab.ui.identity.scope = scope;

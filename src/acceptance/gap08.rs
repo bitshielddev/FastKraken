@@ -209,7 +209,7 @@ impl Replay<'_> {
     }
 
     fn saved_columns(&mut self) -> Result<serde_json::Value> {
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
         let chosen: serde_json::Value = serde_json::from_slice(&fs::read(state.join("settings.json"))?)?;
         Ok(chosen["graph_columns"].clone())
@@ -1027,7 +1027,7 @@ impl Replay<'_> {
     }
 
     fn remembered(&mut self) -> Result<Option<serde_json::Value>> {
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let common = self.tab.read_with(self.cx, |tab, _| tab.repo.as_ref().map(|repo| repo.common_dir().to_owned()))?;
         remembered_view(&common.ok_or("No repository is open")?)
     }
@@ -1765,7 +1765,7 @@ impl Replay<'_> {
     }
 
     fn saved_sections(&mut self) -> Result<serde_json::Value> {
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let state = storage::override_directory().ok_or("No state folder for the replay")?;
         let chosen: serde_json::Value = serde_json::from_slice(&fs::read(state.join("settings.json"))?)?;
         Ok(chosen["hidden_sections"].clone())

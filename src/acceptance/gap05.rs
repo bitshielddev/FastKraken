@@ -252,7 +252,7 @@ impl Replay<'_> {
     fn recent_names(&mut self) -> Result<Vec<String>> {
         Ok(self.cx.update(|cx| {
             settings::memory(cx).map_or_else(Vec::new, |memory| memory.recents.iter().map(|recent| recent.name.clone()).collect())
-        })?)
+        }))
     }
 
     fn cloning(&mut self) -> Result<(Request, bool)> {
@@ -266,7 +266,7 @@ impl Replay<'_> {
     async fn until_dialog(&mut self, description: &str, predicate: impl Fn(&Request, bool) -> bool) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let (request, ready) = self.cloning()?;
             if predicate(&request, ready) {
                 return Ok(());
@@ -341,7 +341,7 @@ impl Replay<'_> {
             let memory = settings::memory(cx);
             let first = memory.and_then(|memory| memory.recents.first().map(|recent| (recent.path(), recent.name.clone())));
             (first, memory.and_then(|memory| memory.clone_parent()))
-        })?;
+        });
         match first {
             (Some((recent, name)), Some(remembered)) if recent == root && name == "Juniper-trail" && remembered == clones => {}
             other => return Err(format!("Recents and the clone folder are {other:?}").into()),
@@ -424,7 +424,7 @@ impl Replay<'_> {
         let refusal = format!("{} already exists and is not empty.", taken.display());
         let wanted = refusal.clone();
         self.until_dialog("the folder refused", move |request, ready| request.problem().as_deref() == Some(wanted.as_str()) && !ready).await?;
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.cloning.name.focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.cloning.name.focus_handle(cx), cx))?;
         self.key("enter")?;
         self.until("the dialog still open", |tab| tab.ui.cloning.open() && tab.ui.jobs.network.is_none()).await?;
         if clones_into("Juniper-trail") != ran {
@@ -460,7 +460,7 @@ impl Replay<'_> {
     async fn until_creating(&mut self, description: &str, predicate: impl Fn(&init::Request, bool) -> bool) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let (request, ready) = self.creating()?;
             if predicate(&request, ready) {
                 return Ok(());
@@ -473,14 +473,14 @@ impl Replay<'_> {
     }
 
     fn first_recent(&mut self) -> Result<Option<PathBuf>> {
-        Ok(self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.recents.first().map(|recent| recent.path())))?)
+        Ok(self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.recents.first().map(|recent| recent.path()))))
     }
 
     async fn create_with_readme(&mut self, dir: &Path) -> Result<()> {
         self.start("GAP0504");
         let projects = dir.join("projects");
         fs::create_dir(&projects)?;
-        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.default_branch = "trunk".into()))?;
+        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.default_branch = "trunk".into()));
         let global = global_config(dir);
         for (key, value) in [("user.name", "Aspen Walker"), ("user.email", "aspen@example.invalid")] {
             git(dir, &["config", "--file", path(&global)?, key, value])?;
@@ -500,7 +500,7 @@ impl Replay<'_> {
         let destination = projects.join("Aspen-ridge");
         let wanted = destination.clone();
         self.until_creating("the full path in projects", move |request, ready| request.destination() == wanted && ready).await?;
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.init.name.focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.init.name.focus_handle(cx), cx))?;
         self.key("enter")?;
         self.until("Aspen-ridge open with its first commit", |tab| {
             tab.ui.repo == "Aspen-ridge"
@@ -532,7 +532,7 @@ impl Replay<'_> {
             return Err(format!("{} is not the first recent repository", root.display()).into());
         }
         fs::write(&global, "")?;
-        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.default_branch = "main".into()))?;
+        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.default_branch = "main".into()));
         self.pass();
         Ok(())
     }
@@ -543,7 +543,7 @@ impl Replay<'_> {
         fs::create_dir(&sketches)?;
         fs::write(sketches.join("ideas.txt"), NOTE)?;
         let open = fs::canonicalize(dir.join("projects/Aspen-ridge"))?;
-        let recents = self.cx.update(|cx| settings::memory(cx).map(|memory| memory.recents.clone()))?;
+        let recents = self.cx.update(|cx| settings::memory(cx).map(|memory| memory.recents.clone()));
 
         self.open(&sketches)?;
         let title = "sketches is not a Git repository";
@@ -562,7 +562,7 @@ impl Replay<'_> {
         }
         git_is(&open, &["rev-list", "--count", "HEAD"], "1
 ")?;
-        if self.cx.update(|cx| settings::memory(cx).map(|memory| memory.recents.clone()))? != recents {
+        if self.cx.update(|cx| settings::memory(cx).map(|memory| memory.recents.clone())) != recents {
             return Err("The folder that did not open changed the recent repositories".into());
         }
         if sketches.join(".git").exists() {
@@ -650,7 +650,7 @@ impl Replay<'_> {
 
         self.action(Action::Run("repo.close"))?;
         self.until("the start screen", |tab| tab.repo.is_none() && tab.ui.repo.is_empty()).await?;
-        let last = self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.last_repository()))?;
+        let last = self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.last_repository()));
         if last.is_some() {
             return Err(format!("After Close the next launch would open {last:?}").into());
         }
@@ -780,7 +780,7 @@ impl Replay<'_> {
     }
 
     fn type_default_branch(&mut self, text: &str) -> Result<()> {
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.preferences.branch.focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.preferences.branch.focus_handle(cx), cx))?;
         self.key("cmd-a")?;
         self.tab.update(self.cx, |tab, window, cx| {
             tab.ui.preferences.branch.update(cx, |field, cx| field.replace_text_in_range(None, text, window, cx))
@@ -885,18 +885,18 @@ impl Replay<'_> {
             return Err(format!("Typed {typed:?}: {problem:?}, and the setting is {setting:?}").into());
         }
         self.type_default_branch("trunk")?;
-        let setting = self.cx.update(|cx| settings::settings(cx).default_branch)?;
+        let setting = self.cx.update(|cx| settings::settings(cx).default_branch);
         if setting != "trunk" {
             return Err(format!("After typing trunk the setting is {setting:?}").into());
         }
         self.action(Action::Preferences(preferences::Action::FetchEvery(6)))?;
         self.action(Action::Preferences(preferences::Action::ToggleReopen))?;
-        let after = self.cx.update(|cx| settings::settings(cx))?;
+        let after = self.cx.update(|cx| settings::settings(cx));
         if after.fetch_minutes() != 6 || preferences::interval(6) != "Every 6 minutes" || after.reopen_last {
             return Err(format!("After the stepper and the tick: {after:?}").into());
         }
         self.key("escape")?;
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let typing = self.tab.update(self.cx, |tab, window, cx| tab.ui.preferences.branch.focus_handle(cx).is_focused(window))?;
         if self.preferences_at()?.is_some() || typing {
             return Err("Esc left Preferences open, or its field with the keys".into());
@@ -918,7 +918,7 @@ impl Replay<'_> {
                 return Err(format!("settings.json holds {key} = {:?}", written.get(key)).into());
             }
         }
-        let last = self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.last_repository()))?;
+        let last = self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.last_repository()));
         if last.as_ref().and_then(|path| path.file_name()) != Some(std::ffi::OsStr::new("sketches")) {
             return Err(format!("The last repository was {last:?}").into());
         }
@@ -928,13 +928,13 @@ impl Replay<'_> {
         if open != (false, None, true) {
             return Err(format!("After the relaunch: repository open {}, opening {:?}, stashing {}", open.0, open.1, open.2).into());
         }
-        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.default_branch = String::new()))?;
+        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.default_branch = String::new()));
         self.key("cmd-,")?;
         let branch = self.tab.read_with(self.cx, |tab, cx| tab.ui.preferences.branch.read(cx).text().to_owned())?;
         if branch != "main" {
             return Err(format!("An empty default branch reads {branch:?} in Preferences").into());
         }
-        let prune = self.cx.update(|cx| settings::settings(cx).prune_on_fetch)?;
+        let prune = self.cx.update(|cx| settings::settings(cx).prune_on_fetch);
         self.action(Action::Sync(crate::sync::Action::TogglePrune))?;
         let ticked = self.tab.read_with(self.cx, |tab, cx| (tab.ui.sync.prune, settings::settings(cx).prune_on_fetch))?;
         if ticked != (!prune, !prune) {
@@ -964,8 +964,8 @@ impl Replay<'_> {
         if after != (false, false) {
             return Err(format!("After Esc, Preferences open {} and the connection shown {}", after.0, after.1).into());
         }
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let typing = self.tab.update(self.cx, |tab, window, cx| tab.ui.start.filter.focus_handle(cx).is_focused(window))?;
         if !typing {
             return Err("After Preferences closed the start screen's filter did not have the keys".into());
@@ -978,7 +978,7 @@ impl Replay<'_> {
                 settings.reopen_last = true;
             });
             settings::flush(cx);
-        })?;
+        });
         self.pass();
         Ok(())
     }
@@ -986,7 +986,7 @@ impl Replay<'_> {
 
 impl Replay<'_> {
     fn type_over(&mut self, pick: fn(&Tab) -> gpui::Entity<view::CommitInput>, text: &str) -> Result<()> {
-        self.tab.update(self.cx, |tab, window, cx| window.focus(&pick(tab).focus_handle(cx)))?;
+        self.tab.update(self.cx, |tab, window, cx| window.focus(&pick(tab).focus_handle(cx), cx))?;
         self.key("cmd-a")?;
         self.tab.update(self.cx, |tab, window, cx| pick(tab).update(cx, |field, cx| field.replace_text_in_range(None, text, window, cx)))?;
         Ok(())
@@ -1172,7 +1172,7 @@ impl Replay<'_> {
                 s.editor_command.clear();
                 s.terminal = None;
             })
-        })?;
+        });
         self.tab.update(self.cx, |tab, _, cx| {
             tab.ui.tools.editor = None;
             tab.ui.tools.terminal = None;
@@ -1278,7 +1278,7 @@ impl Replay<'_> {
         self.key("cmd-,")?;
         self.action(Action::Preferences(preferences::Action::Show(Section::Tools)))?;
         self.action(Action::Tools(T::Editor("zed".into())))?;
-        let chosen = self.cx.update(|cx| settings::settings(cx).editor)?;
+        let chosen = self.cx.update(|cx| settings::settings(cx).editor);
         if chosen.as_deref() != Some("zed") {
             return Err(format!("Choosing Zed kept {chosen:?}").into());
         }
@@ -1311,7 +1311,7 @@ impl Replay<'_> {
         let saved = self.cx.update(|cx| {
             let chosen = settings::settings(cx);
             (chosen.editor, chosen.editor_command)
-        })?;
+        });
         if saved != (Some(tools::CUSTOM.to_owned()), "code -n {file}:{line}".to_owned()) {
             return Err(format!("The custom command was kept as {saved:?}").into());
         }
@@ -1369,7 +1369,7 @@ impl Replay<'_> {
         let (count, front) = self.tab.tabs(self.cx)?;
         let titles = self.cx.update(|cx| {
             crate::tabs::strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().map(|shown| shown.title.clone()).collect())
-        })?;
+        });
         Ok((count, front, titles))
     }
 
@@ -1377,7 +1377,7 @@ impl Replay<'_> {
         let wanted: Vec<String> = titles.iter().map(|title| title.to_string()).collect();
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let strip = self.tab_strip()?;
             if strip == (count, front, wanted.clone()) {
                 return Ok(());
@@ -1405,8 +1405,8 @@ impl Replay<'_> {
         git(&rowan, &["remote", "add", "origin", &format!("http://127.0.0.1:{}/Rowan-tabs.git", server.port)])?;
         let alder_root = fs::canonicalize(&alder)?;
         let rowan_root = fs::canonicalize(&rowan)?;
-        let reopen = self.cx.update(|cx| settings::settings(cx).reopen_last)?;
-        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.reopen_last = false))?;
+        let reopen = self.cx.update(|cx| settings::settings(cx).reopen_last);
+        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.reopen_last = false));
         self.relaunch().await?;
         self.until_tabs("one tab", 1, 0, &["New tab"]).await?;
         self.open(&alder)?;
@@ -1511,12 +1511,12 @@ impl Replay<'_> {
         self.until_tabs("Alder-tabs in front again", 2, 0, &["Alder-tabs", "Rowan-tabs"]).await?;
         let wanted = plant.clone();
         self.until("Alder-tabs as it was", move |tab| tab.ui.selection == Some(Selection::Commit(wanted.clone()))).await?;
-        let session = self.cx.update(|cx| settings::memory(cx).map(|memory| (memory.session(), memory.last_repository())))?;
+        let session = self.cx.update(|cx| settings::memory(cx).map(|memory| (memory.session(), memory.last_repository())));
         if session != Some((vec![alder_root.clone(), rowan_root.clone()], Some(alder_root.clone()))) {
             return Err(format!("The session remembered is {session:?}").into());
         }
 
-        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.reopen_last = true))?;
+        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.reopen_last = true));
         self.relaunch().await?;
         self.until_tabs("both tabs back", 2, 0, &["Alder-tabs", "Rowan-tabs"]).await?;
         self.until("Alder-tabs reopened", |tab| tab.ui.repo == "Alder-tabs" && tab.ui.history.len() == 2).await?;
@@ -1556,12 +1556,12 @@ impl Replay<'_> {
         })
         .await?;
         self.until_tabs("Rowan-tabs still in front", 2, 1, &["Alder-tabs", "Rowan-tabs"]).await?;
-        self.cx.update(|cx| crate::tabs::ask(cx, crate::tabs::Request::Handed(alder_root.clone())))?;
+        self.cx.update(|cx| crate::tabs::ask(cx, crate::tabs::Request::Handed(alder_root.clone())));
         self.until_tabs("Alder-tabs in front of the question", 2, 0, &["Alder-tabs", "Rowan-tabs"]).await?;
         self.key("cmd-2")?;
         self.until_tabs("Rowan-tabs back", 2, 1, &["Alder-tabs", "Rowan-tabs"]).await?;
         self.until("the question still open", |tab| tab.ui.prompt.open()).await?;
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         let focused = self.prompt_focus()?;
         if focused != Some(crate::prompt::Stop::Cancel) {
             return Err(format!("Back in Rowan-tabs, the question's focus is {focused:?}").into());
@@ -1587,7 +1587,7 @@ impl Replay<'_> {
         git_is(&rowan, &["status", "--porcelain=v1"], " M trail.txt\n")?;
         git_is(&rowan, &["for-each-ref", "--format=%(refname)", "refs/remotes"], "")?;
         drop(server);
-        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.reopen_last = reopen))?;
+        self.cx.update(|cx| settings::Settings::update(cx, |settings| settings.reopen_last = reopen));
         self.pass();
         Ok(())
     }
@@ -1667,7 +1667,7 @@ impl Replay<'_> {
         }
 
         let state = storage::override_directory().ok_or("The replay has no state folder")?;
-        let listener = self.cx.update(|cx| crate::instance::listen(&state, cx))??;
+        let listener = self.cx.update(|cx| crate::instance::listen(&state, cx))?;
         let socket = listener.path().to_owned();
         if !socket.starts_with(dir) && !socket.starts_with(std::env::temp_dir()) {
             return Err(format!("The socket is at {}", socket.display()).into());

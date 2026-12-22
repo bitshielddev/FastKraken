@@ -158,12 +158,12 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
             tab.ui.refs.list_open = false;
             let filter = tab.ui.refs.filter.clone();
-            window.focus(&filter.focus_handle(cx));
+            window.focus(&filter.focus_handle(cx), cx);
         }
         Action::ClearFilter => {
             let filter = tab.ui.refs.filter.clone();
             filter.update(cx, |field, cx| field.clear(cx));
-            window.focus(&filter.focus_handle(cx));
+            window.focus(&filter.focus_handle(cx), cx);
         }
         Action::ToggleShown(section) => {
             let hidden = &mut tab.ui.refs.hidden_sections;

@@ -460,7 +460,7 @@ fn commit_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
             range.map(|index| commit_row(open, index, cx)).collect()
         }),
     )
-    .track_scroll(open.commit_scroll.clone())
+    .track_scroll(&open.commit_scroll)
     .h(px(height))
     .min_h_0();
     div()
@@ -488,7 +488,7 @@ fn chapter_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
             range.map(|index| chapter_row(open, index, cx)).collect()
         }),
     )
-    .track_scroll(open.commit_scroll.clone())
+    .track_scroll(&open.commit_scroll)
     .flex_1()
     .min_h_0();
     div()
@@ -525,7 +525,7 @@ fn section_list<T: Desk>(open: &Open, count: usize, cx: &mut Context<T>) -> Div 
             range.filter_map(|index| Some(section_row(index, &told.sections.get(index)?.title, here == Some(index), cx))).collect()
         }),
     )
-    .track_scroll(open.section_scroll.clone())
+    .track_scroll(&open.section_scroll)
     .flex_1()
     .min_h_0();
     div()
@@ -616,7 +616,7 @@ fn file_list<T: Desk>(open: &Open, cx: &mut Context<T>) -> Div {
                 .collect()
         }),
     )
-    .track_scroll(open.file_scroll.clone())
+    .track_scroll(&open.file_scroll)
     .flex_1()
     .min_h_0();
     div()

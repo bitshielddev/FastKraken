@@ -290,7 +290,7 @@ pub(crate) fn bar_menu(recents: &[(String, PathBuf)]) -> gpui::MenuItem {
     }
     items.push(gpui::MenuItem::action("More…", commands::Run { id: "repo.open-recent" }));
     items.push(gpui::MenuItem::action("Clear Menu", commands::Run { id: "repo.clear-recents" }));
-    gpui::MenuItem::submenu(gpui::Menu { name: "Open Recent".into(), items })
+    gpui::MenuItem::submenu(gpui::Menu { name: "Open Recent".into(), items, disabled: false })
 }
 
 pub(crate) fn remember(root: &Path, cx: &mut App) {
@@ -357,7 +357,7 @@ pub(crate) fn key(tab: &mut Tab, action: navigate::Action, window: &mut Window, 
 }
 
 pub(crate) fn take_focus(ui: &mut Ui, window: &mut Window, cx: &mut App) {
-    window.focus(&ui.start.filter.focus_handle(cx));
+    window.focus(&ui.start.filter.focus_handle(cx), cx);
     ui.start.focus_pending = false;
 }
 
@@ -503,7 +503,7 @@ fn recents<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(ui.start.scroll.clone())
+            .track_scroll(&ui.start.scroll)
             .flex_1()
             .min_h_0(),
         )

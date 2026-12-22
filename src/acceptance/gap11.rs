@@ -113,7 +113,7 @@ impl Replay<'_> {
     async fn until_tab_count(&mut self, description: &str, count: usize, front: usize) -> Result<()> {
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let seen = self.tab.tabs(self.cx)?;
             if seen == (count, front) {
                 return Ok(());
@@ -1748,7 +1748,7 @@ impl Replay<'_> {
         let wanted = destination.clone();
         let started = Instant::now();
         let request = loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let request = self.tab.read_with(self.cx, |tab, cx| tab.ui.cloning.request(cx))?;
             if request.destination() == wanted && request.problem().is_none() {
                 break request;

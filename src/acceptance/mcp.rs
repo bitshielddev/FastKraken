@@ -77,7 +77,7 @@ impl Replay<'_> {
                     "switch-linked" => {
                         let linked = sandbox.join("linked").canonicalize()?;
                         self.cx
-                            .update(|cx| tabs::ask(cx, tabs::Request::Handed(linked.clone())))?;
+                            .update(|cx| tabs::ask(cx, tabs::Request::Handed(linked.clone())));
                         self.until("linked worktree in front", |tab| tab.ui.root == linked)
                             .await?;
                     }

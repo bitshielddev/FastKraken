@@ -727,7 +727,7 @@ pub fn escape(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
     } else {
         tab.ui.refs.list_open = false;
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     cx.notify();
 }
 
@@ -762,7 +762,7 @@ fn start_draft(tab: &mut Tab, kind: Kind, oid: String, window: &mut Window, cx: 
     });
     tab.ui.refs.input.update(cx, |input, cx| input.clear(cx));
     tab.ui.refs.message.update(cx, |input, cx| input.clear(cx));
-    window.focus(&tab.ui.refs.input.focus_handle(cx));
+    window.focus(&tab.ui.refs.input.focus_handle(cx), cx);
 }
 
 pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
@@ -818,7 +818,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
             tab.ui.refs.pick = None;
             if tab.ui.refs.list_open {
                 tab.ui.refs.find.update(cx, |input, cx| input.clear(cx));
-                window.focus(&tab.ui.refs.find.focus_handle(cx));
+                window.focus(&tab.ui.refs.find.focus_handle(cx), cx);
             }
             refresh(tab, cx);
         }
@@ -878,7 +878,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
                 ),
                 _ => (String::new(), None),
             };
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             submit(tab, kind, name, target, checkout, Made { message, push, sign }, cx);
         }
         Action::CreateBranch(name) => {
@@ -890,7 +890,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
                 cx.notify();
                 return;
             }
-            view::focus(&tab.ui, window);
+            view::focus(&tab.ui, window, cx);
             submit(tab, Kind::Branch, name, head, true, Made::default(), cx);
         }
         Action::Inspect(kind, name) => {
@@ -902,7 +902,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
                 .find(|item| item.kind == kind && item.name == name)
                 .and_then(|item| item.oid.clone());
             if let Some(oid) = oid {
-                view::focus(&tab.ui, window);
+                view::focus(&tab.ui, window, cx);
                 tab.follow = crate::Follow::Nothing;
                 tab.ui.diff_open = false;
                 crate::reveal::dispatch(tab, crate::reveal::Action::Commit(oid), window, cx);
@@ -924,7 +924,7 @@ pub(crate) fn switch_to(tab: &mut Tab, name: OsString, stash: bool, window: &mut
     if crate::worktree::refused_switch(tab, &name, cx) {
         return;
     }
-    view::focus(&tab.ui, window);
+    view::focus(&tab.ui, window, cx);
     switch_then(tab, name, stash, |_, _| {}, cx);
 }
 
@@ -1811,7 +1811,7 @@ pub(crate) fn sidebar<T: Desk>(app: &T, cx: &mut Context<T>) -> impl IntoElement
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(app.ui().refs.scroll.clone())
+    .track_scroll(&app.ui().refs.scroll)
     .flex_1()
     .min_h_0()
 }
@@ -1961,7 +1961,7 @@ pub(crate) fn switcher<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(ui.refs.switcher_scroll.clone())
+    .track_scroll(&ui.refs.switcher_scroll)
     .h(px(ROW * count.clamp(1, 9) as f32));
     let create_row = create.map(|name| {
         let problem = ui.refs.name_problem(Kind::Branch, &name);
@@ -2015,7 +2015,7 @@ pub(crate) fn switcher<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(ui.refs.remote_scroll.clone())
+    .track_scroll(&ui.refs.remote_scroll)
     .h(px(ROW * remote_count.clamp(1, 6) as f32));
     kit::float()
         .w(px(320.))

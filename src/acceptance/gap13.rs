@@ -63,28 +63,28 @@ impl Replay<'_> {
     }
 
     fn choice(&mut self) -> Result<Choice> {
-        Ok(self.cx.update(|cx| settings::settings(cx).appearance)?)
+        Ok(self.cx.update(|cx| settings::settings(cx).appearance))
     }
 
     fn system_turns(&mut self, appearance: WindowAppearance) -> Result<()> {
-        self.cx.update(|cx| appearance::system_changed(appearance, cx))?;
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update(|cx| appearance::system_changed(appearance, cx));
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         Ok(())
     }
 
     fn display_turns(&mut self, display: Display) -> Result<()> {
-        self.cx.update(|cx| appearance::display_changed(display, cx))?;
-        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+        self.cx.update(|cx| appearance::display_changed(display, cx));
+        self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
         Ok(())
     }
 
     fn zoomed(&mut self) -> Result<u16> {
-        Ok(self.cx.update(|cx| zoom::chosen(&settings::settings(cx)))?)
+        Ok(self.cx.update(|cx| zoom::chosen(&settings::settings(cx))))
     }
 
     fn drawn(&mut self) -> Result<(f32, f32, (f32, f32))> {
         let (rem, viewport) = self.cx.update_window(self.tab.into(), |_, window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             (f32::from(window.rem_size()), window.viewport_size())
         })?;
         let row = self.tab.read_with(self.cx, |tab, _| {
@@ -163,7 +163,7 @@ impl Replay<'_> {
         self.expect_shade(Shade::Dark, "After Use the dark appearance")?;
         self.action(Action::Run("app.appearance-light"))?;
         self.until("the light palette from the command", |_| theme::shade() == Shade::Light).await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved_appearance(&state)? != "light" {
             return Err(format!("settings.json holds the appearance {}", saved_appearance(&state)?).into());
         }
@@ -188,7 +188,7 @@ impl Replay<'_> {
         self.action(Action::Appearance(appearance::Action::Choose(Choice::System)))?;
         self.until("System chosen in Preferences", |tab| tab.ui.preferences.section() == Section::Appearance).await?;
         self.expect_shade(Shade::Dark, "System chosen while the system is dark")?;
-        let help = self.cx.update(|cx| appearance::help(settings::settings(cx).appearance, appearance::system(cx)))?;
+        let help = self.cx.update(|cx| appearance::help(settings::settings(cx).appearance, appearance::system(cx)));
         if !help.ends_with("which is dark now.") {
             return Err(format!("The Appearance help reads {help:?}").into());
         }
@@ -208,7 +208,7 @@ impl Replay<'_> {
         let contrast_on = Display { contrast: true, reduce_motion: false };
         self.display_turns(contrast_on)?;
         self.expect_shade(Shade::LightContrast, "The system turned on Increase contrast")?;
-        let help = self.cx.update(|cx| appearance::contrast_help(settings::settings(cx).contrast, appearance::system_display(cx)))?;
+        let help = self.cx.update(|cx| appearance::contrast_help(settings::settings(cx).contrast, appearance::system_display(cx)));
         if !help.contains("which is on now.") {
             return Err(format!("The Contrast help reads {help:?}").into());
         }
@@ -229,7 +229,7 @@ impl Replay<'_> {
         }
         self.key("escape")?;
         self.until("Preferences closed", |tab| !tab.ui.preferences.open()).await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved_appearance(&state)? != "system" {
             return Err(format!("settings.json holds the appearance {}", saved_appearance(&state)?).into());
         }
@@ -295,7 +295,7 @@ impl Replay<'_> {
         self.key("cmd-=")?;
         self.until("the largest size said", |tab| tab.ui.notice_text().contains("largest size, 150%")).await?;
         self.expect_zoom(150, "Cmd-= at 150%").await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved(state, "settings.json", &["zoom"])? != 150 {
             return Err(format!("settings.json holds the zoom {}", saved(state, "settings.json", &["zoom"])?).into());
         }
@@ -336,7 +336,7 @@ impl Replay<'_> {
         if row.to_bits() != actual_row.to_bits() || rem.to_bits() != actual_rem.to_bits() {
             return Err(format!("After Actual Size rows are {row} high and the rem is {rem}").into());
         }
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if !saved(state, "settings.json", &["zoom"])?.is_null() {
             return Err(format!("settings.json still holds the zoom {}", saved(state, "settings.json", &["zoom"])?).into());
         }
@@ -377,7 +377,7 @@ impl Replay<'_> {
                 .into());
             }
         }
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let on_disk = (saved(state, "state.json", &["columns", "sidebar"])?, saved(state, "settings.json", &["graph_columns", "changes"])?);
         if on_disk.0.as_f64().is_none_or(|width| (width - 180.).abs() > 0.01)
             || on_disk.1.as_f64().is_none_or(|width| (width - 196.).abs() > 0.01)
@@ -459,7 +459,7 @@ impl Replay<'_> {
         if column < standard || column < needed {
             return Err(format!("The Date column is {column} wide for dates {needed} wide (it was {standard})").into());
         }
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved(state, "settings.json", &["dates"])? != "absolute" {
             return Err(format!("settings.json holds the dates {}", saved(state, "settings.json", &["dates"])?).into());
         }
@@ -483,8 +483,8 @@ impl Replay<'_> {
     async fn until_app(&mut self, description: &str, predicate: impl Fn(&gpui::App) -> bool) -> Result<()> {
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
-            if self.cx.update(|cx| predicate(cx))? {
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            if self.cx.update(|cx| predicate(cx)) {
                 return Ok(());
             }
             if started.elapsed() > Duration::from_secs(10) {
@@ -496,7 +496,7 @@ impl Replay<'_> {
 
     async fn settle_frames(&mut self) -> Result<()> {
         for _ in 0..20 {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             self.cx.background_executor().timer(Duration::from_millis(12)).await;
         }
         Ok(())
@@ -505,8 +505,8 @@ impl Replay<'_> {
     async fn photos_wait_for_their_choice(&mut self, dir: &Path, state: &Path) -> Result<()> {
         use super::hosting_mock::{Hosting, TOKEN};
         self.start("GAP1306");
-        let recorder = self.cx.update(|cx| photos::recorder(cx))?.ok_or("The replay has no picture recorder")?;
-        let folder = self.cx.update(|cx| photos::folder(cx))?.ok_or("The replay has no picture folder")?;
+        let recorder = self.cx.update(|cx| photos::recorder(cx)).ok_or("The replay has no picture recorder")?;
+        let folder = self.cx.update(|cx| photos::folder(cx)).ok_or("The replay has no picture folder")?;
         if !folder.starts_with(state) {
             return Err(format!("Pictures would be kept in {}", folder.display()).into());
         }
@@ -540,7 +540,7 @@ impl Replay<'_> {
         let head = oid(&root, "HEAD")?;
         let commits_asked = |hosting: &Hosting| hosting.asked().iter().filter(|asked| asked.path.contains("/commits?")).count();
 
-        if self.cx.update(|cx| settings::settings(cx).pictures)? != photos::Pictures::Initials {
+        if self.cx.update(|cx| settings::settings(cx).pictures) != photos::Pictures::Initials {
             return Err("A new state folder does not start on Initials".into());
         }
         self.open(&root)?;
@@ -555,7 +555,7 @@ impl Replay<'_> {
         self.action(Action::Select(Selection::Commit(head.clone())))?;
         self.until("the newest portrait's details", |tab| tab.ui.inspection.subject.as_deref() == Some("Sit for Cedar Contributor")).await?;
         self.settle_frames().await?;
-        let painted = self.cx.update(|cx| [CEDAR, FERN, MOSS].map(|email| photos::photo(email, cx).is_some()))?;
+        let painted = self.cx.update(|cx| [CEDAR, FERN, MOSS].map(|email| photos::photo(email, cx).is_some()));
         if !recorder.asked().is_empty() || commits_asked(&hosting) != 0 || folder.exists() || painted.contains(&true) {
             return Err(format!(
                 "With Initials chosen pictures were asked for {:?}, GitHub was asked for commits {} times, the folder exists: {}, painted {painted:?}",
@@ -578,7 +578,7 @@ impl Replay<'_> {
         self.key("escape")?;
         self.until("Preferences closed on GitHub pictures", |tab| !tab.ui.preferences.open()).await?;
         if let Err(error) = self.until_app("the GitHub pictures shown", |cx| photos::shown(CEDAR, cx) && photos::shown(FERN, cx)).await {
-            let shown = self.cx.update(|cx| (photos::shown(CEDAR, cx), photos::shown(FERN, cx), settings::settings(cx).pictures))?;
+            let shown = self.cx.update(|cx| (photos::shown(CEDAR, cx), photos::shown(FERN, cx), settings::settings(cx).pictures));
             return Err(format!("{error}: asked {:?}, commits {}, shown {shown:?}", recorder.asked(), commits_asked(&hosting)).into());
         }
         self.settle_frames().await?;
@@ -586,7 +586,7 @@ impl Replay<'_> {
         if asked.iter().any(|url| url.contains("gravatar")) || !asked.contains(&cedar_url) || !asked.contains(&fern_url.to_owned()) {
             return Err(format!("With GitHub chosen pictures were asked for {asked:?}").into());
         }
-        if commits_asked(&hosting) != 1 || self.cx.update(|cx| photos::shown(MOSS, cx))? {
+        if commits_asked(&hosting) != 1 || self.cx.update(|cx| photos::shown(MOSS, cx)) {
             return Err(format!("GitHub was asked for commits {} times", commits_asked(&hosting)).into());
         }
         for url in [fern_url, cedar_url.as_str()] {
@@ -601,7 +601,7 @@ impl Replay<'_> {
         }
         self.action(Action::Appearance(appearance::Action::Pictures(photos::Pictures::GitHub)))?;
         self.settle_frames().await?;
-        let painted = self.cx.update(|cx| [CEDAR, FERN, MOSS].map(|email| photos::photo(email, cx).is_some()))?;
+        let painted = self.cx.update(|cx| [CEDAR, FERN, MOSS].map(|email| photos::photo(email, cx).is_some()));
         if painted != [true, true, false] {
             return Err(format!("Back on GitHub pictures the avatars painted {painted:?}").into());
         }
@@ -611,7 +611,7 @@ impl Replay<'_> {
         self.action(Action::Appearance(appearance::Action::Pictures(photos::Pictures::Initials)))?;
         self.key("escape")?;
         self.until("Preferences closed on Initials", |tab| !tab.ui.preferences.open()).await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         if saved(state, "settings.json", &["pictures"])? != "initials" {
             return Err(format!("settings.json holds the pictures {}", saved(state, "settings.json", &["pictures"])?).into());
         }
@@ -628,7 +628,7 @@ impl Replay<'_> {
         self.until("Portraits reopened after the relaunch", |tab| tab.ui.repo == PORTRAITS && tab.ui.history.len() == 4 && tab.ui.pulls.loaded())
             .await?;
         self.settle_frames().await?;
-        let painted = self.cx.update(|cx| [CEDAR, FERN, MOSS, ROWAN].map(|email| photos::photo(email, cx).is_some()))?;
+        let painted = self.cx.update(|cx| [CEDAR, FERN, MOSS, ROWAN].map(|email| photos::photo(email, cx).is_some()));
         if recorder.asked().len() != asked_before || commits_asked(&hosting) != commits_before || painted.contains(&true) {
             return Err(format!(
                 "Back on Initials pictures were asked for {:?}, GitHub was asked for commits {} times, painted {painted:?}",
@@ -731,7 +731,7 @@ impl Replay<'_> {
         if self.notice_id_titled(crate::diagnostics::RECORDED)?.is_some() {
             return Err("The problem notice stayed after Reveal report".into());
         }
-        let seen = self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.report_seen.clone()))?;
+        let seen = self.cx.update(|cx| settings::memory(cx).and_then(|memory| memory.report_seen.clone()));
         if seen.as_deref() != report.file_name().and_then(|name| name.to_str()) {
             return Err(format!("FastKraken remembers the report {seen:?} as seen").into());
         }
@@ -773,7 +773,7 @@ fn listed(folder: &Path) -> Result<Vec<PathBuf>> {
 impl Replay<'_> {
     fn follow(&mut self, link: &str) -> Result<()> {
         let urls = vec![link.to_owned()];
-        self.cx.update(|cx| crate::links::follow(urls, cx))?;
+        self.cx.update(|cx| crate::links::follow(urls, cx));
         Ok(())
     }
 
@@ -800,7 +800,7 @@ impl Replay<'_> {
         let clones = dir.join("link-clones");
         fs::create_dir(&clones)?;
         let parent = clones.clone();
-        self.cx.update(|cx| settings::Memory::update(cx, |memory| memory.set_clone_parent(&parent)))?;
+        self.cx.update(|cx| settings::Memory::update(cx, |memory| memory.set_clone_parent(&parent)));
 
         self.follow(&format!("fastkraken://clone?url={}", encoded(&address)))?;
         self.until("the clone dialog filled from the link", |tab| tab.ui.cloning.linked()).await?;
@@ -872,7 +872,7 @@ impl Replay<'_> {
         }
 
         let dropped = vec![harbour.join("trail.txt")];
-        self.cx.update(|cx| crate::links::dropped(&dropped, cx))?;
+        self.cx.update(|cx| crate::links::dropped(&dropped, cx));
         self.until("a dropped file explained", |tab| {
             tab.ui.notices.items().iter().any(|notice| notice.title == crate::links::FOLDERS_ONLY)
         })
@@ -885,7 +885,7 @@ impl Replay<'_> {
         self.action(Action::Tabs(crate::tabs::Action::Close(None)))?;
         self.until("Beacon alone again", |tab| tab.ui.repo == BEACON).await?;
         let folder = vec![harbour.clone()];
-        self.cx.update(|cx| crate::links::dropped(&folder, cx))?;
+        self.cx.update(|cx| crate::links::dropped(&folder, cx));
         self.until("Harbour open from a dropped folder", |tab| tab.ui.repo == HARBOUR && tab.ui.history.len() == 1).await?;
         if self.tab.tabs(self.cx)? != (2, 1) {
             return Err(format!("The dropped folder opened as {:?}", self.tab.tabs(self.cx)?).into());
@@ -899,7 +899,7 @@ impl Replay<'_> {
         self.cx.update(|cx| {
             crate::tabs::ask(cx, crate::tabs::Request::Handed(gone));
             crate::links::follow(vec![wrong], cx);
-        })?;
+        });
         self.until("a link that came while a folder failed to open still explained", |tab| {
             tab.ui.opening.is_none()
                 && tab.ui.repo.is_empty()
@@ -917,7 +917,7 @@ impl Replay<'_> {
         self.cx.update(|cx| {
             crate::tabs::ask(cx, crate::tabs::Request::Handed(folder));
             crate::links::follow(links, cx);
-        })?;
+        });
         self.until("a link that came while Harbour opened shown beside the clone dialog", |tab| {
             tab.ui.cloning.linked() && tab.ui.notices.items().iter().any(|notice| notice.title == crate::links::CANNOT_FOLLOW)
         })
@@ -956,7 +956,7 @@ impl Replay<'_> {
         let (count, front) = self.tab.tabs(self.cx)?;
         let titles = self.cx.update(|cx| {
             crate::tabs::strip(cx).map_or_else(Vec::new, |strip| strip.tabs.iter().map(|shown| shown.title.clone()).collect())
-        })?;
+        });
         Ok((count, front, titles))
     }
 
@@ -964,7 +964,7 @@ impl Replay<'_> {
         let wanted: Vec<String> = titles.iter().map(|title| title.to_string()).collect();
         let started = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let strip = self.strip_now()?;
             let settled = self.tab.read_with(self.cx, |tab, _| tab.settled())?;
             if settled && strip == (count, front, wanted.clone()) {
@@ -1013,7 +1013,7 @@ impl Replay<'_> {
         self.key("cmd-,")?;
         self.until("Preferences open over Beacon", |tab| tab.ui.preferences.open()).await?;
         let folder = harbour.to_owned();
-        self.cx.update(|cx| crate::tabs::ask(cx, crate::tabs::Request::Handed(folder)))?;
+        self.cx.update(|cx| crate::tabs::ask(cx, crate::tabs::Request::Handed(folder)));
         let behind = format!("Opening {HARBOUR} in a new tab");
         self.until_strip("Harbour opened behind Preferences", 2, 0, &[BEACON, HARBOUR]).await?;
         self.until("Beacon told that Harbour waits behind it", |tab| {
@@ -1034,11 +1034,11 @@ impl Replay<'_> {
         self.action(Action::Tabs(crate::tabs::Action::Rename(None)))?;
         self.answer_prompt(HARBOUR_TAB).await?;
         self.until_strip("the renamed tab", 2, 1, &[BEACON, HARBOUR_TAB]).await?;
-        let window_menu = self.cx.update(|cx| crate::tabs::bar_titles(cx))?;
+        let window_menu = self.cx.update(|cx| crate::tabs::bar_titles(cx));
         if window_menu != [BEACON, HARBOUR_TAB] {
             return Err(format!("The Window menu lists {window_menu:?}").into());
         }
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let names = saved(&state, "state.json", &["tab_names"])?;
         if names.as_array().map(Vec::len) != Some(1) || names[0]["name"] != HARBOUR_TAB {
             return Err(format!("state.json keeps the tab names {names}").into());
@@ -1088,7 +1088,7 @@ impl Replay<'_> {
         self.until_strip("Beacon moved back to the left", 2, 0, &[BEACON, HARBOUR_TAB]).await?;
         self.action(Action::Tabs(crate::tabs::Action::Close(Some(1))))?;
         self.until_strip("Beacon alone at the end", 1, 0, &[BEACON]).await?;
-        self.cx.update(|cx| settings::flush(cx))?;
+        self.cx.update(|cx| settings::flush(cx));
         let names = saved(&state, "state.json", &["tab_names"])?;
         if names.as_array().is_none_or(|names| !names.is_empty()) {
             return Err(format!("After Harbour closed state.json keeps the tab names {names}").into());
@@ -1099,7 +1099,7 @@ impl Replay<'_> {
         self.key("cmd-,")?;
         self.until("Preferences open over the empty tab", |tab| tab.ui.preferences.open()).await?;
         let folder = harbour.to_owned();
-        self.cx.update(|cx| crate::tabs::ask(cx, crate::tabs::Request::Handed(folder)))?;
+        self.cx.update(|cx| crate::tabs::ask(cx, crate::tabs::Request::Handed(folder)));
         self.until_strip("Harbour opened behind the empty tab's Preferences", 3, 1, &[BEACON, "New tab", HARBOUR]).await?;
         self.until("the empty tab told that Harbour waits behind it", |tab| {
             tab.ui.preferences.open() && tab.ui.repo.is_empty() && tab.ui.notices.items().iter().any(|notice| notice.title == behind)
@@ -1167,7 +1167,7 @@ impl Replay<'_> {
         if found != wanted {
             return Err(format!("The projects folder gave {found:?}").into());
         }
-        let kept = self.cx.update(|cx| settings::memory(cx).and_then(settings::Memory::projects))?;
+        let kept = self.cx.update(|cx| settings::memory(cx).and_then(settings::Memory::projects));
         if kept.as_deref() != Some(projects.as_path()) {
             return Err(format!("The projects folder kept is {kept:?}").into());
         }
@@ -1296,7 +1296,7 @@ impl Replay<'_> {
         self.action(Action::Run("repo.manage"))?;
         self.until("the Library again", |tab| tab.ui.repo.is_empty() && tab.ui.repos.open).await?;
         self.action(Action::Repos(crate::repos::Action::ForgetProjects))?;
-        let left = self.cx.update(|cx| settings::memory(cx).map(|memory| (memory.projects(), memory.favourites.len(), memory.names.len())))?;
+        let left = self.cx.update(|cx| settings::memory(cx).map(|memory| (memory.projects(), memory.favourites.len(), memory.names.len())));
         if left != Some((None, 0, 0)) {
             return Err(format!("After tidying up the memory keeps {left:?}").into());
         }

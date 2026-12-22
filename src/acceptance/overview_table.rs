@@ -165,13 +165,13 @@ impl Replay<'_> {
     }
 
     pub(super) fn needs(&mut self) -> Result<Option<(usize, bool)>> {
-        Ok(self.cx.update(|cx| tabs::strip(cx).and_then(|strip| strip.tabs.first().and_then(|shown| shown.needs)))?)
+        Ok(self.cx.update(|cx| tabs::strip(cx).and_then(|strip| strip.tabs.first().and_then(|shown| shown.needs))))
     }
 
     async fn strip_needs(&mut self, description: &str, wanted: Option<(usize, bool)>) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let shown = self.needs()?;
             if shown == wanted {
                 return Ok(());
@@ -192,7 +192,7 @@ impl Replay<'_> {
     async fn table_shows(&mut self, description: &str, predicate: impl Fn(&[table::Line]) -> bool) -> Result<()> {
         let start = Instant::now();
         loop {
-            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear())?;
+            self.cx.update_window(self.tab.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             let shown = self.table()?;
             if shown.sectioned && predicate(&shown.lines) {
                 return Ok(());
@@ -258,7 +258,7 @@ impl Replay<'_> {
                     let _ = collection.add(&added);
                 }
             })
-        })?;
+        });
         let watched = tangle.clone();
         self.table_shows("Tangle quiet", move |lines| lines.iter().filter_map(table::Line::row).any(|row| row.row.path == watched && row.condition() == Some(Condition::Quiet)))
             .await?;
@@ -686,23 +686,23 @@ impl Replay<'_> {
             cx.key_bindings().borrow().bindings_for_action(&tabs::ShowPinned).any(|binding| {
                 binding.keystrokes().iter().all(|stroke| stroke.modifiers().control && stroke.modifiers().platform && stroke.key() == "o")
             })
-        })?;
+        });
         let row = self.cx.update(|cx| {
             tabs::bar_rows(cx).into_iter().find_map(|item| match item {
                 gpui::MenuItem::Action { name, action, .. } if action.as_any().downcast_ref::<tabs::ShowPinned>().is_some() => Some(name.to_string()),
                 _ => None,
             })
-        })?;
+        });
         if !bound || row.is_none_or(|name| !name.starts_with("Overview")) {
             return Err("The Window menu's Overview row has no Ctrl-Cmd-O".into());
         }
-        let last = self.cx.update(|cx| crate::settings::memory(cx).and_then(|memory| memory.last_repository.clone()))?;
+        let last = self.cx.update(|cx| crate::settings::memory(cx).and_then(|memory| memory.last_repository.clone()));
         if last.is_none() {
             return Err("The last repository was forgotten while the Overview was in front".into());
         }
         let kept = self.cx.update(|cx| {
             crate::settings::memory(cx).map(|memory| memory.collections.iter().map(|collection| (collection.name.clone(), collection.top.len())).collect::<Vec<_>>())
-        })?;
+        });
         if kept.is_none_or(|kept| kept.iter().any(|(_, top)| *top > 0)) {
             return Err("Keep at top left an entry behind".into());
         }
@@ -753,7 +753,7 @@ impl Replay<'_> {
         self.action(Action::Collections(collections::Action::AddDropped(id, vec![origins, seedling.clone()])))?;
         let members = self.cx.update(|cx| {
             crate::settings::memory(cx).and_then(|memory| collections::find(&memory.collections, id).map(collections::Collection::paths)).unwrap_or_default()
-        })?;
+        });
         if members.len() != 8 || !members.contains(&seedling) {
             return Err(format!("After the drop Thicket holds {members:?}").into());
         }
