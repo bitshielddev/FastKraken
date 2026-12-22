@@ -238,6 +238,7 @@ impl Probe {
             "only web links are sent" => links,
             "a tap clicks" => tap,
             "a drag scrolls and its momentum lasts" => drag,
+            "a tap stops a list that moves and clicks once it stands still" => tap_after_flick,
             "a held finger opens the context menu" => long_press,
             "a tap in the field asks for the keyboard at once" => tap_in_field,
             "a new size and scale give a new picture" => resizing,
@@ -809,6 +810,39 @@ impl Probe {
         browser.scroll(LIST_PLACE, 9999., false).await;
         self.until(&mut browser, "the top", |seen| seen.scrolled == 0.).await?;
         Ok(format!("finger {finger}, list {end:.0} pixels; {frames} frames in {:.1} s after it lifted", lasted.as_secs_f32()))
+    }
+
+    async fn flick_and_tap(&mut self, browser: &mut Browser) {
+        let (x, y) = LIST_PLACE.center();
+        browser.touch(1, TouchPhase::Started, (x, y)).await;
+        for moved in 1..=8 {
+            browser.watch(Duration::from_millis(16)).await;
+            browser.touch(1, TouchPhase::Moved, (x, y - moved as f32 * 20.)).await;
+        }
+        browser.touch(1, TouchPhase::Ended, (x, y - 160.)).await;
+        browser.watch(Duration::from_millis(400)).await;
+        browser.touch(2, TouchPhase::Started, TARGET_PLACE.center()).await;
+        browser.watch(Duration::from_millis(60)).await;
+        browser.touch(2, TouchPhase::Ended, TARGET_PLACE.center()).await;
+    }
+
+    async fn tap_after_flick(&mut self) -> Outcome {
+        let mut browser = self.open().await?;
+        let before = self.seen();
+        self.flick_and_tap(&mut browser).await;
+        browser.watch(MOMENT).await;
+        let stopped = self.seen();
+        ensure!(stopped.scrolled > 160., "the list moved only {}", stopped.scrolled);
+        ensure!(stopped.clicks == before.clicks, "the tap that stops the list was also a click");
+        browser.watch(MOMENT).await;
+        ensure!(self.seen().scrolled == stopped.scrolled, "the tap did not stop the list");
+        browser.scroll(LIST_PLACE, -99999., false).await;
+        self.until(&mut browser, "the end of the list", |seen| seen.scrolled > 5000.).await?;
+        self.flick_and_tap(&mut browser).await;
+        self.until(&mut browser, "the tap at the end of the list", |seen| seen.clicks == before.clicks + 1).await?;
+        browser.scroll(LIST_PLACE, 99999., false).await;
+        self.until(&mut browser, "the top", |seen| seen.scrolled == 0.).await?;
+        Ok(String::new())
     }
 
     async fn long_press(&mut self) -> Outcome {

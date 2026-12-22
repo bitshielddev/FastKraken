@@ -59,6 +59,10 @@ impl Pacing {
         self.on_the_way.len() < self.room
     }
 
+    pub fn changes(&self, frame: &[u8]) -> bool {
+        self.waiting.as_ref().unwrap_or(&self.last).get(FRAME_WIDTH_AT..) != Some(&frame[FRAME_WIDTH_AT..])
+    }
+
     pub fn offer(&mut self, frame: Vec<u8>, now: Instant) -> Option<Vec<u8>> {
         if !self.forced && self.last.get(FRAME_WIDTH_AT..) == Some(&frame[FRAME_WIDTH_AT..]) {
             self.waiting = None;

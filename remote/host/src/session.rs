@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fk_remote_protocol::{ClientMessage, FrameHeader, HostMessage, PROTOCOL, pack_frame};
+use fk_remote_protocol::{ClientMessage, FrameHeader, HostMessage, PROTOCOL, TouchPhase, pack_frame};
 use gpui::{Bounds, ClipboardItem, CursorStyle, Scene, point, px, size};
 
 use crate::encode::{encode_frame, sizes};
@@ -57,6 +57,7 @@ pub struct Session {
     text_input_may_have_changed: Cell<bool>,
     asked_at: Cell<Option<Instant>>,
     drawn_at: Cell<Option<Instant>>,
+    still: Cell<bool>,
 }
 
 pub fn cursor_name(style: CursorStyle) -> &'static str {
@@ -218,6 +219,12 @@ impl Session {
             }
             _ => {}
         }
+        if self.still.get() && matches!(message, ClientMessage::Touch { phase: TouchPhase::Started, .. }) {
+            let events = self.held.borrow_mut().stop_momentum();
+            for event in events {
+                window.input(event);
+            }
+        }
         let event = self.held.borrow_mut().translate(message);
         let result = event.and_then(|event| window.input(event));
         if let Some(text) = typed
@@ -242,6 +249,7 @@ impl Session {
         }
         self.asked_at.set(Some(now));
         let Some(window) = self.window() else { return };
+        self.still.set(true);
         window.request_frame(force);
         if let Some(link) = &mut *self.link.borrow_mut() {
             link.pacing.settle();
@@ -302,6 +310,9 @@ impl Session {
         }
         let now = Instant::now();
         self.drawn_at.set(Some(now));
+        if link.pacing.changes(&encoded.bytes) {
+            self.still.set(false);
+        }
         if let Some(frame) = link.pacing.offer(encoded.bytes, now) {
             link.draw(&frame);
         }

@@ -157,6 +157,11 @@ impl Held {
         Some(touch_event(touch, phase, position))
     }
 
+    pub fn stop_momentum(&mut self) -> [PlatformInput; 2] {
+        self.next_touch += 1;
+        [TouchPhase::Started, TouchPhase::Cancelled].map(|phase| touch_event(TouchId(self.next_touch), phase, OUTSIDE))
+    }
+
     pub fn release(&mut self) -> Vec<PlatformInput> {
         let mut events: Vec<_> = self
             .touches
