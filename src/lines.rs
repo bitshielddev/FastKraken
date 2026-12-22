@@ -7,7 +7,7 @@ use crate::{
     theme::*,
     view::{self, Desk, DiscardAsk, Selection, Ui},
 };
-use gpui::{Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Window, div, prelude::*, rgb};
+use gpui::{Context, Div, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent, Stateful, Window, div, prelude::*, rgb};
 use crate::theme::px;
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
@@ -328,7 +328,8 @@ pub(crate) fn bar<T: Desk>(ui: &Ui, cx: &Context<T>) -> Option<Div> {
     )
 }
 
-pub(crate) fn gutter<T: Desk>(ui: &Ui, row: usize, cells: Div, cx: &Context<T>) -> Div {
+pub(crate) fn gutter<T: Desk>(ui: &Ui, row: usize, id: impl Into<ElementId>, cells: Div, cx: &Context<T>) -> Stateful<Div> {
+    let cells = cells.id(id);
     if side(ui).is_none() || !changed(&ui.diff, row) {
         return cells;
     }
