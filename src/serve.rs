@@ -36,8 +36,8 @@ fn options(args: &[OsString], variable: impl Fn(&str) -> Option<OsString>) -> Re
     if !alone {
         return Err(USAGE.to_owned());
     }
-    if !variable(storage::STATE_DIR).is_some_and(|folder| PathBuf::from(folder).is_absolute()) {
-        return Err(format!("Set {} to the full path of the folder that holds the settings for {FLAG}.", storage::STATE_DIR));
+    if variable(storage::STATE_DIR).is_some_and(|folder| !PathBuf::from(folder).is_absolute()) {
+        return Err(format!("{} must be an absolute path.", storage::STATE_DIR));
     }
     let Some(client) = variable(CLIENT).filter(|folder| !folder.is_empty()) else {
         return Err(format!("Set {CLIENT} to the folder that holds the web page for {FLAG}."));
@@ -112,10 +112,15 @@ mod tests {
     }
 
     #[test]
-    fn serving_needs_its_own_state_folder_and_the_page() {
-        for state in [&[(CLIENT, "/tmp/page")][..], &[(storage::STATE_DIR, "state"), (CLIENT, "/tmp/page")]] {
-            assert!(read(&[FLAG], state).err().unwrap().contains(storage::STATE_DIR));
+    fn serving_shares_the_state_folder_unless_a_full_path_names_another() {
+        assert!(read(&[FLAG], &READY[1..]).unwrap().is_some());
+        for wrong in ["state", ""] {
+            assert!(read(&[FLAG], &[(storage::STATE_DIR, wrong), READY[1]]).err().unwrap().contains(storage::STATE_DIR));
         }
+    }
+
+    #[test]
+    fn serving_needs_the_page_and_a_port() {
         for page in [&READY[..1], &[READY[0], (CLIENT, "")]] {
             assert!(read(&[FLAG], page).err().unwrap().contains(CLIENT));
         }
