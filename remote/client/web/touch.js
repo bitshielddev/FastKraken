@@ -3,6 +3,7 @@ import { capture, place } from "./input.js";
 const HOLD_TIME = 500;
 const HOLD_DISTANCE = 8;
 const TAP_ANSWER_TIME = 700;
+const REOPEN_DELAY = 250;
 const KEYBOARD_HEIGHT = 80;
 const FILLER = " ".repeat(32);
 const FILLER_LEAST = 8;
@@ -109,6 +110,7 @@ function createTyping(page) {
   let composing = false;
   let enterSent = false;
   let tap = null;
+  let reopening = 0;
 
   function fill() {
     known = FILLER;
@@ -143,6 +145,7 @@ function createTyping(page) {
   }
 
   function open() {
+    clearTimeout(reopening);
     area.setAttribute("inputmode", "text");
     follow();
     fill();
@@ -151,10 +154,15 @@ function createTyping(page) {
   }
 
   function close() {
+    clearTimeout(reopening);
     area.setAttribute("inputmode", "none");
     if (document.activeElement !== area) return;
     area.blur();
     stage.focus({ preventScroll: true });
+  }
+
+  function reopen() {
+    if (page.touch && active && page.cursor === "text" && !onScreen()) open();
   }
 
   function textInput({ active: wanted, x, y, width, height }) {
@@ -230,6 +238,8 @@ function createTyping(page) {
     },
     tapped(place) {
       tap = { time: performance.now(), place };
+      clearTimeout(reopening);
+      reopening = setTimeout(reopen, REOPEN_DELAY);
     },
     toggle() {
       if (armed() && document.activeElement === area && onScreen()) close();
