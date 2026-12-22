@@ -347,7 +347,7 @@ def repository(app, folder):
     git = [app / "Contents/Helpers/git/bin/git", "-C", folder, "-c", "user.name=Probe", "-c", "user.email=nobody@example.invalid"]
     folder.mkdir()
     env = {"HOME": str(folder.parent), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    for args in (["init", "-qb", "main"], ["commit", "-qm", "First step", "--allow-empty"]):
+    for args in (["init", "-qb", "main", "--template="], ["commit", "-qm", "First step", "--allow-empty"]):
         subprocess.run(git + args, env=env, check=True)
     return list(os.fsencode(folder))
 
