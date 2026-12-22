@@ -1,5 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
     io,
@@ -129,6 +130,21 @@ where
     Ok(items
         .into_iter()
         .filter_map(|item| T::deserialize(item).ok())
+        .collect())
+}
+
+pub(crate) fn lenient_map<'de, D, T>(deserializer: D) -> std::result::Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(items) = value else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|(key, item)| Some((key, T::deserialize(item).ok()?)))
         .collect())
 }
 

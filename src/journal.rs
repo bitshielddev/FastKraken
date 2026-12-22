@@ -514,6 +514,10 @@ fn side() -> &'static str {
     if crate::settings::serving() { BROWSER } else { "" }
 }
 
+pub(crate) fn owns(space: &str) -> bool {
+    space.starts_with(BROWSER) == crate::settings::serving()
+}
+
 pub(crate) fn space(repo: &Repository) -> String {
     format!("{}{}", side(), space_of(repo.git_dir(), repo.common_dir()))
 }
@@ -2128,6 +2132,8 @@ pub(crate) mod tests {
         let view = crate::settings::RepoView { journal: Some(Stored::default()), ..Default::default() };
         assert_eq!(stored_for(&view, &while_serving(|| space(&f.repo))), None);
         assert_eq!(stored_for(&view, &space(&f.repo)), Some(Stored::default()));
+        assert!(owns("main") && owns("worktrees/ridge-tree") && !owns("browser/main"));
+        assert!(while_serving(|| owns("browser/main") && !owns("main") && !owns("other/0")));
     }
 
     #[test]
