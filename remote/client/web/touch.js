@@ -7,6 +7,7 @@ const DOUBLE_TAP_DISTANCE = 24;
 const TAP_ANSWER_TIME = 700;
 const REOPEN_DELAY = 250;
 const KEYBOARD_HEIGHT = 80;
+const CARET_MARGIN = 12;
 const FILLER = " ".repeat(32);
 const FILLER_LEAST = 8;
 const TYPED_MOST = 400;
@@ -174,11 +175,16 @@ function createTyping(page) {
   function follow() {
     if (!caret) return;
     const { fit, cssWidth, cssHeight } = page.view;
-    const { x, y, height: tall } = caret;
-    const height = Math.max(1, tall / fit);
-    area.style.left = `${Math.min(Math.max(x / fit, 0), cssWidth - 1)}px`;
-    area.style.top = `${Math.min(Math.max(y / fit, 0), Math.max(0, cssHeight - height))}px`;
-    area.style.height = `${height}px`;
+    const top = Math.min(Math.max(caret.y / fit - CARET_MARGIN, 0), cssHeight - 1);
+    const bottom = Math.min((caret.y + caret.height) / fit + CARET_MARGIN, cssHeight);
+    area.style.left = `${Math.min(Math.max(caret.x / fit, 0), cssWidth - 1)}px`;
+    area.style.top = `${top}px`;
+    area.style.height = `${Math.max(1, bottom - top)}px`;
+    reveal();
+  }
+
+  function reveal() {
+    if (document.activeElement === area && onScreen()) area.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function open() {
@@ -271,6 +277,7 @@ function createTyping(page) {
   });
   area.addEventListener("input", edited);
   document.addEventListener("selectionchange", followCaret);
+  window.visualViewport?.addEventListener("resize", reveal);
   area.addEventListener("compositionstart", () => {
     composing = true;
   });
