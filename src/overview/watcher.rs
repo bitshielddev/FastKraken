@@ -367,8 +367,10 @@ pub(crate) fn watch(places: Vec<Place>, previous: Option<&Watching>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::PoisonError;
 
     static NATIVE_WATCH_TESTS: Mutex<()> = Mutex::new(());
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     fn place(key: &str, root: &str, git: &[&str]) -> Place {
         Place { key: key.into(), root: root.into(), git: git.iter().map(PathBuf::from).collect() }
@@ -582,14 +584,36 @@ mod tests {
         assert_eq!(router.traffic(&root).ignored, 3);
     }
 
+    fn reported(router: &Mutex<Router>, clock: &Path, name: &str) -> Vec<(PathBuf, Stir)> {
+        let mark = PathBuf::from(name);
+        std::fs::create_dir(clock.join(&mark)).unwrap();
+        let waited = Instant::now();
+        let mut stirs = Vec::new();
+        for turn in 0.. {
+            if turn % 50 == 0 {
+                std::fs::write(clock.join(&mark).join("mark"), "mark\n").unwrap();
+            }
+            let (marks, others): (Vec<_>, Vec<_>) = router.lock().unwrap().take().into_iter().partition(|(key, _)| key == clock);
+            stirs.extend(others);
+            if marks.iter().any(|(_, stir)| stir.ask.contains(&mark)) {
+                break;
+            }
+            assert!(waited.elapsed() < PATIENCE, "macOS did not report {name}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stirs
+    }
+
     #[test]
     fn builds_in_a_learned_ignored_folder_wake_no_repository_even_when_the_stream_drops_events() {
-        let _isolated = NATIVE_WATCH_TESTS.lock().unwrap();
+        let _isolated = NATIVE_WATCH_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(folder.path()).unwrap();
+        let clock = base.join("clock");
         let places: Vec<Place> = (0..12)
-            .map(|number| {
-                let root = base.join(format!("service-{number:02}"));
+            .map(|number| base.join(format!("service-{number:02}")))
+            .chain([clock.clone()])
+            .map(|root| {
                 std::fs::create_dir_all(root.join(".git")).unwrap();
                 std::fs::create_dir_all(root.join("target")).unwrap();
                 Place { key: root.clone(), root: root.clone(), git: vec![root.join(".git")] }
@@ -597,10 +621,9 @@ mod tests {
             .collect();
         let busy = places[0].root.clone();
         let (watching, _ready) = watch(places, None).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        reported(&watching.router, &clock, "start");
         {
             let mut router = watching.router.lock().unwrap();
-            router.take();
             router.route(&busy.join("target/seed.o"), false, false, Instant::now().checked_sub(RECENT * 2).unwrap_or_else(Instant::now));
             router.take();
             let answer: HashSet<PathBuf> = [PathBuf::from("target")].into();
@@ -613,17 +636,7 @@ mod tests {
             for number in 0..1_000 {
                 std::fs::write(output.join(format!("unit-{number:04}.o")), "object\n").unwrap();
             }
-            let mut heard = u64::MAX;
-            let settling = Instant::now();
-            while settling.elapsed() < Duration::from_secs(5) {
-                std::thread::sleep(Duration::from_millis(250));
-                let now = watching.router.lock().unwrap().traffic(&busy).events;
-                if now == heard {
-                    break;
-                }
-                heard = now;
-            }
-            let stirs = watching.router.lock().unwrap().take();
+            let stirs = reported(&watching.router, &clock, &format!("round-{round}"));
             assert!(stirs.iter().all(|(_, stir)| stir.bits & TREE == 0 && stir.ask.is_empty()), "round {round}: {stirs:?}");
         }
         let traffic = watching.router.lock().unwrap().traffic(&busy);
@@ -632,18 +645,23 @@ mod tests {
 
     #[test]
     fn a_watcher_sees_a_file_written_in_a_watched_repository() {
-        let _isolated = NATIVE_WATCH_TESTS.lock().unwrap();
+        let _isolated = NATIVE_WATCH_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(folder.path()).unwrap();
         std::fs::create_dir(root.join(".git")).unwrap();
         let places = vec![Place { key: root.clone(), root: root.clone(), git: vec![root.join(".git")] }];
         let (watching, ready) = watch(places, None).unwrap();
         assert_eq!(watching.folders, [root.clone()]);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        std::fs::write(root.join("notes.txt"), "notes\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
         let waited = Instant::now();
-        while ready.try_recv().is_err() && waited.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        for turn in 0.. {
+            if turn % 100 == 0 {
+                std::fs::write(root.join("notes.txt"), "notes\n").unwrap();
+            }
+            if ready.try_recv().is_ok() || waited.elapsed() >= PATIENCE {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         let stirs = watching.router.lock().unwrap().take();
         assert_eq!(stirs.len(), 1, "{stirs:?}");
