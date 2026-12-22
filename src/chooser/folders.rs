@@ -63,11 +63,8 @@ impl Grounds {
                 Some((folder.join(first), first.as_os_str().to_owned()))
             })
         };
-        if let Some((volume, _)) = below(&self.volumes) {
-            return Some(volume);
-        }
-        let (place, name) = below(self.home.as_ref()?)?;
-        PRIVATE.iter().any(|private| name.eq_ignore_ascii_case(private)).then_some(place)
+        let private = self.home.as_deref().and_then(below).filter(|(_, name)| PRIVATE.iter().any(|private| name.eq_ignore_ascii_case(private)));
+        private.or_else(|| below(&self.volumes)).map(|(place, _)| place)
     }
 
     fn may_look(&self, from: &Path, into: &Path) -> bool {
@@ -131,32 +128,32 @@ fn read(folder: &Path, files: bool, grounds: &Grounds) -> io::Result<Listing> {
 }
 
 fn behind(link: &Path, from: &Path, grounds: &Grounds) -> Option<(bool, PathBuf)> {
-    let mut path = link.to_owned();
-    for _ in 0..LINKS {
-        if !grounds.may_look(from, &path) {
-            return Some((true, path));
+    let mut path = from.to_owned();
+    let mut ahead = vec![link.file_name()?.to_owned()];
+    let mut links = 0;
+    while let Some(part) = ahead.pop() {
+        if part == ".." {
+            path.pop();
+            continue;
         }
-        let Ok(next) = fs::read_link(&path) else { break };
-        path = plain(&path.parent().unwrap_or(from).join(next));
+        let next = path.join(&part);
+        if !grounds.may_look(from, &next) {
+            return Some((true, next));
+        }
+        match fs::read_link(&next) {
+            Ok(target) if links < LINKS => {
+                links += 1;
+                ahead.extend(target.components().rev().filter(|part| *part != Component::CurDir).map(|part| part.as_os_str().to_owned()));
+            }
+            Ok(_) => return None,
+            Err(_) => path = next,
+        }
     }
     match fs::metadata(link) {
         Ok(target) => Some((target.is_dir(), path)),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Some((true, path)),
         Err(_) => None,
     }
-}
-
-fn plain(path: &Path) -> PathBuf {
-    let mut plain = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                plain.pop();
-            }
-            part => plain.push(part),
-        }
-    }
-    plain
 }
 
 fn package(name: &OsStr) -> bool {
@@ -175,7 +172,49 @@ fn marked_hidden(_: &fs::Metadata) -> bool {
 
 fn entry_of(name: OsString, kind: Kind, hidden: bool) -> Entry {
     let shown = name.to_string_lossy().into_owned();
-    Entry { folded: shown.to_lowercase(), hidden: hidden || shown.starts_with('.'), name, shown, kind }
+    Entry { folded: folded(&shown), hidden: hidden || shown.starts_with('.'), name, shown, kind }
+}
+
+fn folded(text: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(plain) = (!text.is_ascii()).then(|| without_accents(text)).flatten() {
+        return plain;
+    }
+    text.to_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn without_accents(text: &str) -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    const UTF8: u32 = 0x0800_0100;
+    const CASE_AND_ACCENTS: usize = 1 | 128;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateMutable(allocator: *const c_void, most: isize) -> *mut c_void;
+        fn CFStringAppendCString(string: *mut c_void, text: *const c_char, encoding: u32);
+        fn CFStringFold(string: *mut c_void, options: usize, locale: *const c_void);
+        fn CFStringGetLength(string: *const c_void) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(string: *const c_void, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFRelease(string: *const c_void);
+    }
+
+    let text = std::ffi::CString::new(text).ok()?;
+    unsafe {
+        let string = CFStringCreateMutable(std::ptr::null(), 0);
+        if string.is_null() {
+            return None;
+        }
+        CFStringAppendCString(string, text.as_ptr(), UTF8);
+        CFStringFold(string, CASE_AND_ACCENTS, std::ptr::null());
+        let size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), UTF8) + 1;
+        let mut bytes = vec![0u8; size.max(1) as usize];
+        let written = CFStringGetCString(string, bytes.as_mut_ptr().cast(), size, UTF8) != 0;
+        CFRelease(string);
+        CStr::from_bytes_until_nul(&bytes).ok().filter(|_| written)?.to_str().ok().map(str::to_owned)
+    }
 }
 
 pub(crate) fn order(mut a: &str, mut b: &str) -> Ordering {
@@ -200,14 +239,14 @@ pub(crate) fn order(mut a: &str, mut b: &str) -> Ordering {
 }
 
 pub(crate) fn matching(entries: &[Entry], filter: &str, hidden: bool) -> Vec<usize> {
-    let filter = filter.trim().to_lowercase();
+    let filter = folded(filter.trim());
     let hidden = hidden || filter.starts_with('.');
     let fits = |entry: &Entry| (hidden || !entry.hidden) && entry.folded.contains(&filter);
     entries.iter().enumerate().filter(|(_, entry)| fits(entry)).map(|(index, _)| index).collect()
 }
 
 pub(crate) fn best(entries: &[Entry], shown: &[usize], filter: &str) -> Option<usize> {
-    let filter = filter.trim().to_lowercase();
+    let filter = folded(filter.trim());
     if filter.is_empty() {
         return None;
     }
@@ -308,7 +347,7 @@ pub(crate) fn volumes(grounds: &Grounds) -> Vec<PathBuf> {
         .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b".") && entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .collect();
-    found.sort_by(|a, b| order(&a.to_string_lossy().to_lowercase(), &b.to_string_lossy().to_lowercase()));
+    found.sort_by(|a, b| order(&folded(&a.to_string_lossy()), &folded(&b.to_string_lossy())));
     found
 }
 
@@ -413,6 +452,21 @@ mod tests {
         assert_eq!(names, ["9", "10", "alpha", "app", "app1", "App2", "app02", "app2b", "app10", "Beta", "zoo"]);
         assert_eq!(order("a99999999999999999999999", "a100000000000000000000000"), Ordering::Less);
         assert_eq!(order("é1", "é1"), Ordering::Equal);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accents_count_neither_for_the_filter_nor_for_the_order() {
+        let entries: Vec<Entry> =
+            ["Zebra", "e\u{301}clair", "Caf\u{e9} menu", "Cafe\u{301} list", "\u{e9}tude", "cafe", "日本"].map(|name| entry_of(name.into(), Kind::Folder, false)).into();
+        for filter in ["café", "cafe\u{301}", "CAFÉ", "cafe"] {
+            assert_eq!(matching(&entries, filter, false), [2, 3, 5], "{filter}");
+        }
+        assert_eq!(matching(&entries, "日", false), [6]);
+        let mut sorted = entries;
+        sorted.sort_by(|a, b| order(&a.folded, &b.folded));
+        let names: Vec<&str> = sorted.iter().map(|entry| entry.shown.as_str()).collect();
+        assert_eq!(names, ["cafe", "Cafe\u{301} list", "Caf\u{e9} menu", "e\u{301}clair", "\u{e9}tude", "Zebra", "日本"]);
     }
 
     #[test]
@@ -587,6 +641,37 @@ mod tests {
         assert_eq!(listed(&grounds.volumes.join("Disk"), false, &grounds)[1], ("inside".to_owned(), Kind::Repository));
         assert_eq!(listed(&home.join("Desktop"), false, &grounds)[1], ("inside".to_owned(), Kind::Repository));
         assert_eq!(listed(&home.join("Library"), false, &grounds)[1], ("inside".to_owned(), Kind::Folder));
+    }
+
+    #[test]
+    fn a_link_through_another_link_does_not_lead_into_a_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let grounds = grounds(&dir);
+        let home = grounds.home.clone().unwrap();
+        make(&home, &["Library/Cloud/Box/notes/.git", "app/src/.git", "work"]);
+        symlink("Library/Cloud/Box", home.join("Box")).unwrap();
+        symlink(home.join("Box/notes"), home.join("notes")).unwrap();
+        symlink("Box/notes", home.join("near")).unwrap();
+        symlink(home.join("app"), home.join("work/app")).unwrap();
+        symlink("work/app/src/../src", home.join("source")).unwrap();
+        fs::set_permissions(home.join("Library"), fs::Permissions::from_mode(0o000)).unwrap();
+        let closed = listed(&home, false, &grounds);
+        fs::set_permissions(home.join("Library"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(listed(&home, false, &grounds), closed);
+        for (name, kind) in [("Box", Kind::Folder), ("near", Kind::Folder), ("notes", Kind::Folder), ("source", Kind::Repository)] {
+            assert!(closed.contains(&(name.to_owned(), kind)), "{name} in {closed:?}");
+        }
+    }
+
+    #[test]
+    fn a_home_on_another_volume_keeps_its_private_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = dir.path().join("Volumes");
+        let home = volumes.join("Disk/home");
+        make(&home, &["Documents/.git", "app/.git"]);
+        let grounds = Grounds { home: Some(home.clone()), volumes };
+        assert_eq!(listed(&home, false, &grounds), [("app".to_owned(), Kind::Repository), ("Documents".to_owned(), Kind::Folder)]);
+        assert_eq!(listed(&home.join("Documents/.."), false, &grounds).len(), 2);
     }
 
     #[test]
