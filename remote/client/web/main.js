@@ -297,6 +297,7 @@ async function connect() {
   const query = await prove("/ws");
   if (connecting !== turn) return;
   connecting = null;
+  if (document.hidden) return;
   if (query) {
     open(query);
   } else if (query === null) {
