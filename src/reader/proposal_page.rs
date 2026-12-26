@@ -399,7 +399,8 @@ pub(super) fn render<T: Desk>(app: &T, open: &Open, proposal: &Proposal, window:
     if proposal.locked() {
         return shell.child(div().id("reader-waiting").flex_1().min_h_0().px(px(28.)).overflow_y_scroll().child(waiting(proposal))).child(foot(proposal, limits, cx));
     }
+    proposal.roll.follow(window);
     let listed = proposal.material.as_ref().map(|material| list(proposal, material, cx));
     let head = head(proposal, limits, cx);
-    shell.child(proposal.roll.page(["reader-proposal", "reader-proposal-scrollbar"], head, listed, window, cx)).child(foot(proposal, limits, cx))
+    shell.child(proposal.roll.page(["reader-proposal", "reader-proposal-scrollbar"], head, listed, cx)).child(foot(proposal, limits, cx))
 }

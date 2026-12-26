@@ -109,7 +109,7 @@ impl<const N: usize> Roll<N> {
         div().flex_shrink_0().mt(above).mb(-above)
     }
 
-    fn follow(&self, window: &Window) {
+    pub(crate) fn follow(&self, window: &Window) {
         let at = self.stop_focused(window);
         let moved = self.followed.replace(at) != at;
         if self.pressed.take() || !moved {
@@ -138,8 +138,7 @@ impl<const N: usize> Roll<N> {
         lane(div().flex().flex_col().child(space(seen.start)).children(seen.clone().map(draw)).child(space(count - seen.end)))
     }
 
-    pub(crate) fn page<T: Desk>(&self, names: [&'static str; 2], head: [Div; HEAD], listed: Option<Div>, window: &Window, cx: &mut Context<T>) -> Div {
-        self.follow(window);
+    pub(crate) fn page<T: Desk>(&self, names: [&'static str; 2], head: [Div; HEAD], listed: Option<Div>, cx: &mut Context<T>) -> Div {
         let desk = cx.entity().downgrade();
         let unmeasured = listed.is_some() && self.scroll.bounds_for_item(HEAD).is_none();
         let measured = if unmeasured {

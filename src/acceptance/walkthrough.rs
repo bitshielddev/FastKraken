@@ -516,6 +516,10 @@ impl Replay<'_> {
         self.read_closed().await
     }
 
+    fn focused_row(&mut self) -> Result<Option<usize>> {
+        Ok(self.tab.update(self.cx, |tab, window, _| tab.ui.reader.preview()?.focused(window).map(|(row, _)| row))?)
+    }
+
     async fn a_long_list(&mut self, atlas: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {
         let files: Vec<Edit> = (1..=LIMITS.files).map(|sheet| Edit::write(format!("sheets/{sheet}.txt"), format!("Sheet {sheet}\n"))).collect();
         let sheets = atlas.commit(83, &[&atlas.guide], &files, "Add every sheet")?;
@@ -547,6 +551,19 @@ impl Replay<'_> {
         self.until("the page after Escape from a row", |tab| tab.ui.reader.open() && !tab.ui.reader.proposing()).await?;
         self.ask(Step::Open)?;
         self.previewed("the preview of many files again").await?;
+        self.key("home")?;
+        self.previewed("the top of many files again").await?;
+        let mut reached = None;
+        for _ in 0..160 {
+            self.key("shift-tab")?;
+            reached = self.focused_row()?;
+            if reached.is_some() {
+                break;
+            }
+        }
+        let row = reached.ok_or("Shift-Tab never reaches a row from below")?;
+        self.key("tab")?;
+        same("The row after the one reached from below", &self.focused_row()?, &Some(row + 1))?;
         self.key("end")?;
         self.previewed("the end of many files again").await?;
         let (end, _) = self.tab.read_with(self.cx, |tab, _| sight(tab))?.ok_or("No rows are listed")?;

@@ -404,7 +404,8 @@ pub(super) fn render<T: Desk>(app: &T, page: &Proposal, window: &Window, cx: &mu
     if page.locked() {
         return shell.child(div().id("split-waiting").flex_1().min_h_0().px(px(28.)).overflow_y_scroll().child(waiting(page))).child(foot(ui, page, limits, cx));
     }
+    page.roll.follow(window);
     let listed = page.stuck.is_none().then(|| list(page, cx));
     let head = head(page, ui.split.open(), cx);
-    shell.child(page.roll.page(["split-proposal", "split-proposal-scrollbar"], head, listed, window, cx)).child(foot(ui, page, limits, cx))
+    shell.child(page.roll.page(["split-proposal", "split-proposal-scrollbar"], head, listed, cx)).child(foot(ui, page, limits, cx))
 }
