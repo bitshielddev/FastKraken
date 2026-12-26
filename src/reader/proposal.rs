@@ -790,7 +790,7 @@ pub(crate) fn account_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(proposal) = reader.open.as_ref().and_then(|open| open.proposal.as_deref()) else { return };
     if let Some(flight) = proposal.flight() {
         let pays = |now: &Account| proposal.account.as_ref().is_some_and(|approved| approved.pays_like(now));
-        if flight.stage() == Stage::Landed || payer.as_ref().is_ok_and(pays) {
+        if matches!(flight.stage(), Stage::Checking | Stage::Landed) || payer.as_ref().is_ok_and(pays) {
             return;
         }
         abandon(tab, "The connection it was using was changed or disconnected, so the walkthrough was cancelled.");

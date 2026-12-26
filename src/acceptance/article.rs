@@ -4,10 +4,13 @@ use super::{
 };
 use crate::{
     diff_select,
-    reader::{Action as Read, At, Format, LIMITS, Means, Mode, Origin, Rehearsal, Request, Scope, Sending, Side, Step, To, View, atlas::{Atlas, Edit, FEATURE, Remote}},
+    reader::{Action as Read, At, Format, LIMITS, Means, Mode, Origin, Rehearsal, Request, Scope, Sending, Side, Stage, Step, To, View, atlas::{Atlas, Edit, FEATURE, Remote}},
 };
 use gpui::{Pixels, Point};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const LEFT_OUT: &str = "Estuary pilots never read this";
 
@@ -200,6 +203,7 @@ impl Replay<'_> {
         self.sources_by_keyboard(&atlas).await?;
         self.told_again_behind_the_exact_text(&courier).await?;
         self.claims_at_the_side(&courier).await?;
+        self.a_whole_answer_is_kept(&courier).await?;
         courier.answer(crate::reader::atlas_article);
 
         self.written_as(Format::Markdown, "the plain walkthrough").await?;
@@ -214,6 +218,36 @@ impl Replay<'_> {
         self.read_nothing_hostile(&atlas, &courier).await?;
         self.the_walkthrough_is_gone(&atlas).await?;
         self.cx.update(|cx| settings::Settings::update(cx, |held| held.walkthrough = chosen));
+        Ok(())
+    }
+
+    async fn a_whole_answer_is_kept(&mut self, courier: &Arc<Rehearsal>) -> Result<()> {
+        for account in [None, Some(Rehearsal::pretend(Means::Key))] {
+            let released = Arc::new(AtomicBool::new(false));
+            let waits = released.clone();
+            courier.answer(move |request| {
+                let until = Instant::now() + Duration::from_secs(10);
+                while !waits.load(Ordering::Acquire) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                short(request)
+            });
+            self.ask(Step::Open)?;
+            self.previewed("the preview before the connection changes").await?;
+            let count = courier.sent().len();
+            self.ask(Step::Generate)?;
+            self.until("the whole answer being checked", |tab| tab.ui.reader.preview().and_then(|preview| preview.stage()) == Some(Stage::Checking)).await?;
+            courier.switch(account);
+            self.tab.update(self.cx, |tab, _, cx| crate::reader::account_changed(tab, cx))?;
+            same("A whole answer once its connection changed", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.sending())?, &Some(Sending::Going))?;
+            released.store(true, Ordering::Release);
+            self.until("the walkthrough that was paid for", |tab| tab.ui.reader.telling() && !tab.ui.reader.proposing()).await?;
+            self.landed("the walkthrough that was paid for").await?;
+            self.says("A shorter story")?;
+            same("The requests for one walkthrough", &courier.sent().len(), &(count + 1))?;
+            courier.switch(Some(Rehearsal::pretend(Means::Plan)));
+            self.tab.update(self.cx, |tab, _, cx| crate::reader::account_changed(tab, cx))?;
+        }
         Ok(())
     }
 
