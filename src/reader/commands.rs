@@ -54,6 +54,8 @@ fn readable(ui: &Ui, scope: &Result<Scope, Problem>) -> Availability {
     Availability::unless(scope.as_ref().err().map(Problem::text).or_else(|| refusal(ui)))
 }
 
+pub(super) const CREATE_WALKTHROUGH: &str = "Create AI walkthrough…";
+pub(super) const CURRENT: &str = "Read current branch";
 const KEYED: &str = "Reader && !CommitField";
 
 fn open(ui: &Ui, target: &Target) -> bool {
@@ -125,9 +127,27 @@ fn slide_offered(ui: &Ui, target: &Target, _: &gpui::App) -> Availability {
 
 pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
+        "reader.compare",
+        Group::Reader,
+        |_, _| "Compare branches in Reader…".into(),
+        |ui, target, _| {
+            if !crate::commands::on_repo(ui, target) || super::showing(ui) {
+                return Availability::Hidden;
+            }
+            let any = ui.refs.items.iter().any(|item| item.kind == crate::refs::Kind::Branch && item.oid.is_some());
+            Availability::unless(refusal(ui).or_else(|| (!any).then(|| "A local branch with commits is needed".to_owned())))
+        },
+        |ui, _| {
+            let branch = branch_of(ui, &Target::Repo).filter(|name| listed(ui, name)).map(OsStr::to_owned);
+            Some(view::Action::Reader(Action::Compare(branch)))
+        },
+    )
+    .words(&["compare branches", "branch comparison", "review branch", "compare with", "compare in reading mode", "compare in reading view"])
+    .icon("branch"),
+    Command::new(
         "branch.read",
         Group::Sync,
-        |_, _| LOCALLY.into(),
+        |_, target| if *target == Target::Repo { CURRENT } else { LOCALLY }.into(),
         |ui, target, _| match branch_of(ui, target) {
             Some(branch) if listed(ui, branch) => Availability::unless(refusal(ui)),
             _ => Availability::Hidden,
@@ -137,7 +157,10 @@ pub(crate) const COMMANDS: &[Command] = &[
             Some(view::Action::Reader(Action::Open(Scope::Branch { branch, base: Base::Suggested })))
         },
     )
-    .words(&["reader", "read changes", "read branch", "review changes", "unpushed commits", "walkthrough", "explain"])
+    .words(&[
+        "reader", "reading mode", "reading view", "read changes locally", "read branch", "review changes",
+        "unpushed commits", "walkthrough", "create ai walkthrough", "explain",
+    ])
     .icon("book"),
     Command::new(
         "commit.read",
@@ -152,7 +175,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             _ => None,
         },
     )
-    .words(&["reader", "read changes", "read message", "review commit", "walkthrough", "explain"])
+    .words(&["reader", "reading mode", "reading view", "read changes", "read message", "review commit", "walkthrough", "create ai walkthrough", "explain"])
     .icon("book"),
     Command::new(
         "commits.read",
@@ -164,7 +187,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
         |ui, target| Some(view::Action::Reader(Action::Open(picks(ui, target)?.0.ok()?))),
     )
-    .words(&["reader", "read changes", "review commits", "walkthrough", "explain"])
+    .words(&["reader", "reading mode", "reading view", "read changes", "review commits", "walkthrough", "create ai walkthrough", "explain"])
     .icon("book"),
     Command::new(
         "reader.chapters",
@@ -389,11 +412,11 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command::new(
         "reader.walkthrough",
         Group::Reader,
-        |ui, _| if ui.reader.writing() { "See the walkthrough being written" } else { "Create walkthrough…" }.into(),
+        |ui, _| if ui.reader.writing() { "See the walkthrough being written" } else { CREATE_WALKTHROUGH }.into(),
         walkthrough_offered,
         |_, _| Some(view::Action::Reader(Action::Propose(Step::Open))),
     )
-    .words(&["reader", "article", "explain changes", "summary", "openai", "chatgpt", "ai"])
+    .words(&["reader", "article", "explain changes", "summary", "openai", "chatgpt", "ai", "ai walkthrough", "create walkthrough"])
     .icon("pencil"),
     Command::new(
         "reader.cancel-walkthrough",

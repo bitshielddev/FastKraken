@@ -1,5 +1,6 @@
 use super::{
     Action, Choice, Empty, Problem, Remedy, Resolved, Scope, View, bases,
+    commands::CREATE_WALKTHROUGH,
     look::{LARGEST, SMALLEST},
     proposal::{self, Step},
     proposal_page, sheet,
@@ -217,7 +218,7 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         .child(
             div()
                 .id("reader-repository")
-                .flex_shrink_0()
+                .min_w_0()
                 .max_w(relative(0.25))
                 .flex()
                 .child(kit::fit(repo.clone()).size(12.5).color(palette().text_2).clipped(&clipped))
@@ -263,12 +264,20 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
             )
         })
         .children(walkthrough_offer(ui).map(|offer| {
-            let tip = offer.err().unwrap_or("Have these changes explained in an article. You see what would be sent first");
-            let create = if ui.reader.writing() {
-                kit::btn("reader-walkthrough", "Writing walkthrough…").icon("pencil").selected(true).tip("See how far it is, or cancel it")
-            } else {
-                kit::btn("reader-walkthrough", "Create walkthrough…").icon("pencil").enabled(offer.is_ok()).tip(tip).bare(!roomy)
+            let writing = ui.reader.writing();
+            let label = match (writing, roomy) {
+                (false, true) => CREATE_WALKTHROUGH,
+                (false, false) => "AI walkthrough…",
+                (true, true) => "Writing AI walkthrough…",
+                (true, false) => "Writing…",
             };
+            let tip = if writing {
+                "Check progress or cancel the AI walkthrough"
+            } else {
+                offer.err().unwrap_or("Review the messages and changes before sending them to an AI model")
+            };
+            let create = kit::btn("reader-walkthrough", label).selected(writing).enabled(offer.is_ok()).tip(tip);
+            let create = if roomy { create.icon("pencil") } else { create };
             view::held(create.on(reader(Action::Propose(Step::Open)), cx))
         }))
         .when(plain, |d| {
@@ -368,14 +377,16 @@ fn nothing<T: Desk>(open: &Open, found: &Resolved, cx: &Context<T>) -> Div {
     let branch = matches!(open.scope, Scope::Branch { .. });
     centred([
         sentence(Empty::Commits.text().to_owned()),
-        div().children(open.scope.settled_by(found).map(kit::muted)).into_any_element(),
+        div().children(open.scope.settled_by(found).map(|reason| {
+            sentence(format!("{reason} To read earlier changes, compare with a tag or an older commit, or select commits in the graph."))
+        })).into_any_element(),
         div().children(written(open, cx)).into_any_element(),
         div()
             .flex()
             .gap_2()
             .when(branch, |d| {
                 d.child(
-                    kit::btn("reader-other-base", "Choose what to compare with…").on(view::Action::Reader(Action::ToggleBases), cx),
+                    kit::btn("reader-other-base", "Compare with…").primary().on(view::Action::Reader(Action::ToggleBases), cx),
                 )
             })
             .child(kit::btn("reader-leave", "Back to the graph").on(view::Action::Reader(Action::Close), cx))

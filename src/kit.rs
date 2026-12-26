@@ -316,6 +316,7 @@ pub struct Btn {
     tone: Tone,
     small: bool,
     wide: bool,
+    flexible: bool,
     enabled: bool,
     selected: bool,
     count: Option<SharedString>,
@@ -335,6 +336,7 @@ pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Btn {
         tone: Tone::Normal,
         small: false,
         wide: false,
+        flexible: false,
         enabled: true,
         selected: false,
         count: None,
@@ -369,6 +371,10 @@ impl Btn {
     }
     pub fn wide(mut self) -> Self {
         self.wide = true;
+        self
+    }
+    pub fn flexible(mut self) -> Self {
+        self.flexible = true;
         self
     }
     pub fn icon(mut self, name: &'static str) -> Self {
@@ -462,20 +468,27 @@ impl Btn {
             })
             .whitespace_nowrap()
             .when(self.wide, |d| d.w_full().justify_center())
+            .when(self.flexible, |d| d.flex_shrink(1.).min_w_0())
             .when(!enabled, |d| d.opacity(0.42))
             .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover)));
         if let Some(name) = self.icon {
             let size = if self.small { 12. } else { 14. };
             base = base.child(icon(name).size(px(size)).text_color(rgb(icon_color)));
         }
-        if !self.label.is_empty() && self.wide {
+        if !self.label.is_empty() && (self.wide || self.flexible) {
             let weight = if matches!(self.tone, Tone::Primary | Tone::Destructive) {
                 FontWeight::SEMIBOLD
             } else {
                 FontWeight::MEDIUM
             };
             let size = if self.small { TEXT_SMALL } else { 12.5 };
-            base = base.child(fit(self.label).size(size).color(fg).weight(weight));
+            let label = fit(self.label.clone()).size(size).color(fg).weight(weight);
+            if self.flexible {
+                let clipped = Clipped::default();
+                base = base.child(label.clipped(&clipped)).tooltip(tip_when_clipped(self.label, &clipped));
+            } else {
+                base = base.child(label);
+            }
         } else if !self.label.is_empty() && !self.bare {
             base = base.child(self.label);
         }

@@ -1675,7 +1675,7 @@ fn offer_unstage(failure: Failure) -> Failure {
     }
 }
 
-pub fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> impl IntoElement + use<T> {
+pub fn toolbar<T: Desk>(app: &T, bare: bool, cx: &mut Context<T>) -> impl IntoElement + use<T> {
     let ui = app.ui();
     let open = ui.stash.options_open();
     let divider = || div().w(px(1.)).h(px(CONTROL)).bg(rgb(palette().line_strong));
@@ -1688,7 +1688,6 @@ pub fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> impl IntoElement + use<
         Some(reason) if !ui.busy() => reason,
         _ => crate::commands::tip_with_keys("Stash all changes", "repo.stash"),
     });
-    let bare = crate::settings::peek(cx, |settings| settings.toolbar == crate::appearance::Toolbar::Icons);
     button = button.bare(bare);
     div()
         .relative()

@@ -575,6 +575,7 @@ pub(crate) fn entries_of(ui: &Ui, open: &view::Menu, cx: &App) -> Vec<Entry> {
             rows
         }
         Menu::Remotes { .. } => listed(ui, &Target::Repo, crate::publish::REMOTES_MENU, cx),
+        Menu::Reader => crate::reader::menu(ui, cx),
         Menu::Changes { .. } => listed(ui, &Target::Repo, view::CHANGES_MENU, cx),
         Menu::CommitActions => match &ui.selection {
             Some(Selection::Commit(oid)) => menu(ui, &Target::Commit(oid.clone()), cx),

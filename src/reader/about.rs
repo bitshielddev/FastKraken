@@ -1,7 +1,11 @@
 pub(crate) const HELP: &[(&str, &str)] = &[
     (
         "Open it",
-        "Choose Read changes locally from a branch's menu to read everything on it that its target does not have. Choose Read commit on any commit, or pick several commits in the graph and choose Read selected commits. After a push, its notice offers the same thing.",
+        "Choose Read current branch or Compare branches… from the Reader menu in the toolbar. You can also choose Read changes locally from a local branch's menu or a push notice. Reading works offline without an AI account.",
+    ),
+    (
+        "Read selected commits",
+        "Click a commit in the graph and choose Read commit. To read a range, click the first commit, then Shift-click the last. Use ⌘-click to pick individual commits. Choose Read selected commits in the right panel or the Reader menu. Leave Uncommitted changes out of the selection.",
     ),
     (
         "Files",
@@ -9,7 +13,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Compare with…",
-        "A branch is compared with the one its pull request would go to. Choose Compare with… to read it against another branch, a tag or a commit. Reader remembers your place for each.",
+        "Reader shows what your branch adds to its suggested pull request target. Choose Compare with… to pick another branch, a tag or an earlier commit, especially if there are no commits to read. Reader remembers your place for each. If you're already comparing local branches, choose Open in Reader under Since they diverged.",
     ),
     (
         "Chapters",
@@ -29,7 +33,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Have the changes explained",
-        "Choose Create walkthrough… in Reader to have an OpenAI model write an article about the changes, with numbered references that open what each claim rests on. A preview shows every message and file that would be sent. Untick what should stay here, and read the exact text before you decide. Choose HTML for an article laid out with steps, comparisons and excerpts, or Markdown for a plain one. Nothing from your repository is sent until you choose Generate walkthrough.",
+        "Choose Create AI walkthrough… in Reader (AI walkthrough… in a narrow window). An OpenAI model can explain the changes in an article with numbered references to the source. Choose Connect OpenAI… if you need a connection. Untick anything you want to keep private, then choose Read the exact text to check the request. Choose HTML for an article laid out with steps, comparisons and excerpts, or Markdown for a plain one. Nothing from your repository is sent until you choose Generate walkthrough.",
     ),
     (
         "Two ways to connect",

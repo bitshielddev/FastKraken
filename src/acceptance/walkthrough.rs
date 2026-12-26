@@ -143,14 +143,17 @@ impl Replay<'_> {
     }
 
     async fn offered_from_the_start(&mut self) -> Result<()> {
-        self.choose(&local(FEATURE), "branch.read")?;
+        self.palette_choose("reading mode", |row| row.id == "branch.read").await?;
         self.seen("the branch on a first visit").await?;
         self.unrehearsed()?;
         same("The button on a first visit", &self.offered_in_the_toolbar()?, &Some(Ok(())))?;
-        for word in ["reader", "walkthrough", "explain"] {
+        for word in ["reader", "walkthrough", "explain", "AI walkthrough", "Create walkthrough", "Create AI walkthrough"] {
             let rows = self.palette_choose(word, |row| row.id == COMMAND).await?;
-            if !rows.iter().any(|row| row.id == COMMAND && row.disabled.is_none()) {
+            if !rows.iter().any(|row| row.id == COMMAND && row.title == "Create AI walkthrough…" && row.disabled.is_none()) {
                 return Err(format!("Searching for {word} does not lead to a walkthrough").into());
+            }
+            if word.contains(" walkthrough") && rows[0].id != COMMAND {
+                return Err(format!("Searching for {word} offers {} first", rows[0].title).into());
             }
             self.previewed("the preview found by searching").await?;
             self.ask(Step::Leave)?;
@@ -168,12 +171,15 @@ impl Replay<'_> {
         self.previewed("nothing asked on a first visit").await?;
         self.read_closed().await?;
         let help: String = crate::reader::HELP.iter().map(|(title, text)| format!("{title}\n{text}\n")).collect();
-        for word in ["Create walkthrough", "ChatGPT plan", "API key", "leaves this", "pays", "Cancel", "limit", "Disconnect"] {
+        for word in [
+            "Read current branch", "Compare branches…", "Read selected commits", "Create AI walkthrough",
+            "ChatGPT plan", "API key", "leaves this", "pays", "Cancel", "limit", "Disconnect",
+        ] {
             if !help.contains(word) {
                 return Err(format!("The help does not mention {word:?}").into());
             }
         }
-        self.choose(&local(FEATURE), "branch.read")?;
+        self.palette_choose("reading view", |row| row.id == "branch.read").await?;
         self.seen("the branch on another visit").await.map(drop)
     }
 

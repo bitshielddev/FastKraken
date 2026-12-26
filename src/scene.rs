@@ -352,6 +352,7 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             (argument == "reads").then_some(Action::Activity(crate::activity::Action::ToggleReads))
         }
         "repo" => Some(Action::Menu(Some(Menu::Repo))),
+        "readmenu" => Some(Action::Menu(Some(Menu::Reader))),
         "changesmenu" => Some(Action::Menu(Some(Menu::Changes {
             at: gpui::point(px(520.), px(96.)),
         }))),

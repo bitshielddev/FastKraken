@@ -1052,7 +1052,7 @@ pub(crate) fn fetch_tip(ui: &view::Ui) -> String {
     }
 }
 
-pub(crate) fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+pub(crate) fn toolbar<T: Desk>(app: &T, bare: bool, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let attached = ui.head.is_some() && !ui.detached;
     let running = ui.jobs.refusal();
@@ -1064,7 +1064,6 @@ pub(crate) fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         .map_or((0, 0), |branch| (branch.ahead, branch.behind));
     let divider = || div().w(px(1.)).h(px(CONTROL)).bg(rgb(palette().line_strong));
     let fetch_tip = || fetch_tip(ui);
-    let bare = crate::settings::peek(cx, |settings| settings.toolbar == crate::appearance::Toolbar::Icons);
     let fetch = kit::btn("sync-fetch", "Fetch")
         .ghost()
         .icon("fetch")

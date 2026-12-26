@@ -2,6 +2,14 @@
 
 ![FastKraken showing the branch graph and the files changed in a selected commit](assets/screenshots/fastkraken.png)
 
+## Review changes in Reader
+
+Open **Reader** in the repository toolbar on the desktop or in the browser. **Read current branch** shows what your branch adds to its suggested target. If the two are up to date, use **Compare with…** to choose an earlier tag or commit. **Reader → Compare branches…** lets you change either side without checking out a different branch.
+
+To read a sequence, click the first commit in the graph and Shift-click the last, then choose **Reader → Read selected commits**. Switch between **Files** for the combined changes and **Chapters** for the commits in order. Reader works locally with committed changes.
+
+For an explanation, choose **Create AI walkthrough…** (**AI walkthrough…** in narrow windows). Review the messages and changes, then choose **Generate walkthrough** when you're ready to send them to OpenAI.
+
 ## Use FastKraken in a browser
 
 Open **Preferences**, select **Browser access**, and choose **Start**. FastKraken then answers at an address that only this Mac can reach. **Open in browser** opens it here, and **Copy address** copies it. Whoever has the address can use FastKraken as you. It changes each time you start. **Stop** or quitting FastKraken ends the access, and with it anything the browser has not finished, such as a push.

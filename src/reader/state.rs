@@ -1,7 +1,7 @@
 use super::{
     Base, Change, Group, Local, Message, Note, Problem, Resolved, Scope,
     article::To,
-    bases::Picker,
+    bases::{Picker, Picking},
     chapters::{self, Chapters},
     courier::Courier,
     follow,
@@ -45,6 +45,7 @@ const TRIED: usize = 12;
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Open(Scope),
+    Compare(Option<std::ffi::OsString>),
     Retry,
     ToggleBases,
     Base(Base),
@@ -663,19 +664,34 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     }
     match action {
         Action::Open(scope) => open(tab, scope, window, cx),
+        Action::Compare(branch) => {
+            if tab.repo.is_none() || tab.ui.dialog_open() || showing(&tab.ui) {
+                return;
+            }
+            let picking = branch.map_or(Picking::Source, Picking::Against);
+            tab.ui.reader.picker.start(picking, window, cx);
+        }
         Action::Retry => retry(tab, cx),
         Action::ToggleBases => {
             if tab.ui.reader.picker.open() {
                 tab.ui.reader.picker.close();
                 view::focus(&tab.ui, window, cx);
             } else if matches!(tab.ui.reader.scope(), Some(Scope::Branch { .. })) {
+                // The empty and error pages also offer this picker. Reveal its toolbar anchor.
+                tab.ui.reader.quiet = false;
                 tab.ui.reader.looking = false;
-                tab.ui.reader.picker.start(window, cx);
+                tab.ui.reader.picker.start(Picking::Base, window, cx);
             }
         }
         Action::Base(chosen) => {
+            let comparing = tab.ui.reader.picker.against().cloned();
             tab.ui.reader.picker.close();
             view::focus(&tab.ui, window, cx);
+            if let Some(branch) = comparing {
+                open(tab, Scope::Branch { branch, base: chosen }, window, cx);
+                cx.notify();
+                return;
+            }
             let Some(Scope::Branch { base, .. }) = tab.ui.reader.scope() else { return };
             if *base != chosen {
                 proposal::abandon(tab, REBASED);

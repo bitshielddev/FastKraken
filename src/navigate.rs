@@ -174,6 +174,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         crate::help::key(tab, action, cx);
         return;
     }
+    if crate::reader::choosing(ui) {
+        crate::reader::key(tab, action, window, cx);
+        return;
+    }
     if ui.preferences.open() {
         crate::preferences::key(tab, action, window, cx);
         return;

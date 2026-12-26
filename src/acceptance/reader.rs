@@ -246,11 +246,13 @@ impl Replay<'_> {
         }
         self.read_closed().await?;
 
+        self.read_branch_comparison(&atlas).await?;
         let main = atlas.id("main")?;
         let capped = atlas.commit(60, &[&main], &[Edit::write("docs/cache.md", "Keep 64 tiles.\n")], "Say how many tiles are kept")?;
         let aged = atlas.commit(61, &[&capped], &[Edit::write("docs/cache.md", "Keep the newest 64 tiles.\n")], "Say which tiles are kept")?;
         atlas.branch("main", &aged)?;
         self.tip_listed("main", &aged).await?;
+        same("Reading a comparison whose source moved", &self.tab.read_with(self.cx, |tab, _| compare::reader_scope(&tab.ui))?, &None)?;
         let push = |remote: &str| push_to::Action::Push { branch: "main".into(), tip: aged.clone(), remote: remote.into(), destination: "main".into() };
         self.action(Action::PushTo(push("origin")))?;
         let (_, offers) = self.noticed("Pushed main").await?;
@@ -267,6 +269,31 @@ impl Replay<'_> {
         self.pushes_without_a_web_page(dir).await?;
         self.push_a_trunk_first(dir).await?;
         self.pass();
+        Ok(())
+    }
+
+    async fn read_branch_comparison(&mut self, atlas: &Atlas) -> Result<()> {
+        let main = local("main");
+        self.choose(&main, "ref.compare-working")?;
+        same("No branch Reader for uncommitted files", &self.tab.read_with(self.cx, |tab, _| compare::reader_scope(&tab.ui))?, &None)?;
+        self.choose(&Target::RemoteBranch("origin/main".into()), "ref.compare-current")?;
+        same("No local Reader for a remote source", &self.tab.read_with(self.cx, |tab, _| compare::reader_scope(&tab.ui))?, &None)?;
+
+        self.choose(&main, "ref.compare-current")?;
+        let scope = Scope::Branch { branch: "main".into(), base: Base::Ref(format!("refs/heads/{FEATURE}").into()) };
+        for since_fork in [true, false] {
+            if !since_fork {
+                self.action(Action::Compare(compare::Action::SinceFork(false)))?;
+            }
+            self.action(Action::Compare(compare::Action::Read))?;
+            let seen = self.seen("the branch from the comparison panel").await?;
+            same("The source and base", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.scope().cloned())?, &Some(scope.clone()))?;
+            same("Commits added by main", &seen.commits, &between(atlas, FEATURE, "main")?)?;
+            same("Files added since the fork", &seen.files, &changed(atlas, &atlas.lines, "main")?)?;
+            self.read_closed().await?;
+            let restored = self.tab.read_with(self.cx, |tab, _| matches!(tab.ui.selection, Some(Selection::Compare { since_fork: on, .. }) if on == since_fork))?;
+            same("Reader preserves the comparison mode", &restored, &true)?;
+        }
         Ok(())
     }
 
@@ -377,6 +404,14 @@ impl Replay<'_> {
         })?)
     }
 
+    fn reader_menu(&mut self, id: &str) -> Result<commands::Entry> {
+        self.action(Action::Menu(Some(view::Menu::Reader)))?;
+        let entry = self.tab.read_with(self.cx, |tab, cx| {
+            commands::entries_of(&tab.ui, &view::Menu::Reader, cx).into_iter().find(|entry| entry.id == id)
+        })?;
+        entry.ok_or_else(|| format!("Reader did not offer {id}").into())
+    }
+
     async fn read_the_commits_picked(&mut self, dir: &Path) -> Result<()> {
         self.start("RDR02");
         let atlas = self.atlas(dir, "picked", Remote::Absent).await?;
@@ -448,16 +483,28 @@ impl Replay<'_> {
         let one = self.tab.read_with(self.cx, |tab, _| commit_offer(&tab.ui, &atlas.labels).scope)?;
         same("The button on one commit", &one, &Ok(Scope::Commit(atlas.labels.clone())))?;
         same("The button for picks with one commit selected", &self.picked_scope()?, &None)?;
+        let disabled = self.reader_menu("commits.read")?;
+        if disabled.action.is_some() || !disabled.disabled.is_some_and(|hint| hint.contains("Shift-click")) {
+            return Err("Reader did not explain how to select a range".into());
+        }
+        self.key("escape")?;
         let three = [&atlas.labels, &atlas.guide, &atlas.cache];
         self.pick_each(&three.map(String::as_str)).await?;
         let picks = Scope::Commits(three.into_iter().cloned().collect());
-        same("The button on three picks", &self.picked_scope()?, &Some((PICKED.to_owned(), Ok(picks))))?;
+        same("The button on three picks", &self.picked_scope()?, &Some((PICKED.to_owned(), Ok(picks.clone()))))?;
+        let row = self.reader_menu("commits.read")?;
+        self.action(row.action.ok_or("Reader refused three selected commits")?)?;
+        self.seen("three picks from the Reader menu").await?;
+        same("Picks opened by Reader", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.scope().cloned())?, &Some(picks))?;
+        self.read_closed().await?;
 
         let refused = "Your uncommitted changes are part of this selection. Only commits can be read here, so pick commits alone.".to_owned();
         self.pick_changes_too(&[&atlas.labels]).await?;
         same("The button on a commit and the changes", &self.picked_scope()?, &Some((PICKED.to_owned(), Err(refused.clone()))))?;
         self.pick_changes_too(&[&atlas.labels, &atlas.guide]).await?;
         same("The button on two commits and the changes", &self.picked_scope()?, &Some((PICKED.to_owned(), Err(refused.clone()))))?;
+        same("Reader with the changes selected", &self.reader_menu("commits.read")?.disabled, &Some(refused.clone()))?;
+        self.key("escape")?;
         let reason = self.tab.read_with(self.cx, |tab, cx| {
             let target = Target::Commits(compare::picked_commits(&tab.ui).to_vec());
             commands::menu(&tab.ui, &target, cx).into_iter().find(|entry| entry.id == "commits.read").map(|entry| entry.disabled)
@@ -619,6 +666,12 @@ impl Replay<'_> {
         self.read_action(Read::Open(Scope::Branch { branch: "imported/survey".into(), base: Base::Commit(imported) }))?;
         let seen = self.seen("a branch compared with its own tip").await?;
         same("Nothing to read", &(seen.problem, seen.blank), &(None, Some("No commits to read".to_owned())))?;
+        self.read_action(Read::ToggleFocus)?;
+        self.read_action(Read::ToggleBases)?;
+        self.until("the empty page reveals the comparison picker in Focus", |tab| {
+            crate::reader::choosing(&tab.ui) && !tab.ui.reader.quiet()
+        }).await?;
+        self.key("escape")?;
         self.read_closed().await?;
         self.nothing_sent_since(mark, pages)?;
         same("The repository after reading", &kept(&atlas)?, &before)?;
@@ -752,7 +805,7 @@ impl Replay<'_> {
             tab.repo.as_ref().is_some_and(|repo| repo.root == root) && tab.ui.branch == FEATURE && tab.ui.notice_text().contains("missing object")
         })
         .await?;
-        self.palette_choose("read changes", |row| row.title == LOCALLY).await?;
+        self.palette_choose("read changes locally", |row| row.id == "branch.read").await?;
         let seen = self.seen("a branch while the refs cannot be listed").await?;
         if seen.problem.is_none() || seen.title != FEATURE {
             return Err(format!("With a broken ref, the branch reads as {seen:?}").into());
@@ -764,11 +817,55 @@ impl Replay<'_> {
         self.read_closed().await
     }
 
+    fn choose_reader_branch(&mut self, name: &str) -> Result<()> {
+        self.tab.update(self.cx, |tab, _, cx| tab.ui.reader.filter_bases(name, cx))?;
+        self.key("enter")
+    }
+
+    async fn reader_from_toolbar(&mut self, atlas: &Atlas) -> Result<()> {
+        let before = kept(atlas)?;
+        self.reader_menu("branch.read")?;
+        self.key("down")?;
+        self.key("enter")?;
+        let seen = self.seen("the current branch from the Reader menu").await?;
+        same("The current branch", &seen.commits, &between(atlas, "origin/main", FEATURE)?)?;
+        self.read_closed().await?;
+
+        self.reader_menu("reader.compare")?;
+        self.key("down")?;
+        self.key("down")?;
+        self.key("enter")?;
+        self.until("choosing a base before opening Reader", |tab| crate::reader::choosing(&tab.ui) && !tab.ui.reader.open()).await?;
+        self.choose_reader_branch("main")?;
+        let seen = self.seen("the current branch against main").await?;
+        same("The base chosen up front", &seen.title, &format!("main ← {FEATURE}"))?;
+        self.read_closed().await?;
+
+        self.palette_choose("compare branches", |row| row.id == "reader.compare").await?;
+        self.until("the comparison picker from the palette", |tab| crate::reader::choosing(&tab.ui)).await?;
+        self.key("escape")?;
+        self.until("back to the graph", |tab| !crate::reader::choosing(&tab.ui) && !tab.ui.reader.open()).await?;
+        self.read_action(Read::Compare(None))?;
+        self.choose_reader_branch("main")?;
+        self.choose_reader_branch(FEATURE)?;
+        let seen = self.seen("the other branch against the current one").await?;
+        same("The reversed comparison", &seen.title, &format!("{FEATURE} ← main"))?;
+        same("Only commits added by main", &seen.commits, &between(atlas, FEATURE, "main")?)?;
+        self.read_closed().await?;
+        same("Comparing without a checkout", &kept(atlas)?, &before)
+    }
+
     async fn read_with_the_keyboard(&mut self, dir: &Path) -> Result<()> {
         self.start("RDR04");
-        let atlas = self.atlas(dir, "keyboard", Remote::Plain).await?;
+        let atlas = Self::sheet(dir, "keyboard", Remote::Plain)?;
+        // Both pickers must find main ahead of a full page of partial matches.
+        for i in 0..12 {
+            atlas.branch(&format!("archive/{i}-main"), &atlas.lines)?;
+        }
+        self.open_atlas(&atlas).await?;
+        self.reader_from_toolbar(&atlas).await?;
         let (sidebar, panel) = self.tab.read_with(self.cx, |tab, _| (tab.ui.sidebar_hidden, tab.ui.panel_hidden))?;
-        self.palette_choose("read changes", |row| row.title == LOCALLY).await?;
+        self.palette_choose("read changes", |row| row.title == "Read current branch").await?;
         let seen = self.seen("the branch from the command palette").await?;
         let wanted = changed(&atlas, &atlas.lines, FEATURE)?;
         same("The files to move through", &seen.files, &wanted)?;

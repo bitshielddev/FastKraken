@@ -1,7 +1,7 @@
 use crate::{
     Tab,
     file_list::{self, Row, Which},
-    kit,
+    kit, reader,
     picked::{How, ListId, Picked},
     repository::{
         ChangedFile, Diff, DiffOptions, Repository, checked, parse_changed_files, patch_options, read_diff,
@@ -14,6 +14,7 @@ use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, rgb,
 use crate::theme::px;
 use std::{
     collections::HashSet,
+    ffi::OsString,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -60,6 +61,7 @@ pub(crate) fn empty_tree_like(oid: &str) -> String {
 pub(crate) struct Names {
     pub ours: String,
     pub theirs: String,
+    local_source: Option<OsString>,
 }
 
 #[derive(Default)]
@@ -174,6 +176,7 @@ pub(crate) enum Action {
     Pick { rev: Rev, how: How },
     Show { from: Rev, to: Rev, since_fork: bool, names: Option<Names> },
     SinceFork(bool),
+    Read,
     OpenFile(PathBuf),
     AllChanges,
 }
@@ -441,6 +444,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             let names = tab.ui.compare.names.take();
             dispatch(tab, Action::Show { from, to, since_fork: on, names }, window, cx);
         }
+        Action::Read => {
+            if let Some(scope) = reader_scope(&tab.ui) {
+                tab.dispatch(view::Action::Reader(reader::Action::Open(scope)), window, cx);
+            }
+        }
         Action::OpenFile(path) => open_file(tab, path, cx),
         Action::AllChanges => {
             let Some(selection @ Selection::Compare { .. }) = tab.ui.selection.clone() else { return };
@@ -617,6 +625,22 @@ fn comparable_ref(ui: &Ui, target: &crate::commands::Target) -> Option<(String, 
     Some((name, oid, head))
 }
 
+pub(crate) fn reader_scope(ui: &Ui) -> Option<reader::Scope> {
+    let Selection::Compare { from: Rev::Commit(from), to: Rev::Commit(to), .. } = ui.selection.as_ref()? else { return None };
+    let names = ui.compare.names.as_ref()?;
+    let branch = names.local_source.as_ref()?;
+    if ui.refs.local(branch)?.oid.as_ref() != Some(to) {
+        return None;
+    }
+    let base = ui.head_ref.as_ref().filter(|_| {
+        ui.checked_out_branch() == Some(names.ours.as_str())
+            && ui.head.as_ref() == Some(from)
+            && ui.refs.current(&names.ours).and_then(|item| item.oid.as_ref()) == Some(from)
+    });
+    let base = base.map_or_else(|| reader::Base::Commit(from.clone()), |name| reader::Base::Ref(name.clone()));
+    Some(reader::Scope::Branch { branch: branch.clone(), base })
+}
+
 pub(crate) const COMMANDS: &[crate::commands::Command] = {
     use crate::commands::{Availability, Command, Group, Target};
     &[
@@ -649,11 +673,15 @@ pub(crate) const COMMANDS: &[crate::commands::Command] = {
             },
             |ui, target| {
                 let (theirs, oid, head) = comparable_ref(ui, target)?;
+                let local_source = match target {
+                    Target::Branch(name) => Some(name.clone()),
+                    _ => None,
+                };
                 Some(view::Action::Compare(Action::Show {
                     from: Rev::Commit(head),
                     to: Rev::Commit(oid),
                     since_fork: true,
-                    names: Some(Names { ours: current_name(ui), theirs }),
+                    names: Some(Names { ours: current_name(ui), theirs, local_source }),
                 }))
             },
         )
@@ -672,7 +700,7 @@ pub(crate) const COMMANDS: &[crate::commands::Command] = {
                     from: Rev::Commit(oid),
                     to: Rev::WorkingTree,
                     since_fork: false,
-                    names: Some(Names { ours: "your files".to_owned(), theirs }),
+                    names: Some(Names { ours: "your files".to_owned(), theirs, local_source: None }),
                 }))
             },
         )
@@ -758,7 +786,18 @@ pub(crate) fn panel<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         })
         .children(heading.notes.iter().map(|note| kit::muted(note.clone())))
         .when(state.names.is_some() && comparing.as_ref().is_some_and(|(_, to, _)| *to != Rev::WorkingTree), |d| {
-            d.child(fork_switch(comparing.as_ref().is_some_and(|(_, _, since)| *since), cx))
+            let since_fork = comparing.as_ref().is_some_and(|(_, _, since)| *since);
+            d.child(fork_switch(since_fork, cx)).when(reader_scope(ui).is_some(), |d| {
+                let label = if since_fork { "Open in Reader" } else { "Read since divergence" };
+                let reason = reader::refusal(ui);
+                let button = kit::btn("compare-reader", label)
+                    .small()
+                    .icon("book")
+                    .enabled(reason.is_none())
+                    .tip(reason.unwrap_or_else(|| "Read the commits this branch adds since the branches diverged".to_owned()))
+                    .on(view::Action::Compare(Action::Read), cx);
+                d.child(div().flex().child(button))
+            })
         })
         .when(state.count() <= 1, |d| {
             d.children(crate::reader::picked_button(ui, cx).map(|button| div().pt(px(2.)).flex().child(button)))
@@ -1074,12 +1113,12 @@ mod tests {
         assert_eq!(read.notes, [UNTRACKED_LEFT_OUT]);
         let run = describe(&pair, None, 3, false).unwrap();
         assert_eq!(run.title, "Changes in 3 commits");
-        let names = Names { ours: "main".into(), theirs: "ridge".into() };
+        let names = Names { ours: "main".into(), theirs: "ridge".into(), local_source: Some("ridge".into()) };
         let forked = Selection::Compare { from: older, to: newer, since_fork: true };
         let read = describe(&forked, Some(&names), 0, false).unwrap();
         assert_eq!(read.title, "Comparing ridge with main");
         assert_eq!(read.notes, ["What ridge adds since it left main."]);
-        let desk = Names { ours: "your files".into(), theirs: "ridge".into() };
+        let desk = Names { ours: "your files".into(), theirs: "ridge".into(), local_source: None };
         let read = describe(&mine, Some(&desk), 0, false).unwrap();
         assert_eq!(read.title, "Comparing ridge with your files");
         assert_eq!(read.notes, [UNTRACKED_LEFT_OUT]);

@@ -347,7 +347,7 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> [Div;
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Create walkthrough"))
+        .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Create AI walkthrough"))
         .child(words(NOTHING_YET));
     let top = div().pt(px(28.)).pb(px(20.)).flex().flex_col().gap(px(18.)).child(title).children(proposal.told.as_ref().map(|told| said(told, cx)));
     if let Some(refused) = &proposal.refused {

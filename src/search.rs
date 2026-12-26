@@ -282,7 +282,7 @@ pub fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Con
     cx.notify();
 }
 
-pub fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+pub fn toolbar<T: Desk>(app: &T, tight: bool, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let enabled = !ui.publish.open()
         && ui.refs.draft.is_none()
@@ -298,7 +298,7 @@ pub fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             .flex()
             .items_center()
             .gap_1()
-            .child(div().w(px(138.)).min_w(px(80.)).child(ui.search.input.clone()))
+            .child(div().w(px(if tight { 80. } else { 138. })).child(ui.search.input.clone()))
             .when(stepping, |d| {
                 d.child(
                     div()
@@ -331,7 +331,7 @@ pub fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             .icon("search")
             .hint(if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl F" })
             .enabled(enabled)
-            .bare(crate::settings::peek(cx, |settings| settings.toolbar == crate::appearance::Toolbar::Icons))
+            .bare(tight || crate::settings::peek(cx, |settings| settings.toolbar == crate::appearance::Toolbar::Icons))
             .on(view::Action::Search(Action::Open), cx),
     )
 }

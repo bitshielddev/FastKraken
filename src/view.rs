@@ -153,6 +153,7 @@ pub struct FileRow {
 #[derive(Clone, Debug)]
 pub enum Menu {
     Repo,
+    Reader,
     Remotes {
         at: Point<Pixels>,
     },
@@ -193,6 +194,7 @@ impl Surface {
         match (self, action) {
             (Self::Menu(open), Action::Menu(Some(menu))) => match (open, menu) {
                 (Menu::Repo, Menu::Repo)
+                | (Menu::Reader, Menu::Reader)
                 | (Menu::CommitActions, Menu::CommitActions)
                 | (Menu::Remotes { .. }, Menu::Remotes { .. })
                 | (Menu::Changes { .. }, Menu::Changes { .. }) => true,
@@ -1721,7 +1723,7 @@ pub(crate) fn held(child: impl IntoElement) -> Div {
         .child(child)
 }
 
-fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
+fn toolbar<T: Desk>(app: &T, width: f32, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
     let open = !ui.repo.is_empty();
     let bar = div()
@@ -1752,15 +1754,20 @@ fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
         return crate::reader::toolbar(bar, app, cx);
     }
     let repo_menu = matches!(ui.menu, Some(Menu::Repo));
-    bar.child(
+    let icons = crate::settings::peek(cx, |settings| settings.toolbar == crate::appearance::Toolbar::Icons);
+    let compact = width < 960. || (ui.search.open() && width < 1140.);
+    let tight = width < 800. || (ui.search.in_graph() && width < 1040.);
+    bar.when(tight, |d| d.gap(px(3.))).child(
         held(
             kit::btn("repo-menu", crate::repos::shown(ui, cx))
                 .ghost()
+                .flexible()
                 .icon("folder")
                 .trailing("chevron-down")
                 .selected(repo_menu)
                 .on(Action::Menu((!repo_menu).then_some(Menu::Repo)), cx),
         )
+        .flex().flex_shrink(1.).min_w(px(68.))
         .when(repo_menu, |d| {
             let entries = crate::commands::entries_of(ui, &Menu::Repo, cx);
             d.child(kit::popover(crate::commands::surface(entries, 300., ui.menu_cursor, cx), false))
@@ -1772,12 +1779,14 @@ fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             held(
                 kit::btn("branch-selector", ui.branch.clone())
                     .ghost()
+                    .flexible()
                     .icon("branch")
                     .trailing("chevron-down")
                     .selected(ui.refs.list_open)
                     .enabled(ready)
                     .on(Action::Refs(crate::refs::Action::ToggleList), cx),
             )
+            .flex().flex_shrink(1.).min_w(px(68.))
             .when(ui.refs.list_open, |d| {
                 d.child(kit::popover(crate::refs::switcher(app, cx), false))
             }),
@@ -1791,10 +1800,11 @@ fn toolbar<T: Desk>(app: &T, cx: &mut Context<T>) -> Div {
             .flex_shrink_0()
             .bg(rgb(palette().line_strong)),
     )
-    .child(held(crate::sync::toolbar(app, cx)))
+    .child(held(crate::sync::toolbar(app, icons || compact, cx)))
     .child(kit::grow())
-    .child(held(crate::stash::toolbar(app, cx)))
-    .child(held(crate::search::toolbar(app, cx)).when(ui.search.open(), |d| d.flex_shrink(1.).min_w_0()))
+    .child(crate::reader::launcher(app, icons, cx))
+    .child(held(crate::stash::toolbar(app, icons || tight, cx)))
+    .child(held(crate::search::toolbar(app, tight, cx)))
 }
 
 
@@ -3231,7 +3241,7 @@ fn context_menu<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoElemen
         ),
         Menu::Labels { at, .. } => (*at, 220.),
         Menu::Pair { at, .. } => (*at, 260.),
-        Menu::Repo | Menu::CommitActions => return None,
+        Menu::Repo | Menu::Reader | Menu::CommitActions => return None,
     };
     let surface = commands::surface(commands::entries_of(ui, open, cx), width, ui.menu_cursor, cx);
     Some(
@@ -3381,7 +3391,7 @@ pub fn render<T: Desk>(
     }
     let ui = app.ui();
     let open = !ui.repo.is_empty();
-    let bar = toolbar(app, cx);
+    let bar = toolbar(app, unzoomed(window.viewport_size().width), cx);
     #[cfg(feature = "remote")]
     let bar = crate::browser_access::toolbar(bar, cx);
     let root = div()
@@ -3541,7 +3551,7 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Publish(crate::publish::Action::Escape), w, cx);
             } else if ui.menu.is_some() && ui.menu_cursor.open {
                 app.dispatch(Action::MenuKey(crate::commands::Key::Left), w, cx);
-            } else if ui.menu.is_some() {
+            } else if ui.menu.is_some() || crate::reader::choosing(ui) {
                 app.dispatch(Action::Dismiss, w, cx);
             } else if ui.commit_options.picking() {
                 app.dispatch(Action::CommitOptions(crate::commit_options::Action::CloseCoauthors), w, cx);
