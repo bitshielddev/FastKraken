@@ -61,7 +61,15 @@ pub(crate) struct Back {
 }
 
 impl Back {
-    fn of(ui: &Ui) -> Self {
+    pub(crate) fn to(selection: Selection) -> Self {
+        Self { selection: Some(selection), path: None, diff_open: false, names: None }
+    }
+
+    pub(crate) fn nowhere(&self) -> bool {
+        self.selection.is_none()
+    }
+
+    pub(crate) fn of(ui: &Ui) -> Self {
         let path = match &ui.selection {
             Some(Selection::Commit(_)) => ui.inspection.path.clone(),
             Some(Selection::Stash(_)) => ui.stash.open_path().map(Path::to_path_buf),
@@ -539,7 +547,12 @@ fn step(tab: &mut Tab, delta: isize, cx: &mut Context<Tab>) {
 }
 
 fn close(tab: &mut Tab, cx: &mut Context<Tab>) {
-    let Some(back) = tab.ui.file_history.close() else { return };
+    if let Some(back) = tab.ui.file_history.close() {
+        restore(tab, back, cx);
+    }
+}
+
+pub(crate) fn restore(tab: &mut Tab, back: Back, cx: &mut Context<Tab>) {
     let Some(selection) = back.selection else {
         tab.ui.diff_open = false;
         return;

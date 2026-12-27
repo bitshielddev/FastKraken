@@ -74,6 +74,26 @@ fn only_the_selected_commit_lists_its_files_and_a_spread_file_opens_to_its_chang
 }
 
 #[test]
+fn the_arrow_of_another_commit_opens_it_and_the_arrow_of_the_open_one_folds_it() {
+    let (f, commit) = trail();
+    let mut editor = editor(&f, &commit);
+    let opened = ["1 Rename the notes", "2 Edit the guide", "3 Add the map", "  Modified guide.txt 1/3", "  Added map.txt 1/1"];
+    editor.toggle(row(&editor, "3 Add the map"));
+    assert_eq!(listed(&editor), opened);
+    editor.toggle(2);
+    assert_eq!(listed(&editor), opened[..3]);
+    editor.toggle(1);
+    assert_eq!(listed(&editor), ["1 Rename the notes", "2 Edit the guide", "  Modified guide.txt 2/3", "3 Add the map"]);
+    editor.toggle(1);
+    editor.toggle(1);
+    assert_eq!(listed(&editor).len(), 4);
+    let guide = row(&editor, "Modified guide.txt 2/3");
+    editor.move_to(guide, To::Unplaced);
+    editor.toggle(0);
+    assert_eq!(listed(&editor)[..2], ["Not placed", "  Modified guide.txt 2/3"]);
+}
+
+#[test]
 fn a_change_moves_to_another_commit_to_a_new_one_or_out_of_every_commit() {
     let (f, commit) = trail();
     let mut editor = editor(&f, &commit);
@@ -227,4 +247,21 @@ fn trees_rebuilt_from_the_first_changed_commit_match_trees_built_whole_after_any
     }
     while editor.undo().is_some() {}
     assert_eq!(*editor.plan(), plan);
+    assert_eq!(editor.problem(), plan.problem(&source.cut));
+}
+
+#[test]
+fn what_holds_a_split_back_follows_every_edit() {
+    let (f, commit) = trail();
+    let mut editor = editor(&f, &commit);
+    assert_eq!(editor.problem(), None);
+    editor.move_to(1, To::New);
+    assert_eq!(editor.problem().unwrap(), "Commit 1 holds no changes. Move a change into it or remove it.");
+    editor.highlight(0);
+    editor.remove();
+    assert_eq!(editor.problem().unwrap(), "Commit 1 has no summary.");
+    editor.edit(0, "Move the notes", "");
+    assert_eq!(editor.problem(), None);
+    editor.undo();
+    assert_eq!(editor.problem().unwrap(), "Commit 1 has no summary.");
 }

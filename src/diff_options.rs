@@ -189,6 +189,10 @@ pub(crate) fn reload(tab: &mut Tab, cx: &mut Context<Tab>) {
         crate::repos::peek::reload(tab, cx);
         return;
     }
+    if tab.ui.split.open() {
+        crate::split::view::reload(tab, cx);
+        return;
+    }
     if tab.ui.blame.open() {
         return;
     }

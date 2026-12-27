@@ -52,6 +52,10 @@ impl State {
         };
     }
 
+    pub(crate) fn centre(&mut self) {
+        self.zone = Zone::Graph;
+    }
+
     pub(crate) fn opened(&mut self, oid: &str, index: usize) {
         self.zone = Zone::Files;
         self.file = index;
@@ -211,6 +215,10 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             _ => return,
         };
         tab.dispatch(view::Action::Activity(crate::activity::Action::Step(how)), window, cx);
+        return;
+    }
+    if crate::split::view::showing(ui) && zone != Zone::Sidebar {
+        crate::split::view::key(tab, action, window, cx);
         return;
     }
     if crate::view::centre(ui) == crate::view::Centre::Blame && zone != Zone::Sidebar {

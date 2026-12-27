@@ -925,9 +925,9 @@ struct Carried {
     subject: String,
 }
 
-struct Preview {
-    subject: String,
-    grabbed: Point<Pixels>,
+pub(crate) struct Preview {
+    pub(crate) subject: String,
+    pub(crate) grabbed: Point<Pixels>,
 }
 
 impl Render for Preview {

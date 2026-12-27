@@ -182,7 +182,9 @@ pub(crate) struct Listed {
 }
 
 pub(crate) fn listing(ui: &Ui) -> Vec<Listed> {
-    let mut commands: Vec<_> = commands::all().filter(|command| command.shortcut.is_some()).collect();
+    let mut commands: Vec<_> = commands::all()
+        .filter(|command| command.shortcut.is_some() && crate::split::view::listed_in_help(command.id, ui))
+        .collect();
     commands.sort_by_key(|command| heading_order(heading(command.group)));
     let mut listed: Vec<Listed> = commands
         .into_iter()

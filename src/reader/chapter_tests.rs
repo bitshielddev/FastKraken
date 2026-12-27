@@ -439,7 +439,7 @@ fn reading_choices_have_defaults_and_stay_within_their_limits() {
 }
 
 fn open(commits: &[&str]) -> Open {
-    let mut open = Open::new(Scope::Commits(commits.iter().map(|oid| (*oid).to_owned()).collect()), 0, None, [false; 14]);
+    let mut open = Open::new(Scope::Commits(commits.iter().map(|oid| (*oid).to_owned()).collect()), 0, None, [false; 15]);
     let change = Change { from: "a".into(), to: "b".into() };
     open.resolved = Some(Resolved {
         title: String::new(),

@@ -1,6 +1,8 @@
 pub(crate) mod build;
 pub(crate) mod carried;
 pub(crate) mod editor;
+pub(crate) mod rehearsal;
+pub(crate) mod view;
 pub(crate) mod plan;
 #[cfg(test)]
 mod tests;
@@ -214,6 +216,7 @@ pub(crate) struct Source {
     pub(crate) seen: Seen,
     pub(crate) commit: String,
     pub(crate) summary: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) body: String,
     pub(crate) carried: Carried,
     pub(crate) cut: Cut,

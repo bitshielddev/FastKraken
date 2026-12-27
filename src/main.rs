@@ -115,7 +115,6 @@ mod sidebar;
 mod signing;
 mod sparse;
 mod spelling;
-#[cfg_attr(not(test), allow(dead_code))]
 mod split;
 mod start;
 mod stash;
@@ -176,6 +175,13 @@ impl Follow {
             Self::ChangesOrHead => Some(Landing::Head),
         }
     }
+}
+
+struct Opened {
+    repo: Repository,
+    watcher: Result<(watch::Lease, watch::Changes), String>,
+    configured: sync::Strategy,
+    fetched: Option<i64>,
 }
 
 struct Tab {
@@ -344,7 +350,7 @@ impl Tab {
                 let watcher = watch::subscribe(&repo.root, repo.watch_paths());
                 let configured = sync::configured(&repo);
                 let fetched = autofetch::fetched_at(&repo);
-                Ok::<_, init::Unopenable>((repo, watcher, configured, fetched))
+                Ok::<_, init::Unopenable>(Opened { repo, watcher, configured, fetched })
             },
             move |tab, result, cx| {
                 if tab.opening_ticket != ticket {
@@ -353,122 +359,131 @@ impl Tab {
                 tab.ui.opening = None;
                 tab.restored_root = None;
                 let then = tab.opening_then.take();
-                let (repo, subscription, configured, fetched) = match result {
-                    Ok(opened) => opened,
+                match result {
+                    Ok(opened) => tab.enter(opened, then, false, cx),
                     Err(why) => {
                         tab.transient = false;
                         init::refused(tab, asked, why, cx);
                         guide::pass_on(cx);
-                        return;
-                    }
-                };
-                let me = cx.entity_id();
-                if tabs::holding(&repo.root, me, cx).is_some() {
-                    if std::mem::take(&mut tab.transient) && tab.repo.is_none() {
-                        tabs::ask(cx, tabs::Request::Close(me));
-                    }
-                    tabs::ask(cx, tabs::Request::Open { path: repo.root, then: then.unwrap_or_else(|| Box::new(|_, _| {})) });
-                    guide::pass_on(cx);
-                    cx.notify();
-                    return;
-                }
-                if !tab.can_open() {
-                    tab.refuse(tab.open_refusal(), cx);
-                    guide::pass_on(cx);
-                    return;
-                }
-                autofetch::stop(tab);
-                tab.transient = false;
-                tab.stale = None;
-                tab.epoch += 1;
-                let epoch = tab.epoch;
-                tab.watcher = None;
-                tab.diff = None;
-                tab.stream = None;
-                tab.history_park = None;
-                tab.loading_page = false;
-                tab.loading_status = false;
-                tab.status_dirty = false;
-                tab.refs_dirty = false;
-                tab.follow = Follow::Head;
-                reader::remember(tab, cx);
-                let before = std::mem::replace(&mut tab.ui, Ui::new(cx));
-                if before.chooser.for_repository() {
-                    tab.ui.chooser = before.chooser;
-                }
-                tab.ui.root = repo.root.clone();
-                tab.ui.repo = repo
-                    .root
-                    .file_name()
-                    .unwrap_or(repo.root.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
-                if let Some(notice) = settings::take_startup_notice(cx) {
-                    tab.ui.say(Tone::Info, notice);
-                }
-                if tab.front {
-                    guide::deliver(tab, cx);
-                } else {
-                    guide::pass_on(cx);
-                }
-                tab.ui
-                    .refs
-                    .restore(settings::memory(cx).and_then(|m| m.repo(repo.common_dir())));
-                start::remember(&repo.root, cx);
-                tab.repo = Some(repo);
-                graph_view::restore(tab, cx);
-                journal::restore(tab, cx);
-                tab.ui.autofetch.fetched = fetched;
-                autofetch::arm(tab, cx);
-                pulls::arm(tab, cx);
-                sync::restore(tab, configured, cx);
-                merge::restore(tab, cx);
-                commit_options::restore(tab, cx);
-                submodule::restore(tab, cx);
-                commit_options::load_template(tab, cx);
-                refs::refresh(tab, cx);
-                worktree::refresh(tab, cx);
-                stash::refresh(tab, cx);
-                operation::refresh(tab, cx);
-                tab.load_history(true, cx);
-                tab.load_status(cx);
-                match subscription {
-                    Ok((watcher, changes)) => {
-                        tab.watcher = Some(watcher);
-                        cx.spawn(async move |tab, cx| {
-                            while changes.ready.recv().await.is_ok() {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(90))
-                                    .await;
-                                let refs_changed = changes.take();
-                                let alive = tab.update(cx, |tab, cx| {
-                                    if tab.epoch != epoch {
-                                        return false;
-                                    }
-                                    if tab.ui.busy() {
-                                        tab.refs_dirty |= refs_changed;
-                                    } else {
-                                        tab.refresh(refs_changed, cx);
-                                    }
-                                    true
-                                });
-                                if !matches!(alive, Ok(true)) {
-                                    break;
-                                }
-                            }
-                        })
-                        .detach();
-                    }
-                    Err(err) => {
-                        tab.error(format!("Automatic refresh unavailable: {err}"), cx)
                     }
                 }
-                if let Some(then) = then {
-                    then(tab, cx);
-                }
-                cx.notify();
             },
         );
+    }
+
+    fn enter(&mut self, opened: Opened, then: Option<tabs::Then>, agreed: bool, cx: &mut Context<Self>) {
+        let me = cx.entity_id();
+        if tabs::holding(&opened.repo.root, me, cx).is_some() {
+            if std::mem::take(&mut self.transient) && self.repo.is_none() {
+                tabs::ask(cx, tabs::Request::Close(me));
+            }
+            tabs::ask(cx, tabs::Request::Open { path: opened.repo.root, then: then.unwrap_or_else(|| Box::new(|_, _| {})) });
+            guide::pass_on(cx);
+            cx.notify();
+            return;
+        }
+        if !self.can_open() {
+            self.refuse(self.open_refusal(), cx);
+            guide::pass_on(cx);
+            return;
+        }
+        if self.ui.split.open() && !agreed {
+            let enter = move |tab: &mut Self, cx: &mut Context<Self>| tab.enter(opened, then, true, cx);
+            split::view::ask_to_leave(self, split::view::Leaving::Open(Box::new(enter)), cx);
+            guide::pass_on(cx);
+            return;
+        }
+        let Opened { repo, watcher, configured, fetched } = opened;
+        autofetch::stop(self);
+        self.transient = false;
+        self.stale = None;
+        self.epoch += 1;
+        let epoch = self.epoch;
+        self.watcher = None;
+        self.diff = None;
+        self.stream = None;
+        self.history_park = None;
+        self.loading_page = false;
+        self.loading_status = false;
+        self.status_dirty = false;
+        self.refs_dirty = false;
+        self.follow = Follow::Head;
+        reader::remember(self, cx);
+        let before = std::mem::replace(&mut self.ui, Ui::new(cx));
+        if before.chooser.for_repository() {
+            self.ui.chooser = before.chooser;
+        }
+        self.ui.root = repo.root.clone();
+        self.ui.repo = repo
+            .root
+            .file_name()
+            .unwrap_or(repo.root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        if let Some(notice) = settings::take_startup_notice(cx) {
+            self.ui.say(Tone::Info, notice);
+        }
+        if self.front {
+            guide::deliver(self, cx);
+        } else {
+            guide::pass_on(cx);
+        }
+        self.ui
+            .refs
+            .restore(settings::memory(cx).and_then(|m| m.repo(repo.common_dir())));
+        start::remember(&repo.root, cx);
+        self.repo = Some(repo);
+        graph_view::restore(self, cx);
+        journal::restore(self, cx);
+        self.ui.autofetch.fetched = fetched;
+        autofetch::arm(self, cx);
+        pulls::arm(self, cx);
+        sync::restore(self, configured, cx);
+        merge::restore(self, cx);
+        commit_options::restore(self, cx);
+        submodule::restore(self, cx);
+        commit_options::load_template(self, cx);
+        refs::refresh(self, cx);
+        worktree::refresh(self, cx);
+        stash::refresh(self, cx);
+        operation::refresh(self, cx);
+        self.load_history(true, cx);
+        self.load_status(cx);
+        match watcher {
+            Ok((watcher, changes)) => {
+                self.watcher = Some(watcher);
+                cx.spawn(async move |tab, cx| {
+                    while changes.ready.recv().await.is_ok() {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(90))
+                            .await;
+                        let refs_changed = changes.take();
+                        let alive = tab.update(cx, |tab, cx| {
+                            if tab.epoch != epoch {
+                                return false;
+                            }
+                            if tab.ui.busy() {
+                                tab.refs_dirty |= refs_changed;
+                            } else {
+                                tab.refresh(refs_changed, cx);
+                            }
+                            true
+                        });
+                        if !matches!(alive, Ok(true)) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.error(format!("Automatic refresh unavailable: {err}"), cx)
+            }
+        }
+        if let Some(then) = then {
+            then(self, cx);
+        }
+        cx.notify();
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -481,6 +496,10 @@ impl Tab {
                 None => "Wait for the current operation to finish".to_owned(),
             };
             self.refuse(reason, cx);
+            return;
+        }
+        if self.ui.split.open() {
+            split::view::ask_to_leave(self, split::view::Leaving::Tab, cx);
             return;
         }
         autofetch::stop(self);
@@ -603,7 +622,7 @@ impl Tab {
                                 tab.ui.diff_title = row.subject.clone();
                             }
                         }
-                        if tab.ui.selection.is_none() {
+                        if tab.ui.selection.is_none() && !split::view::holds_place(&tab.ui) {
                             if let Some(first) = tab.ui.history.first() {
                                 tab.select(Selection::Commit(first.oid.clone()), cx);
                             }
@@ -692,7 +711,7 @@ impl Tab {
                             }
                             None => {}
                         }
-                        if tab.ui.head.is_none() && tab.ui.selection.is_none() {
+                        if tab.ui.head.is_none() && tab.ui.selection.is_none() && !split::view::holds_place(&tab.ui) {
                             tab.select(Selection::Changes, cx);
                         }
                         tab.ui.changed_paths = status.changed_paths;
@@ -718,6 +737,7 @@ impl Tab {
                         lfs::status_changed(tab, cx);
                         sparse::status_changed(tab, cx);
                         changes::status_changed(tab, cx);
+                        split::view::settle(tab, cx);
                         if let Some(Selection::File { path, staged }) = tab.ui.selection.clone() {
                             if tab
                                 .ui
@@ -807,6 +827,9 @@ impl Tab {
         if self.repo.is_none() {
             return;
         }
+        if split::view::selected(self, &selection) {
+            return;
+        }
         file_history::selected(self, &selection);
         if blame::selected(self, &selection) {
             cx.notify();
@@ -869,7 +892,7 @@ impl Tab {
         commit_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo) = self.repo.clone() else {
+        let Some(repo) = self.repo.clone().filter(|_| !self.ui.split.open()) else {
             return;
         };
         blame::leave(self);
@@ -1688,6 +1711,7 @@ impl Desk for Tab {
         }
         reader::settle(&mut self.ui);
         reader::unpark(self, cx);
+        split::view::settle(self, cx);
     }
 }
 
@@ -1863,7 +1887,7 @@ impl Tab {
         ) {
             self.ui.search.hide(cx);
         }
-        if let Some(reason) = reader::hides(&self.ui, &action) {
+        if let Some(reason) = reader::hides(&self.ui, &action).or_else(|| split::view::hides(&self.ui, &action)) {
             self.ui.notices.show(notice::Notice::new(Tone::Info, reason, ""));
             cx.notify();
             return;
@@ -1923,6 +1947,7 @@ impl Tab {
             Action::Rebase(action) => rebase::dispatch(self, action, window, cx),
             Action::Rewrite(action) => rewrite::dispatch(self, action, window, cx),
             Action::RebaseEditor(action) => rebase_editor::dispatch(self, action, window, cx),
+            Action::SplitCommit(action) => split::view::dispatch(self, action, window, cx),
             Action::Autostash(action) => autostash::dispatch(self, action, window, cx),
             Action::Appearance(action) => appearance::dispatch(self, action, window, cx),
             Action::Zoom(action) => zoom::dispatch(self, action, window, cx),
@@ -1976,6 +2001,9 @@ impl Tab {
                 self.ui.rewrap();
                 settings::Settings::update(cx, |s| s.diff_mode = mode);
                 cx.notify();
+            }
+            Action::CloseDiff if self.ui.split.open() => {
+                split::view::dispatch(self, split::view::Action::Cancel, window, cx);
             }
             Action::CloseDiff if self.ui.blame.open() => {
                 blame::dispatch(self, blame::Action::Close, window, cx);
@@ -2315,7 +2343,7 @@ fn main() {
     };
     if path.as_deref() == Some("--help".as_ref()) {
         println!(
-            "fastkraken [repository]           Open the repository, in a tab of the FastKraken already running\nfastkraken                        Through the installed command: open the folder you are in\nfastkraken --mcp                  Serve an authorized local MCP client over stdin and stdout\nfastkraken --acceptance-wave-1    Replay the first 16 core Git scenarios in temporary repositories\nfastkraken --acceptance-wave-2    Replay 13 stash, merge, reset and revert scenarios\nfastkraken --acceptance-wave-3    Replay five sync scenarios against local bare remotes\nfastkraken --acceptance-gap-NN    Run additional acceptance suite NN (01 to 13)\nfastkraken --acceptance-overview  Replay the scenarios for the Overview of many repositories\nfastkraken --acceptance-reader    Replay the scenarios for reading changes locally\nfastkraken --acceptance-folders   Replay the scenarios for choosing folders and files in the window\nfastkraken --measure repository   Measure a read-only walkthrough\nfastkraken --measure-edits        Measure staging and committing in a new temporary repo\nAppend -offscreen to a measure option to time native scene builds without display presentation."
+            "fastkraken [repository]           Open the repository, in a tab of the FastKraken already running\nfastkraken                        Through the installed command: open the folder you are in\nfastkraken --mcp                  Serve an authorized local MCP client over stdin and stdout\nfastkraken --acceptance-wave-1    Replay the first 16 core Git scenarios in temporary repositories\nfastkraken --acceptance-wave-2    Replay 13 stash, merge, reset and revert scenarios\nfastkraken --acceptance-wave-3    Replay five sync scenarios against local bare remotes\nfastkraken --acceptance-gap-NN    Run additional acceptance suite NN (01 to 13)\nfastkraken --acceptance-overview  Replay the scenarios for the Overview of many repositories\nfastkraken --acceptance-reader    Replay the scenarios for reading changes locally\nfastkraken --acceptance-folders   Replay the scenarios for choosing folders and files in the window\nfastkraken --acceptance-split     Replay the scenarios for splitting a commit into several\nfastkraken --measure repository   Measure a read-only walkthrough\nfastkraken --measure-edits        Measure staging and committing in a new temporary repo\nAppend -offscreen to a measure option to time native scene builds without display presentation."
         );
         #[cfg(feature = "remote")]
         println!("{}\nfastkraken --acceptance-browser   Replay the scenarios for browser access, on free ports", serve::HELP);
@@ -2461,6 +2489,7 @@ mod tests {
         assert_eq!(unknown(&["--acceptance-overview"]), None);
         assert_eq!(unknown(&["--acceptance-reader"]), None);
         assert_eq!(unknown(&["--acceptance-folders"]), None);
+        assert_eq!(unknown(&["--acceptance-split"]), None);
         assert_eq!(unknown(&["--acceptance-browser"]).is_none(), cfg!(feature = "remote"));
         assert_eq!(unknown(&["--acceptance-readers"]).as_deref(), Some("--acceptance-readers"));
         assert_eq!(unknown(&["--acceptance-overviews"]).as_deref(), Some("--acceptance-overviews"));

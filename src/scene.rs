@@ -45,6 +45,24 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             let row = argument.split('/').next().and_then(|row| row.parse().ok()).unwrap_or(0);
             Some(Action::RebaseEditor(crate::rebase_editor::Action::Set(row, choice)))
         }
+        "splitplan" => {
+            let (index, script) = argument.split_once(':').unwrap_or((argument, ""));
+            let commit = index.parse::<usize>().ok().and_then(|index| tab.ui.history.get(index)).map(|row| row.oid.clone());
+            match (commit, std::fs::read_to_string(script)) {
+                (Some(commit), Ok(script)) => crate::split::rehearsal::pose(tab, commit, script, cx),
+                _ => eprintln!("Cannot read the plan: {step}"),
+            }
+            None
+        }
+        "splitrow" => Some(Action::SplitCommit(crate::split::view::Action::Highlight(index))),
+        "splitopen" => Some(Action::SplitCommit(crate::split::view::Action::Toggle(index))),
+        "splitmenu" => Some(Action::SplitCommit(crate::split::view::Action::Pop { what: crate::split::view::Pop::Move, row: None, at: None })),
+        "splitto" => Some(Action::SplitCommit(crate::split::view::Action::Move(match index {
+            0 => crate::split::editor::To::New,
+            at => crate::split::editor::To::Part(at - 1),
+        }))),
+        "splitmessage" => Some(Action::SplitCommit(crate::split::view::Action::Edit(None))),
+        "splitapply" => Some(Action::SplitCommit(crate::split::view::Action::Apply)),
         "imove" => Some(Action::RebaseEditor(crate::rebase_editor::Action::Shift(if index == 0 { -1 } else { 1 }))),
         "cfile" => tab
             .ui
@@ -663,6 +681,7 @@ pub fn drive(handle: crate::tabs::Front, scene: String, cx: &App) {
                 && !tab.loading_page
                 && !tab.ui.search.loading()
                 && !tab.ui.blame.reading()
+                && tab.ui.split.settled()
                 && (!tab.ui.reader.open() || tab.ui.reader.settled())
                 && !tab.ui.amend.as_ref().is_some_and(|amend| amend.original.is_none())
         };

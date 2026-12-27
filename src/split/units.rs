@@ -69,6 +69,7 @@ impl fmt::Display for Id {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
     Pieces,
+    #[cfg_attr(not(test), allow(dead_code))]
     Whole,
 }
 
@@ -163,6 +164,7 @@ impl File {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn form(&self) -> Form {
         if self.text.is_some() { self.form } else { Form::Whole }
     }
@@ -185,6 +187,7 @@ pub(crate) struct Cut {
 }
 
 impl Cut {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn regroup(&mut self, file: usize, form: Form) {
         if let Some(file) = self.files.get_mut(file) {
             file.form = form;

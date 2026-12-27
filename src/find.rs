@@ -199,7 +199,7 @@ pub(crate) fn here(ui: &Ui) -> Option<Surface> {
         return None;
     }
     match view::centre(ui) {
-        Centre::Diff | Centre::FileHistory | Centre::Blame | Centre::Browse if view::diff_shown(ui) && crate::image_diff::showing(ui).is_none() => {
+        Centre::Diff | Centre::FileHistory | Centre::Blame | Centre::Browse | Centre::SplitCommit if view::diff_shown(ui) && crate::image_diff::showing(ui).is_none() => {
             Some(Surface::Diff)
         }
         Centre::Resolver => Some(Surface::Resolver),

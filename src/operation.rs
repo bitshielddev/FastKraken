@@ -1324,6 +1324,7 @@ pub(crate) fn disturbs(action: &view::Action) -> bool {
         }
         A::Autostash(action) => matches!(action, crate::autostash::Action::Toggle),
         A::RebaseEditor(action) => !action.writes(),
+        A::SplitCommit(action) => !action.writes(),
         A::Picked(action) => action.picks(),
         A::Lines(action) => action.picks(),
         A::ViewChanges

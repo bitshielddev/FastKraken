@@ -754,6 +754,9 @@ pub(crate) fn availability(ui: &Ui, way: Way) -> Availability {
     if ui.repo.is_empty() {
         return Availability::Hidden;
     }
+    if let Some(availability) = crate::split::view::undoing(ui, way == Way::Undo) {
+        return availability;
+    }
     let Some(entry) = ui.journal.last(way) else {
         return Availability::Disabled(match way {
             Way::Undo => NOTHING_TO_UNDO,
@@ -776,6 +779,9 @@ pub(crate) fn availability(ui: &Ui, way: Way) -> Availability {
 }
 
 pub(crate) fn title(ui: &Ui, way: Way) -> String {
+    if ui.split.open() {
+        return format!("{} edit", way.verb());
+    }
     match ui.journal.last(way) {
         Some(entry) => format!("{} {}", way.verb(), entry.title),
         None => way.verb().to_owned(),
@@ -788,7 +794,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         Group::Reverse,
         |ui, _| title(ui, Way::Undo),
         |ui, target, _| if on_repo(ui, target) { availability(ui, Way::Undo) } else { Availability::Hidden },
-        |_, _| Some(view::Action::Journal(Action::Undo(None))),
+        |ui, _| {
+            Some(match ui.split.open() {
+                true => view::Action::SplitCommit(crate::split::view::Action::Undo),
+                false => view::Action::Journal(Action::Undo(None)),
+            })
+        },
     )
     .keys("cmd-z")
     .words(&["undo", "take back", "last action", "reflog"]),
@@ -797,7 +808,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         Group::Reverse,
         |ui, _| title(ui, Way::Redo),
         |ui, target, _| if on_repo(ui, target) { availability(ui, Way::Redo) } else { Availability::Hidden },
-        |_, _| Some(view::Action::Journal(Action::Redo(None))),
+        |ui, _| {
+            Some(match ui.split.open() {
+                true => view::Action::SplitCommit(crate::split::view::Action::Redo),
+                false => view::Action::Journal(Action::Redo(None)),
+            })
+        },
     )
     .keys("cmd-shift-z")
     .words(&["redo", "do again"]),
@@ -806,7 +822,7 @@ pub(crate) const COMMANDS: &[Command] = &[
 pub(crate) fn menu_rows(ui: &Ui) -> [(String, bool); 2] {
     [Way::Undo, Way::Redo].map(|way| match availability(ui, way) {
         Availability::Enabled => (title(ui, way), true),
-        Availability::Disabled(reason) if reason != NOTHING_TO_UNDO && reason != NOTHING_TO_REDO => (reason, false),
+        Availability::Disabled(reason) if !ui.split.open() && reason != NOTHING_TO_UNDO && reason != NOTHING_TO_REDO => (reason, false),
         _ => (way.verb().to_owned(), false),
     })
 }

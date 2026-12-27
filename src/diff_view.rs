@@ -435,7 +435,10 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
     let texts = picture.is_none() && module.is_none();
     let blaming = crate::blame::showing(ui);
     let browsing = crate::browse::showing_file(ui);
-    let header = if blaming {
+    let splitting = crate::split::view::showing(ui);
+    let header = if splitting {
+        split_header(ui, cx)
+    } else if blaming {
         blame_header(ui, cx)
     } else if browsing {
         browse_header(ui, cx)
@@ -518,7 +521,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
                 d.child(mode_control(mode, cx))
             })
             .when(texts, |d| d.child(options_control(ui, file_view, cx)))
-            .when(texts && !doc.lines.is_empty() && !(file_view && layout.changes.is_empty()), |d| d.child(change_buttons(cx)))
+            .when(texts && !doc.lines.is_empty() && !(file_view && layout.changes.is_empty()), |d| d.child(change_buttons(true, cx)))
             .child(kit::icon_btn(
                 "close-diff",
                 "x",
@@ -528,6 +531,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
             ))
     };
     let list_id = match &ui.selection {
+        _ if splitting => crate::split::view::list_id(ui),
         _ if blaming => format!("blame-{:?}-{:?}", ui.blame.blamed(), ui.blame.resolved()),
         _ if browsing => format!("browse-{:?}-{:?}", ui.browse.rev(), ui.browse.chosen()),
         Some(Selection::File { path, staged }) => {
@@ -699,6 +703,7 @@ pub(super) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> 
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .when(crate::split::view::updating(ui), |d| d.opacity(0.5))
                 .child(lines)
                 .on_children_prepainted(move |bounds, window, cx| {
                     let Some(width) = bounds.first().map(|bounds| bounds.size.width) else { return };
@@ -743,6 +748,45 @@ fn blame_header<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         .child(crate::blame::button(ui, cx))
         .when(!ui.diff.lines.is_empty(), |d| d.child(options_control(ui, true, cx)))
         .child(kit::icon_btn("close-blame", "x", "Back to where you were (Esc)", Action::Blame(crate::blame::Action::Close), cx))
+}
+
+fn split_header<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
+    let (title, from) = crate::split::view::diff_title(ui);
+    let lines = !ui.diff.lines.is_empty();
+    div()
+        .min_h(px(34.))
+        .flex_shrink_0()
+        .pl_3()
+        .pr_2()
+        .py_1()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .gap_y_1()
+        .bg(rgb(palette().panel))
+        .border_b_1()
+        .border_color(rgb(palette().line))
+        .child(kit::fit(title).size(12.5).weight(FontWeight::SEMIBOLD).cut(kit::Cut::Start))
+        .when_some(from, |d, from| {
+            d.child(kit::fit(format!("from {from}")).size(11.5).color(palette().text_3).cut(kit::Cut::Start))
+        })
+        .when(crate::split::view::updating(ui) && lines, |d| {
+            d.child(kit::spinner("split-updating")).child(kit::muted("Updating…"))
+        })
+        .child(kit::grow())
+        .when(lines, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(change_buttons(false, cx))
+                    .child(mode_control(ui.shown_mode(), cx)),
+            )
+        })
+        .child(options_control(ui, false, cx))
 }
 
 fn browse_header<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
@@ -943,8 +987,9 @@ fn options_control<T: Desk>(ui: &Ui, file_view: bool, cx: &Context<T>) -> Div {
         .child(toggle("diff-wrap", "Wrap", "Wrap long lines to the width of the diff", Choice::Wrap))
 }
 
-fn change_buttons<T: Desk>(cx: &Context<T>) -> Div {
+fn change_buttons<T: Desk>(keyed: bool, cx: &Context<T>) -> Div {
     use crate::diff_options::Action as Show;
+    let named = |text: &str, id: &str| if keyed { crate::commands::tip_with_keys(text, id) } else { text.to_owned() };
     div()
         .flex()
         .items_center()
@@ -952,11 +997,11 @@ fn change_buttons<T: Desk>(cx: &Context<T>) -> Div {
         .child(kit::icon_btn(
             "previous-change",
             "chevron-up",
-            "Previous change (⌥↑)",
+            named("Previous change", "view.previous-change"),
             Action::DiffOptions(Show::Previous),
             cx,
         ))
-        .child(kit::icon_btn("next-change", "chevron-down", "Next change (⌥↓)", Action::DiffOptions(Show::Next), cx))
+        .child(kit::icon_btn("next-change", "chevron-down", named("Next change", "view.next-change"), Action::DiffOptions(Show::Next), cx))
 }
 
 fn showing_marks(ui: &Ui) -> Vec<crate::scrollbar::Mark> {

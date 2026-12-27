@@ -69,6 +69,7 @@ pub(crate) struct Editor {
     plan: Plan,
     mended: Mended,
     units: HashMap<Id, (usize, usize)>,
+    changes: usize,
     rows: Vec<Row>,
     counts: Vec<Count>,
     waiting: Count,
@@ -79,6 +80,7 @@ pub(crate) struct Editor {
     past: Vec<Step>,
     future: Vec<Step>,
     note: Option<String>,
+    problem: Option<String>,
 }
 
 fn lines_of(unit: &Unit, file: &File) -> (usize, usize) {
@@ -142,6 +144,7 @@ impl Editor {
             source,
             plan,
             mended,
+            changes: units.len(),
             units,
             rows: Vec::new(),
             counts: Vec::new(),
@@ -153,6 +156,7 @@ impl Editor {
             past: Vec::new(),
             future: Vec::new(),
             note: None,
+            problem: None,
         };
         editor.recount();
         editor.settle_on(editor.plan.unplaced.is_empty().then_some(0));
@@ -230,7 +234,7 @@ impl Editor {
         format!(
             "{} from {} in {}",
             counted(self.plan.parts.len(), "commit", "commits"),
-            counted(self.source.cut.units().count(), "change", "changes"),
+            counted(self.changes, "change", "changes"),
             counted(self.source.cut.files.len(), "file", "files"),
         )
     }
@@ -257,7 +261,7 @@ impl Editor {
     }
 
     pub(crate) fn problem(&self) -> Option<String> {
-        self.plan.problem(&self.source.cut)
+        self.problem.clone()
     }
 
     fn cut(&self) -> &Cut {
@@ -292,6 +296,7 @@ impl Editor {
     fn recount(&mut self) {
         self.counts = self.plan.parts.iter().map(|part| self.count(&part.units)).collect();
         self.waiting = self.count(&self.plan.unplaced);
+        self.problem = self.plan.problem(&self.source.cut);
     }
 
     fn taken_before(&self, place: Option<usize>) -> HashSet<Id> {
@@ -423,6 +428,7 @@ impl Editor {
     }
 
     pub(crate) fn toggle(&mut self, index: usize) {
+        let before = self.place;
         self.highlight(index);
         match self.current() {
             Some(Row::File(listed)) if listed.changes > 1 => {
@@ -433,7 +439,7 @@ impl Editor {
                 self.relist();
             }
             Some(Row::Unplaced | Row::Part(_)) => {
-                self.folded = !self.folded;
+                self.folded = self.place == before && !self.folded;
                 self.relist();
                 self.highlighted = self.head();
             }
@@ -564,6 +570,7 @@ impl Editor {
         self.remember();
         let part = &mut self.plan.parts[at];
         (part.summary, part.body) = (summary, body);
+        self.problem = self.plan.problem(&self.source.cut);
         true
     }
 

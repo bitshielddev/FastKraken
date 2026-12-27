@@ -74,6 +74,7 @@ pub(crate) const COMMANDS: &[Command] = {
                     Centre::Blame => "Close blame",
                     Centre::Browse => "Close the file browser",
                     Centre::RebaseEditor => "Cancel the interactive rebase",
+                    Centre::SplitCommit => "Cancel the split",
                     Centre::Search | Centre::History => "Close tab",
                 }
                 .into()
@@ -93,6 +94,7 @@ pub(crate) const COMMANDS: &[Command] = {
                     Centre::Blame => view::Action::Blame(crate::blame::Action::Close),
                     Centre::Browse => view::Action::Browse(crate::browse::Action::Close),
                     Centre::RebaseEditor => view::Action::RebaseEditor(crate::rebase_editor::Action::Cancel),
+                    Centre::SplitCommit => view::Action::SplitCommit(crate::split::view::Action::Cancel),
                     Centre::Search | Centre::History => view::Action::Tabs(Action::Close(None)),
                 })
             },
@@ -208,7 +210,7 @@ fn movable(_: &Ui, target: &Target, cx: &App, by: isize) -> Availability {
 }
 
 fn covered(ui: &Ui) -> bool {
-    matches!(view::centre(ui), Centre::Activity | Centre::Reader | Centre::Diff | Centre::FileHistory | Centre::Blame | Centre::Browse | Centre::Resolver | Centre::Chooser)
+    matches!(view::centre(ui), Centre::Activity | Centre::SplitCommit | Centre::Reader | Centre::Diff | Centre::FileHistory | Centre::Blame | Centre::Browse | Centre::Resolver | Centre::Chooser)
 }
 
 pub(crate) fn refusal(ui: &Ui) -> Option<String> {
@@ -1128,7 +1130,7 @@ impl Workspace {
     fn close_many(&mut self, keep: EntityId, ids: Vec<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.position(keep) else { return };
         self.bring(at, window, cx);
-        let mut busy = 0;
+        let (mut busy, mut splitting) = (0, 0);
         for id in ids {
             let Some(index) = self.position(id) else { continue };
             if is_overview(self.tabs[index].read(cx)) {
@@ -1138,22 +1140,29 @@ impl Workspace {
                 busy += 1;
                 continue;
             }
+            if self.tabs[index].read(cx).ui.split.open() {
+                splitting += 1;
+                continue;
+            }
             self.remove(index, cx);
         }
         if let Some(index) = self.position(keep) {
             self.front = index;
         }
         self.bring(self.front, window, cx);
-        if busy > 0 {
-            let kept = match busy {
-                1 => "1 tab is".to_owned(),
-                n => format!("{n} tabs are"),
-            };
-            let notice = crate::notice::Notice::new(
-                Tone::Info,
-                format!("{kept} still busy, so it stayed open"),
-                "Close it when its job has finished.",
-            );
+        let kept = |count: usize| match count {
+            1 => "1 tab is".to_owned(),
+            n => format!("{n} tabs are"),
+        };
+        let told = [
+            (busy, "still busy, so it stayed open", "Close it when its job has finished."),
+            (splitting, "in the middle of a split, so it stayed open", "Finish or cancel the split first."),
+        ];
+        for (count, why, next) in told {
+            if count == 0 {
+                continue;
+            }
+            let notice = crate::notice::Notice::new(Tone::Info, format!("{} {why}", kept(count)), next);
             let front = self.front().clone();
             front.update(cx, |tab, cx| {
                 tab.ui.notices.show(notice);
@@ -1238,6 +1247,11 @@ impl Workspace {
         if let Some(reason) = refusal(&tab.read(cx).ui) {
             self.bring(index, window, cx);
             tab.update(cx, |tab, cx| tab.refuse(reason, cx));
+            return;
+        }
+        if tab.read(cx).ui.split.open() {
+            self.bring(index, window, cx);
+            tab.update(cx, |tab, cx| crate::split::view::ask_to_leave(tab, crate::split::view::Leaving::Tab, cx));
             return;
         }
         if self.tabs.len() == 1 + usize::from(self.pinned(cx)) {

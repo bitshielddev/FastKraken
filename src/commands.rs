@@ -298,6 +298,7 @@ pub(crate) fn all() -> impl Iterator<Item = &'static Command> {
         crate::pick::COMMANDS,
         crate::rebase::COMMANDS,
         crate::rebase_editor::COMMANDS,
+        crate::split::view::COMMANDS,
         crate::operation::COMMANDS,
         crate::conflict::COMMANDS,
         crate::reverse::COMMANDS,
@@ -584,6 +585,7 @@ pub(crate) fn entries_of(ui: &Ui, open: &view::Menu, cx: &App) -> Vec<Entry> {
         Menu::Object { target, .. } => menu(ui, target, cx),
         Menu::Labels { oid, .. } => hidden_labels(ui, oid, cx),
         Menu::Pair { branch, remote, .. } => paired_labels(ui, branch, remote, cx),
+        Menu::Split { what, .. } => crate::split::view::entries(ui, *what, cx),
     }
 }
 
@@ -932,6 +934,9 @@ pub(crate) fn not_about(ui: &Ui, id: &str) -> String {
     }
     if crate::reader::showing(ui) {
         return "Close Reader to use that command".to_owned();
+    }
+    if let Some(reason) = crate::split::view::blocks(ui) {
+        return reason;
     }
     if let Target::File { path, side } = Target::current(ui) {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();

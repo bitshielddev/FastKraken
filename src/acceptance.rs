@@ -40,6 +40,7 @@ mod publishing;
 mod publishing_mock;
 mod reader;
 mod reversals;
+mod splitting;
 mod stashes;
 mod upstream;
 mod walkthrough;
@@ -92,6 +93,8 @@ const FOLDERS: &[&str] = &[
     "FLD01", "FLD02", "FLD03", "FLD04", "FLD05", "FLD06", "FLD07", "FLD08", "FLD09", "FLD10", "FLD11", "FLD12", "FLD13", "FLD14",
 ];
 
+const SPLIT: &[&str] = &["SPL01", "SPL02", "SPL03", "SPL04", "SPL05", "SPL06", "SPL07", "SPL08", "SPL09", "SPL10", "SPL11"];
+
 const GAP_WAVES: &[(u8, &[&str])] =
     &[
         (1, &["GAP0101", "GAP0102", "GAP0103", "GAP0104", "GAP0110", "GAP0105", "GAP0106", "GAP0107", "GAP0111", "GAP0108", "GAP0112", "GAP0113", "GAP0114", "GAP0115", "GAP0109"]),
@@ -118,6 +121,7 @@ pub enum Wave {
     Overview,
     Reader,
     Folders,
+    Split,
     #[cfg(feature = "remote")]
     Browser,
     Gap(u8),
@@ -135,6 +139,7 @@ impl Wave {
             Self::Overview => "--acceptance-overview".into(),
             Self::Reader => "--acceptance-reader".into(),
             Self::Folders => "--acceptance-folders".into(),
+            Self::Split => "--acceptance-split".into(),
             #[cfg(feature = "remote")]
             Self::Browser => "--acceptance-browser".into(),
             Self::Gap(phase) => format!("--acceptance-gap-{phase:02}"),
@@ -159,6 +164,7 @@ impl Wave {
             Self::Overview,
             Self::Reader,
             Self::Folders,
+            Self::Split,
             #[cfg(feature = "remote")]
             Self::Browser,
             #[cfg(feature = "publish-replay")]
@@ -176,6 +182,7 @@ impl Wave {
             Self::Overview => OVERVIEW,
             Self::Reader => READER,
             Self::Folders => FOLDERS,
+            Self::Split => SPLIT,
             #[cfg(feature = "remote")]
             Self::Browser => BROWSER,
             Self::Three => &["OBS14", "OBS15", "OBS16", "EXT14", "EXT15"],
@@ -986,6 +993,7 @@ pub fn run(wave: Wave) {
                     Wave::Overview => replay.overview(&sandbox).await,
                     Wave::Reader => replay.reader(&sandbox).await,
                     Wave::Folders => replay.folders(&sandbox).await,
+                    Wave::Split => replay.splitting(&sandbox).await,
                     #[cfg(feature = "remote")]
                     Wave::Browser => replay.browser(&sandbox).await,
                     Wave::Gap(phase) => replay.gap(phase, &sandbox).await,

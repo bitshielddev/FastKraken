@@ -332,6 +332,7 @@ fn capture_tab(tab: &Tab) -> CapturedView {
             Centre::Browse => "file_browser",
             Centre::FileHistory => "file_history",
             Centre::RebaseEditor => "rebase_editor",
+            Centre::SplitCommit => "split_commit",
             Centre::Resolver => "conflict_resolver",
             Centre::Chooser => "conflict_chooser",
             Centre::Search => "search",

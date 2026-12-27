@@ -40,6 +40,10 @@ const SIDEBAR_MAX: f32 = 420.;
 const PANEL_MAX: f32 = 580.;
 const CENTRE_MIN: f32 = 290.;
 const DIVIDER_WIDTH: f32 = 5.;
+const SPLIT_MIN: f32 = 220.;
+const SPLIT_MAX: f32 = 640.;
+const SPLIT_WIDTH: f32 = 380.;
+const SPLIT_REST: f32 = 380.;
 const HEADINGS: f32 = 24.;
 const DIMMED: f32 = 0.4;
 
@@ -48,18 +52,24 @@ const DIMMED: f32 = 0.4;
 pub(crate) struct ColumnWidths {
     sidebar: f32,
     panel: f32,
+    #[serde(skip_serializing_if = "standard_split")]
+    split: f32,
+}
+
+fn standard_split(width: &f32) -> bool {
+    *width == SPLIT_WIDTH
 }
 
 impl Default for ColumnWidths {
     fn default() -> Self {
-        Self { sidebar: SIDEBAR_WIDTH, panel: PANEL_WIDTH }
+        Self { sidebar: SIDEBAR_WIDTH, panel: PANEL_WIDTH, split: SPLIT_WIDTH }
     }
 }
 
 impl ColumnWidths {
     #[cfg(test)]
     pub(crate) fn new(sidebar: f32, panel: f32) -> Self {
-        Self { sidebar, panel }
+        Self { sidebar, panel, ..Self::default() }
     }
 
     pub(crate) fn sanitized(self) -> Self {
@@ -69,6 +79,7 @@ impl ColumnWidths {
         Self {
             sidebar: clamp(self.sidebar, SIDEBAR_MIN, SIDEBAR_MAX, SIDEBAR_WIDTH),
             panel: clamp(self.panel, PANEL_MIN, PANEL_MAX, PANEL_WIDTH),
+            split: clamp(self.split, SPLIT_MIN, SPLIT_MAX, SPLIT_WIDTH),
         }
     }
 
@@ -85,6 +96,7 @@ impl ColumnWidths {
         Self {
             sidebar: SIDEBAR_MIN + (self.sidebar - SIDEBAR_MIN) * available / extra,
             panel: PANEL_MIN + (self.panel - PANEL_MIN) * available / extra,
+            split: self.split,
         }
     }
 
@@ -100,6 +112,7 @@ impl ColumnWidths {
                 widths.panel = (viewport - x - DIVIDER_WIDTH / 2.)
                     .clamp(PANEL_MIN, (budget - widths.sidebar).max(PANEL_MIN).min(PANEL_MAX));
             }
+            Column::Split => {}
         }
         widths
     }
@@ -122,6 +135,7 @@ pub(crate) struct Shown {
 pub(crate) enum Column {
     Sidebar,
     Panel,
+    Split,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +188,10 @@ pub enum Menu {
         remote: OsString,
         at: Point<Pixels>,
     },
+    Split {
+        what: crate::split::view::Pop,
+        at: Point<Pixels>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +219,10 @@ impl Surface {
                 (Menu::Labels { oid: open, .. }, Menu::Labels { oid, .. }) => open == oid,
                 _ => false,
             },
+            (
+                Self::Menu(Menu::Split { what: crate::split::view::Pop::Move, .. }),
+                Action::SplitCommit(crate::split::view::Action::Pop { what: crate::split::view::Pop::Move, row: None, .. }),
+            ) => true,
             (Self::Branches, Action::Refs(crate::refs::Action::ToggleList))
             | (Self::PullOptions, Action::Sync(crate::sync::Action::ToggleOptions))
             | (Self::PushBranch, Action::Publish(crate::publish::Action::PushBranch))
@@ -644,6 +666,7 @@ pub enum Action {
     Rebase(crate::rebase::Action),
     Rewrite(crate::rewrite::Action),
     RebaseEditor(crate::rebase_editor::Action),
+    SplitCommit(crate::split::view::Action),
     Autostash(crate::autostash::Action),
     Appearance(crate::appearance::Action),
     Zoom(crate::zoom::Action),
@@ -859,6 +882,7 @@ pub struct Ui {
     pub(crate) lfs: crate::lfs::State,
     pub(crate) sparse: crate::sparse::State,
     pub(crate) rebase_editor: crate::rebase_editor::State,
+    pub(crate) split: crate::split::view::State,
     pub(crate) chrome_drawn: bool,
 }
 
@@ -974,6 +998,7 @@ impl Ui {
             lfs: Default::default(),
             sparse: Default::default(),
             rebase_editor: Default::default(),
+            split: Default::default(),
             chrome_drawn: false,
             diff_layout: DiffLayout::default(),
             diff_mode: settings.diff_mode,
@@ -1068,6 +1093,7 @@ impl Ui {
 
     pub(crate) fn replace_diff(&mut self, doc: DiffDoc, layout: DiffLayout) {
         self.syntax.stop();
+        self.split.displaced();
         self.diff = doc;
         self.diff_layout = layout;
         self.split_pan = ScrollHandle::new();
@@ -1258,7 +1284,7 @@ impl Ui {
     }
 
     pub(crate) fn shown(&self) -> Shown {
-        Shown { sidebar: !self.sidebar_hidden, panel: !self.panel_hidden }
+        Shown { sidebar: !self.sidebar_hidden, panel: !self.panel_hidden && !self.split.open() }
     }
 
     pub(crate) fn columns_drawn(&self, viewport: f32) -> (f32, f32, f32) {
@@ -3143,6 +3169,7 @@ fn detached_note<T: Desk>(app: &T, warning: &'static str, cx: &mut Context<T>) -
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Centre {
     Activity,
+    SplitCommit,
     Reader,
     Resolver,
     Chooser,
@@ -3161,6 +3188,7 @@ pub(crate) fn diff_shown(ui: &Ui) -> bool {
         Centre::FileHistory => crate::file_history::shows_diff(ui),
         Centre::Blame => true,
         Centre::Browse => crate::browse::shows_file(ui),
+        Centre::SplitCommit => crate::split::view::shows_diff(ui),
         _ => false,
     }
 }
@@ -3174,6 +3202,8 @@ pub(crate) fn centre(ui: &Ui) -> Centre {
     let browsing = !crate::operation::owns_panel(ui);
     if ui.activity.open() {
         Centre::Activity
+    } else if ui.split.open() {
+        Centre::SplitCommit
     } else if ui.reader.open() {
         Centre::Reader
     } else if ui.blame.open() {
@@ -3241,6 +3271,7 @@ fn context_menu<T: Desk>(app: &T, cx: &mut Context<T>) -> Option<impl IntoElemen
         ),
         Menu::Labels { at, .. } => (*at, 220.),
         Menu::Pair { at, .. } => (*at, 260.),
+        Menu::Split { at, .. } => (*at, 320.),
         Menu::Repo | Menu::Reader | Menu::CommitActions => return None,
     };
     let surface = commands::surface(commands::entries_of(ui, open, cx), width, ui.menu_cursor, cx);
@@ -3273,7 +3304,14 @@ pub(crate) fn resize_column<T: Desk>(
 ) {
     let viewport = unzoomed(window.viewport_size().width);
     let before = app.ui().columns.fit(viewport);
-    let after = before.dragged(column, viewport, unzoomed(x));
+    let after = match column {
+        Column::Split => {
+            let shown = app.ui().shown();
+            let left = if shown.sidebar { before.sidebar + DIVIDER_WIDTH } else { 0. };
+            ColumnWidths { split: split_within(viewport - left, unzoomed(x) - left - DIVIDER_WIDTH / 2.), ..before }
+        }
+        _ => before.dragged(column, viewport, unzoomed(x)),
+    };
     if before != after {
         app.ui_mut().columns = after;
         crate::settings::Memory::update(cx, |memory| memory.columns = Some(after));
@@ -3281,12 +3319,21 @@ pub(crate) fn resize_column<T: Desk>(
     }
 }
 
-fn divider<T: Desk>(column: Column, cx: &Context<T>) -> impl IntoElement + use<T> {
+fn split_within(room: f32, width: f32) -> f32 {
+    width.clamp(SPLIT_MIN, (room - DIVIDER_WIDTH - SPLIT_REST).clamp(SPLIT_MIN, SPLIT_MAX))
+}
+
+pub(crate) fn split_width(ui: &Ui, viewport: f32) -> f32 {
+    split_within(ui.columns_drawn(viewport).1, ui.columns.split)
+}
+
+pub(crate) fn divider<T: Desk>(column: Column, cx: &Context<T>) -> impl IntoElement + use<T> {
     let tab = cx.weak_entity();
     div()
         .id(match column {
             Column::Sidebar => "sidebar-divider",
             Column::Panel => "details-divider",
+            Column::Split => "split-divider",
         })
         .w(px(DIVIDER_WIDTH))
         .h_full()
@@ -3401,6 +3448,8 @@ pub fn render<T: Desk>(
             if crate::reader::text_shown(ui) { "Desk Reader DiffText" } else { "Desk Reader" }
         } else if ui.help.sheet() == Some(crate::help::Sheet::Reader) {
             "Desk ReaderHelp"
+        } else if crate::split::view::keyed(ui) {
+            if crate::diff_select::focused(ui) { "Desk SplitCommit DiffText" } else { "Desk SplitCommit" }
         } else if crate::diff_select::focused(ui) {
             "Desk DiffText"
         } else if crate::rebase_editor::keyed(ui) {
@@ -3575,6 +3624,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Lines(crate::lines::Action::Clear), w, cx);
             } else if diff_shown(ui) && crate::diff_select::current(ui).is_some() {
                 app.dispatch(Action::Text(crate::diff_select::Action::Clear), w, cx);
+            } else if centre(ui) == Centre::SplitCommit {
+                app.dispatch(Action::SplitCommit(crate::split::view::Action::Cancel), w, cx);
             } else if centre(ui) == Centre::Blame {
                 app.dispatch(Action::Blame(crate::blame::Action::Back), w, cx);
             } else if centre(ui) == Centre::FileHistory {
@@ -3677,6 +3728,7 @@ pub fn render<T: Desk>(
             Centre::Blame => crate::blame::render(app, window, cx),
             Centre::Browse => crate::browse::render(app, window, cx),
             Centre::RebaseEditor => crate::rebase_editor::render(app, cx),
+            Centre::SplitCommit => crate::split::view::render(app, window, cx),
             Centre::Search => crate::search::results(app, cx),
             Centre::History => history(app, ui.columns_drawn(viewport).1, cx),
         };
@@ -3773,6 +3825,15 @@ mod tests {
         assert_eq!(renamed_row_origin(&files, Path::new("new.txt"), false), None);
         assert_eq!(renamed_row_origin(&files, Path::new("copy.txt"), true), None);
         assert_eq!(renamed_row_origin(&files, Path::new("old.txt"), true), None);
+    }
+
+    #[test]
+    fn the_list_beside_a_diff_gives_way_in_a_narrow_window_and_keeps_its_width_in_a_wide_one() {
+        assert_eq!(split_within(1200., SPLIT_WIDTH), SPLIT_WIDTH);
+        assert_eq!(split_within(690., SPLIT_WIDTH), 690. - DIVIDER_WIDTH - SPLIT_REST);
+        assert_eq!(split_within(300., SPLIT_WIDTH), SPLIT_MIN);
+        assert_eq!(split_within(4000., 3000.), SPLIT_MAX);
+        assert_eq!(split_within(1200., 10.), SPLIT_MIN);
     }
 
     #[test]

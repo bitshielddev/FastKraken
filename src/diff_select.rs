@@ -170,12 +170,16 @@ fn present(ui: &Ui, column: Column) -> bool {
     }
 }
 
+fn placed(ui: &Ui, chosen: &Chosen) -> bool {
+    ui.selection == chosen.selection && (chosen.selection.is_some() || crate::split::view::shows_diff(ui))
+}
+
 fn held(ui: &Ui) -> Option<&Chosen> {
     let chosen = ui.text.chosen.as_ref()?;
     let same = match chosen.column {
         Column::Resolver(pane) => ui.merge.text_key(pane) == Some(chosen.fingerprint),
         Column::Reader | Column::Prose => crate::reader::text_key(ui) == Some(chosen.fingerprint),
-        column => column.shown(ui.shown_mode()) && chosen.selection.is_some() && ui.selection == chosen.selection,
+        column => column.shown(ui.shown_mode()) && placed(ui, chosen),
     };
     (same && present(ui, chosen.column)).then_some(chosen)
 }
@@ -369,7 +373,7 @@ pub(crate) fn everything(doc: &impl Lines, column: Column) -> Option<(Spot, Spot
 pub(crate) fn reloaded(ui: &mut Ui) {
     let kept = ui.text.chosen.as_ref().is_some_and(|chosen| {
         chosen.column.apart()
-            || (chosen.selection.is_some() && ui.selection == chosen.selection && chosen.fingerprint == ui.diff.fingerprint())
+            || (placed(ui, chosen) && chosen.fingerprint == ui.diff.fingerprint())
     });
     if !kept {
         ui.text.chosen = None;
@@ -378,9 +382,9 @@ pub(crate) fn reloaded(ui: &mut Ui) {
     }
 }
 
-fn fingerprint(ui: &Ui, selection: &Selection) -> u64 {
+fn fingerprint(ui: &Ui, selection: &Option<Selection>) -> u64 {
     match &ui.text.chosen {
-        Some(chosen) if !chosen.column.apart() && chosen.selection.as_ref() == Some(selection) => chosen.fingerprint,
+        Some(chosen) if !chosen.column.apart() && chosen.selection == *selection => chosen.fingerprint,
         _ => ui.diff.fingerprint(),
     }
 }
@@ -409,9 +413,12 @@ fn choose(ui: &mut Ui, column: Column, anchor: Spot, head: Spot) {
             (None, key)
         }
         _ => {
-            let Some(selection) = ui.selection.clone() else { return };
+            let selection = ui.selection.clone();
+            if selection.is_none() && !crate::split::view::shows_diff(ui) {
+                return;
+            }
             let fingerprint = fingerprint(ui, &selection);
-            (Some(selection), fingerprint)
+            (selection, fingerprint)
         }
     };
     ui.text.chosen = Some(Chosen { selection, fingerprint, column, anchor, head });

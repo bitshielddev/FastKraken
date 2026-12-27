@@ -152,6 +152,12 @@ fn choose(tab: &mut Tab, selection: &Selection, window: &mut Window, cx: &mut Co
     }
 }
 
+pub(crate) fn land_on(tab: &mut Tab, oid: String, cx: &mut Context<Tab>) {
+    let selection = Selection::Commit(oid.clone());
+    tab.choose(selection.clone(), cx);
+    show(tab, selection, oid, cx);
+}
+
 fn show(tab: &mut Tab, selection: Selection, oid: String, cx: &mut Context<Tab>) {
     if tab.ui.selection.as_ref() != Some(&selection) || tab.repo.is_none() {
         return;

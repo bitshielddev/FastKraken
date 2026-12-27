@@ -602,6 +602,10 @@ pub(crate) fn start(tab: &mut Tab, cx: &mut Context<Tab>) {
         crate::repos::peek::reload(tab, cx);
         return;
     }
+    if tab.ui.split.open() {
+        crate::split::view::reload(tab, cx);
+        return;
+    }
     let (Some(repo), Some(selection)) = (tab.repo.clone(), tab.ui.selection.clone()) else { return };
     let working = if tab.ui.diff.file.is_some() {
         crate::file_view::working_root(&tab.ui.diff, &repo.root)

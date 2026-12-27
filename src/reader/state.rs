@@ -157,11 +157,11 @@ pub(super) struct Open {
     stop: Arc<AtomicBool>,
     brush: Brush,
     focus: Option<FocusHandle>,
-    under: [bool; 14],
+    under: [bool; 15],
 }
 
 impl Open {
-    pub(super) fn new(scope: Scope, hidden: usize, focus: Option<FocusHandle>, under: [bool; 14]) -> Self {
+    pub(super) fn new(scope: Scope, hidden: usize, focus: Option<FocusHandle>, under: [bool; 15]) -> Self {
         Self {
             scope,
             hidden,
@@ -567,7 +567,7 @@ pub(crate) fn dismiss(ui: &mut Ui) {
     ui.reader.looking = false;
 }
 
-fn covered(ui: &Ui) -> [bool; 14] {
+fn covered(ui: &Ui) -> [bool; 15] {
     [
         ui.diff_open,
         ui.search.open(),
@@ -583,6 +583,7 @@ fn covered(ui: &Ui) -> [bool; 14] {
         ui.stash.options_open(),
         ui.commit_options.picking(),
         ui.author_picker.open(),
+        ui.split.open(),
     ]
 }
 
@@ -652,6 +653,9 @@ pub(crate) fn hides(ui: &Ui, action: &view::Action) -> Option<&'static str> {
 }
 
 pub(crate) fn refusal(ui: &Ui) -> Option<String> {
+    if let Some(reason) = crate::split::view::blocks(ui) {
+        return Some(reason);
+    }
     if ui.rebase_editor.open() {
         return Some("Finish or cancel the interactive rebase first".to_owned());
     }

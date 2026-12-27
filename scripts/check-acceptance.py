@@ -22,6 +22,7 @@ OVERVIEW_SCENARIOS = 63
 READER_SCENARIOS = 10
 FOLDER_SCENARIOS = 14
 BROWSER_SCENARIOS = 10
+SPLIT_SCENARIOS = 11
 
 
 def waves():
@@ -34,6 +35,7 @@ def waves():
     yield "--acceptance-reader", "reader"
     yield "--acceptance-folders", "folders"
     yield "--acceptance-browser", "browser"
+    yield "--acceptance-split", "split"
 
 
 def limit(wave):
@@ -48,7 +50,7 @@ def check(output):
     } | {
         f"{suite}{n:02}"
         for suite, size in (("OVW", OVERVIEW_SCENARIOS), ("RDR", READER_SCENARIOS), ("FLD", FOLDER_SCENARIOS),
-                            ("BRW", BROWSER_SCENARIOS))
+                            ("BRW", BROWSER_SCENARIOS), ("SPL", SPLIT_SCENARIOS))
         for n in range(1, size + 1)
     }
     executable = APP / "MacOS/fastkraken"
