@@ -6,7 +6,8 @@ use super::{
     manifest::{Mistake, Origin},
     material::{Finding, Key, Material, Part, Refused, Spot, Why},
     places::Side,
-    proposal::{Proposal, broken_off},
+    approval::broken_off,
+    proposal::Proposal,
     request::{Changed, Outgoing, Refusal, Request, Tally, refused},
     *,
 };

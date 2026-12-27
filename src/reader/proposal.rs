@@ -1,5 +1,6 @@
 use super::{
     Local, Resolved, Scope,
+    approval::{Roll, broken_off},
     article::{Article, Block, Kind, Words},
     brief::Format,
     courier::{Account, Courier, Flight, Help, Leash, Model, Offer, Order, Stage, Told},
@@ -21,14 +22,13 @@ use crate::{
     notice::Notice,
     pull_request::Known,
     settings::{Settings, settings},
+    theme::ROW,
     view::{self, Tone, Ui},
 };
-use gpui::{Context, FocusHandle, Pixels, ScrollHandle, Window, point};
+use gpui::{Context, Window};
 use std::{
-    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -101,10 +101,7 @@ pub(super) struct Proposal {
     pub(super) picking: bool,
     unlisted: bool,
     pub(super) sending: Sending,
-    pub(super) scroll: ScrollHandle,
-    pub(super) stops: Vec<[FocusHandle; 2]>,
-    pub(super) followed: Cell<Option<usize>>,
-    pub(super) pressed: Rc<Cell<bool>>,
+    pub(super) roll: Roll<2>,
     leash: Option<Leash>,
     gone: Option<Gone>,
     resolved: Resolved,
@@ -116,14 +113,6 @@ pub(super) struct Proposal {
 
 fn since(error: Option<&Told>) -> Told {
     error.map_or_else(|| AFTER.to_owned().into(), |error| error.and(AFTER))
-}
-
-pub(super) fn broken_off(why: &str, stage: Stage, service: &str) -> String {
-    match stage {
-        Stage::Preparing => format!("{why} Nothing was sent."),
-        Stage::Sending => format!("{why} Part of the changes may already have reached {service}."),
-        _ => format!("{why} {service} may still count what it had written toward your usage."),
-    }
 }
 
 fn ticket() -> u64 {
@@ -152,10 +141,7 @@ impl Proposal {
             picking: false,
             unlisted: false,
             sending: Sending::Waiting,
-            scroll: ScrollHandle::new(),
-            stops: Vec::new(),
-            followed: Cell::new(None),
-            pressed: Rc::default(),
+            roll: Roll::new(ROW),
             leash: None,
             gone: None,
             resolved,
@@ -179,7 +165,7 @@ impl Proposal {
 
     fn say(&mut self, told: impl Into<Told>) {
         self.told = Some(told.into());
-        self.scroll.set_offset(point(Pixels::ZERO, Pixels::ZERO));
+        self.roll.to_top();
     }
 
     fn charge(&mut self, payer: Payer) {
@@ -334,7 +320,10 @@ impl State {
         open.proposing().filter(|proposal| proposal.ready())?.request(&open.scope, &self.limits)
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
     pub(crate) fn courier(&self) -> Option<Arc<dyn Courier>> {
         self.courier.clone()
     }
@@ -400,7 +389,7 @@ impl Preview<'_> {
     }
 
     pub(crate) fn scrolled(&self) -> (f32, f32) {
-        (-f32::from(self.0.scroll.offset().y), f32::from(self.0.scroll.max_offset().y))
+        self.0.roll.scrolled()
     }
 
     pub(crate) fn standing(&self, limits: &Limits) -> String {
@@ -457,11 +446,11 @@ impl Preview<'_> {
 
     pub(crate) fn seen(&self) -> Option<(Range<usize>, usize)> {
         let count = proposal_page::rows(self.0.material.as_ref()?).len();
-        Some((proposal_page::visible(self.0, count), count))
+        Some((self.0.roll.visible(count), count))
     }
 
     pub(crate) fn focused(&self, window: &Window) -> Option<(usize, bool)> {
-        proposal_page::focused(self.0, window).map(|row| (row, proposal_page::in_view(self.0, row)))
+        self.0.roll.focused(window).map(|row| (row, self.0.roll.in_view(row)))
     }
 
     pub(crate) fn includes(&self, key: &Key) -> bool {
@@ -595,8 +584,7 @@ fn gather(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
             proposal.reading = false;
             match read {
                 Ok(material) => {
-                    let stops = proposal_page::stops(&material);
-                    proposal.stops.resize_with(stops.max(proposal.stops.len()), || std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
+                    proposal.roll.hold(proposal_page::rows(&material).len(), cx);
                     proposal.material = Some(material);
                 }
                 Err(refused) => proposal.refused = Some(refused),
@@ -953,7 +941,7 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         Step::Models(on) => {
             proposal.picking = on;
             if on {
-                proposal.scroll.set_offset(point(Pixels::ZERO, Pixels::ZERO));
+                proposal.roll.to_top();
             }
         }
         Step::Model(model) => pick(tab, &model, cx),
@@ -989,14 +977,5 @@ pub(super) fn key(open: &mut Open, action: Keyed) {
     if proposal.exact.is_some() {
         return steer::scroll(open, action);
     }
-    let (scroll, most) = (&proposal.scroll, f32::from(proposal.scroll.max_offset().y));
-    let (top, height) = (-f32::from(scroll.offset().y), f32::from(scroll.bounds().size.height));
-    let wanted = match action {
-        Keyed::Step(by) => top + by as f32 * 48.,
-        Keyed::Page(by) => top + by as f32 * height * 0.9,
-        Keyed::Home | Keyed::First => 0.,
-        Keyed::End | Keyed::Last => most,
-        _ => return,
-    };
-    scroll.set_offset(point(Pixels::ZERO, Pixels::from(-wanted.clamp(0., most))));
+    proposal.roll.key(action);
 }
