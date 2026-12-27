@@ -23,6 +23,7 @@ const DENIED: &[&str] = &[
     "chatpass_v2_invalid_authorization_context",
 ];
 const REPLY: u64 = 64 * 1024;
+const NAMED: [&str; 3] = ["x-request-id", "x-oai-request-id", "openai-request-id"];
 pub(super) const SENDS: usize = 3;
 const CAPABILITY: &str = "subscription_sharing_unsupported_capability";
 const SHAPED: [&str; 4] = ["json_schema", "response_format", "text.format", "structured output"];
@@ -228,9 +229,9 @@ pub(super) fn interrupted(task: Task, sends: usize, why: &str, who: &str) -> Tro
     Trouble::new(Kind::Cut, format!("{} {why}", wording::of(task).stopped), format!("{} {}", counted(who), once(task, sends)))
 }
 
-fn garbled(task: Task, who: &str) -> Trouble {
+fn garbled(task: Task, who: &str, why: String) -> Trouble {
     let what = format!("{who}'s answer was not in the form FastKraken expects, {}.", wording::of(task).unread);
-    Trouble::new(Kind::Cut, what, format!("{} If it keeps happening, this version of FastKraken may no longer match {who}'s service.", counted(who)))
+    Trouble::new(Kind::Cut, what, format!("{} If it keeps happening, this version of FastKraken may no longer match {who}'s service.", counted(who))).answered(why)
 }
 
 fn ended(asked: &Asked, sends: usize, end: End, request: Option<&str>, own: Option<&str>) -> Result<String, Trouble> {
@@ -267,7 +268,7 @@ fn ended(asked: &Asked, sends: usize, end: End, request: Option<&str>, own: Opti
             format!("{} {}", words.briefer, counted(who)),
         )),
         End::Blank => Err(Trouble::new(Kind::Cut, format!("{who} sent nothing but empty space for a long time, so the answer was stopped there."), format!("{} {}", counted(who), once(asked.task, sends)))),
-        End::Garbled => Err(garbled(asked.task, who)),
+        End::Garbled(why) => Err(garbled(asked.task, who, why)),
     }
 }
 
@@ -440,7 +441,8 @@ impl Service {
         let mut response = answer.map_err(|error| unreached(asked.task, flight.sends(), &error, began, gone, own))?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
-        let (request, kind) = (header("x-request-id").as_deref().and_then(code), header("content-type").unwrap_or_default());
+        let request = NAMED.iter().find_map(|name| header(name).as_deref().and_then(code));
+        let kind = header("content-type").map(|kind| clean(kind.split(';').next().unwrap_or_default().trim(), &[asked.bearer]));
         if status != 200 {
             let wait = wait(&response);
             let bytes = response.body_mut().with_config().limit(REPLY).read_to_vec().unwrap_or_default();
@@ -452,18 +454,15 @@ impl Service {
             let trouble = refused(asked, &said, wait);
             return if shaped && turns_down_shape(status, &told, &said, asked.means) { Ok(Reply::Unshaped(trouble)) } else { Err(trouble) };
         }
-        if !kind.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")) {
-            return Err(garbled(asked.task, who).traced_at(own, request.as_deref()));
-        }
         if let Some(request) = &request {
             flight.trace(traced(own, request));
         }
-        let end = listen(asked, response, patience, flight, route, who);
+        let end = listen(asked, response, patience, flight, route, who, kind.as_deref().filter(|kind| !kind.is_empty()));
         end.and_then(|end| ended(asked, flight.sends(), end, request.as_deref(), own)).map(Reply::Whole).map_err(|trouble| trouble.traced_at(own, request.as_deref()))
     }
 }
 
-fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flight: &Flight, route: Route, who: &str) -> Result<End, Trouble> {
+fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flight: &Flight, route: Route, who: &str, kind: Option<&str>) -> Result<End, Trouble> {
     let secrets = [asked.bearer];
     let writing = Writing::new(asked.longest, &secrets);
     let writing = if asked.shape == Shape::Free { writing } else { writing.shaped() };
@@ -476,6 +475,10 @@ fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flig
             return Err(cancelled(asked.task));
         }
         match read {
+            Ok(0) if !writing.begun() && events.foreign() => {
+                let kind = kind.map(|kind| format!(", but {kind}")).unwrap_or_default();
+                return Ok(End::Garbled(format!("It was not a stream of events{kind}.")));
+            }
             Ok(0) => return writing.closed().ok_or_else(|| interrupted(asked.task, flight.sends(), "The connection ended early.", who)),
             Ok(count) => {
                 let end = events.take(&part[..count], |name, data| writing.hear(name, data));

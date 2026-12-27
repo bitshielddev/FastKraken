@@ -556,9 +556,13 @@ fn malformed(body: &Value, plan: bool) -> Option<(u16, Value)> {
     checks.iter().find(|(_, right)| !right).and_then(|(name, _)| wrong(name))
 }
 
-fn perform(stream: &mut TcpStream, script: &Script, stage: &Mutex<Stage>, stop: &AtomicBool) -> io::Result<()> {
-    let heads: String = script.heads.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
-    write!(stream, "HTTP/1.1 {} Replay\r\n{heads}Content-Type: {}\r\nx-request-id: req_written\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", script.status, script.kind)?;
+fn perform(stream: &mut TcpStream, script: &Script, plan: bool, stage: &Mutex<Stage>, stop: &AtomicBool) -> io::Result<()> {
+    let own = script.heads.iter().any(|(name, _)| name.ends_with("request-id"));
+    let id = (!own).then(|| ("x-request-id", "req_written".to_owned()));
+    let heads: String = script.heads.iter().chain(&id).map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+    let unnamed = script.kind.is_empty() || (plan && script.kind.starts_with("text/event-stream"));
+    let kind = if unnamed { String::new() } else { format!("Content-Type: {}\r\n", script.kind) };
+    write!(stream, "HTTP/1.1 {} Replay\r\n{heads}{kind}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n", script.status)?;
     for act in &script.acts {
         match act {
             Act::Say(bytes) => {
@@ -591,7 +595,7 @@ fn attend(stream: &mut TcpStream, time: Duration, over: impl Fn() -> bool) -> io
 
 fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &AtomicBool, chat: bool) -> io::Result<()> {
     let body: Value = serde_json::from_str(&asked.body).unwrap_or(Value::Null);
-    let (script, at) = {
+    let (script, plan, at) = {
         let mut stage = lock(stage);
         let token = asked.authorization.as_deref();
         let bearer = stage.carried(token);
@@ -613,9 +617,9 @@ fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &A
             None => stage.scripts.pop_front().unwrap_or_else(|| if chat { Script::chat(&stage.article) } else { Script::article(&stage.article) }),
         };
         stage.generations.push(Generation { bearer, body, text: asked.body.clone(), status: script.status, hung_up: false });
-        (script, stage.generations.len() - 1)
+        (script, bearer == Bearer::Plan, stage.generations.len() - 1)
     };
-    let performed = perform(&mut stream, &script, stage, stop);
+    let performed = perform(&mut stream, &script, plan, stage, stop);
     if performed.is_err() {
         lock(stage).generations[at].hung_up = true;
     }

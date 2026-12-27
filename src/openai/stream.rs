@@ -1,4 +1,4 @@
-use super::trouble::Said;
+use super::trouble::{Said, code};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -6,6 +6,7 @@ const EVENT: usize = 8 * 1024 * 1024;
 const WHOLE: usize = 64 * 1024 * 1024;
 const BLANK: usize = 4 * 1024;
 const MARK: &[u8] = b"\xef\xbb\xbf";
+const FIELDS: [&[u8]; 4] = [b"event", b"data", b"id", b"retry"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum End {
@@ -15,7 +16,16 @@ pub(super) enum End {
     Short(String),
     Long,
     Blank,
-    Garbled,
+    Garbled(String),
+}
+
+fn unread(name: &str) -> End {
+    End::Garbled(code(name).map_or_else(|| "One event in it could not be read.".to_owned(), |name| format!("The event {name} in it could not be read.")))
+}
+
+fn split(line: &[u8]) -> (&[u8], &[u8]) {
+    let at = line.iter().position(|byte| *byte == b':').unwrap_or(line.len());
+    (&line[..at], line.get(at + 1..).unwrap_or_default())
 }
 
 #[derive(Default)]
@@ -26,6 +36,7 @@ pub(super) struct Events {
     filled: bool,
     returned: bool,
     started: bool,
+    foreign: bool,
     taken: usize,
 }
 
@@ -33,7 +44,7 @@ impl Events {
     pub(super) fn take(&mut self, bytes: &[u8], mut heard: impl FnMut(&str, &str) -> Option<End>) -> Option<End> {
         self.taken += bytes.len();
         if self.taken > WHOLE {
-            return Some(End::Garbled);
+            return Some(End::Garbled("It was longer than FastKraken reads.".to_owned()));
         }
         for &byte in bytes {
             let returned = std::mem::replace(&mut self.returned, byte == b'\r');
@@ -43,7 +54,7 @@ impl Events {
             if byte != b'\n' && byte != b'\r' {
                 self.line.push(byte);
                 if self.line.len() + self.data.len() > EVENT {
-                    return Some(End::Garbled);
+                    return Some(End::Garbled("One event in it was longer than FastKraken reads.".to_owned()));
                 }
                 continue;
             }
@@ -52,6 +63,10 @@ impl Events {
             }
         }
         None
+    }
+
+    pub(super) fn foreign(&self) -> bool {
+        self.foreign || !FIELDS.iter().any(|field| field.starts_with(split(&self.line).0))
     }
 
     fn ended(&mut self, heard: &mut impl FnMut(&str, &str) -> Option<End>) -> Option<End> {
@@ -64,13 +79,12 @@ impl Events {
             if !std::mem::take(&mut self.filled) {
                 return None;
             }
-            let Ok(data) = std::str::from_utf8(&data) else { return Some(End::Garbled) };
+            let Ok(data) = std::str::from_utf8(&data) else { return Some(unread(&name)) };
             return heard(&name, data);
         }
-        let at = line.iter().position(|byte| *byte == b':').unwrap_or(line.len());
-        let value = line.get(at + 1..).unwrap_or_default();
+        let (field, value) = split(&line);
         let value = value.strip_prefix(b" ").unwrap_or(value);
-        match &line[..at] {
+        match field {
             b"event" => self.name = String::from_utf8_lossy(value).into_owned(),
             b"data" => {
                 if std::mem::replace(&mut self.filled, true) {
@@ -78,7 +92,8 @@ impl Events {
                 }
                 self.data.extend_from_slice(value);
             }
-            _ => {}
+            b"" | b"id" | b"retry" => {}
+            _ => self.foreign = true,
         }
         None
     }
@@ -153,10 +168,10 @@ impl<'a> Writing<'a> {
         if self.chat {
             return self.chunk(data);
         }
-        if data.trim() == "[DONE]" {
+        if matches!(data.trim(), "" | "[DONE]") {
             return None;
         }
-        let Ok(event) = serde_json::from_str::<Value>(data) else { return Some(End::Garbled) };
+        let Ok(event) = serde_json::from_str::<Value>(data) else { return Some(unread(name)) };
         let place = (event["output_index"].as_u64().unwrap_or(0), event["content_index"].as_u64().unwrap_or(0));
         let kind = event["type"].as_str().unwrap_or(name);
         self.begun |= kind.starts_with("response.");
@@ -166,13 +181,13 @@ impl<'a> Writing<'a> {
                 self.parts.retain(|at, _| at.0 != place.0);
             }
             "response.output_text.delta" if !self.aside.contains(&place.0) => {
-                let Some(text) = event["delta"].as_str() else { return Some(End::Garbled) };
+                let Some(text) = event["delta"].as_str() else { return Some(unread(kind)) };
                 self.parts.entry(place).or_default().push_str(text);
                 self.count(text);
                 return self.over();
             }
             "response.output_text.done" if !self.aside.contains(&place.0) => {
-                let Some(text) = event["text"].as_str() else { return Some(End::Garbled) };
+                let Some(text) = event["text"].as_str() else { return Some(unread(kind)) };
                 self.parts.insert(place, text.to_owned());
                 return self.over();
             }
@@ -188,14 +203,17 @@ impl<'a> Writing<'a> {
     }
 
     fn chunk(&mut self, data: &str) -> Option<End> {
+        if data.trim().is_empty() {
+            return None;
+        }
         if data.trim() == "[DONE]" {
             return Some(self.finished());
         }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { return Some(End::Garbled) };
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else { return Some(unread("")) };
         if !chunk["error"].is_null() {
             return Some(self.failed(&chunk));
         }
-        let Some(choices) = chunk["choices"].as_array() else { return Some(End::Garbled) };
+        let Some(choices) = chunk["choices"].as_array() else { return Some(unread("")) };
         self.begun = true;
         for choice in choices.iter().filter(|choice| choice["index"].as_u64().unwrap_or(0) == 0) {
             let delta = &choice["delta"];
@@ -234,8 +252,9 @@ impl<'a> Writing<'a> {
     }
 
     fn completed(&mut self, response: &Value) -> End {
-        if response["status"].as_str().is_some_and(|status| status != "completed") {
-            return End::Garbled;
+        if let Some(status) = response["status"].as_str().filter(|status| *status != "completed") {
+            let status = code(status).unwrap_or_else(|| "FastKraken does not know".to_owned());
+            return End::Garbled(format!("It was called complete, with the status {status}."));
         }
         let told = spoken(&response["output"], "output_text", "text");
         let told = if told.iter().all(String::is_empty) { std::mem::take(&mut self.parts).into_values().collect() } else { told };

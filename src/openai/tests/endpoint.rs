@@ -219,7 +219,7 @@ fn chat_chunks_become_the_article_or_say_why_not() {
     assert_eq!(heard(&[declined, b"data: [DONE]\n\n".to_vec()].concat(), 7, 100).0, Some(End::Declined("I cannot.".to_owned())));
     assert!(matches!(heard(&chunk(&json!({"error": {"code": "server_error", "message": "Down"}})), 9, 100).0, Some(End::Failed(said)) if said.code.as_deref() == Some("server_error")));
     assert_eq!(heard(&said("a long, long answer"), 4, 5).0, Some(End::Long));
-    assert_eq!(heard(b"data: {\"neither\": 1}\n\n", 4, 5).0, Some(End::Garbled));
+    assert_eq!(heard(b"data: {\"neither\": 1}\n\n", 4, 5).0, Some(End::Garbled("One event in it could not be read.".to_owned())));
 
     let (end, mut writing) = heard(&[said("no end mark"), stopped("stop")].concat(), 8, 100);
     assert_eq!((end, writing.closed()), (None, Some(End::Whole("no end mark".to_owned()))), "a finished answer counts once the stream closes");

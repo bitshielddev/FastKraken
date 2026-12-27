@@ -48,7 +48,7 @@ fn a_stream_reads_the_same_however_it_is_cut_up() {
             assert_eq!(heard(&stream, size, 1_000), Some(End::Whole(ARTICLE.to_owned())), "{size}");
         }
     }
-    let lines = b"event: response.output_text.delta\ndata: {\"delta\":\ndata: \"two lines\"}\n\ndata: [DONE]\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n";
+    let lines = b"event: response.output_text.delta\ndata: {\"delta\":\ndata: \"two lines\"}\n\ndata: [DONE]\n\nevent: keepalive\ndata:\n\ndata\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n";
     assert_eq!(heard(lines, 1, 100), Some(End::Whole("two lines".to_owned())));
     assert_eq!(heard(&delta("no end"), 1, 100), None);
     let unfinished = finished();
@@ -80,9 +80,9 @@ fn nothing_but_a_completed_answer_of_a_fair_length_counts() {
     let short = |reason: &str| event(&json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": reason}}}));
     assert_eq!(heard(&[delta("half"), short("max_output_tokens")].concat(), 7, 100), Some(End::Short("max_output_tokens".to_owned())));
     let odd = event(&json!({"type": "response.completed", "response": {"status": "in_progress"}}));
-    assert_eq!(heard(&odd, 7, 100), Some(End::Garbled));
-    assert_eq!(heard(b"data: {\"type\": \n\n", 7, 100), Some(End::Garbled));
-    assert_eq!(heard(b"data: \"\xff\xfe\"\n\n", 7, 100), Some(End::Garbled));
+    assert_eq!(heard(&odd, 7, 100), Some(End::Garbled("It was called complete, with the status in_progress.".to_owned())));
+    assert_eq!(heard(b"event: response.created\ndata: {\"type\": \n\n", 7, 100), Some(End::Garbled("The event response.created in it could not be read.".to_owned())));
+    assert_eq!(heard(b"data: \"\xff\xfe\"\n\n", 7, 100), Some(End::Garbled("One event in it could not be read.".to_owned())));
     assert_eq!(heard(&[delta("0123456789"), delta("0"), finished()].concat(), 7, 10), Some(End::Long));
     assert_eq!(heard(&[delta("0123456789"), finished()].concat(), 7, 10), Some(End::Whole("0123456789".to_owned())));
     let late = event(&json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [{"type": "output_text", "text": "0123456789A"}]}]}}));
@@ -94,7 +94,7 @@ fn nothing_but_a_completed_answer_of_a_fair_length_counts() {
         assert_eq!(said.text(), "OpenAI stopped, server_error: “It broke”.");
     }
     let endless = [b"data: ".to_vec(), vec![b'a'; 9 * 1024 * 1024]].concat();
-    assert_eq!(heard(&endless, 65_536, 100), Some(End::Garbled), "one event may not grow without end");
+    assert_eq!(heard(&endless, 65_536, 100), Some(End::Garbled("One event in it was longer than FastKraken reads.".to_owned())), "one event may not grow without end");
 }
 
 struct Line {
@@ -183,8 +183,11 @@ fn every_way_a_stream_can_break_is_told_after_one_request() {
         (Script::streamed(started("<p>Half")), Kind::Cut, "ended early"),
         (Script::streamed([started("<p>Half"), vec![Act::Cut]].concat()), Kind::Cut, "stopped before its end"),
         (Script::streamed([started("<p>Half"), vec![Act::Wait(Duration::from_secs(3))]].concat()), Kind::Cut, "sent nothing more"),
-        (Script::streamed(vec![Act::Say(b"data: {oops\n\n".to_vec())]), Kind::Cut, "not in the form"),
-        (wrong(200, "text/html"), Kind::Cut, "not in the form"),
+        (Script::streamed(vec![Act::Say(b"data: {oops\n\n".to_vec())]), Kind::Cut, "One event in it could not be read."),
+        (Script::streamed(vec![Act::Say(b": waiting\n\neve".to_vec())]), Kind::Cut, "ended early"),
+        (wrong(200, "text/html"), Kind::Cut, "It was not a stream of events, but text/html."),
+        (wrong(200, ""), Kind::Cut, "It was not a stream of events."),
+        (Script { kind: "", ..Script::refused(200, &json!({"error": "no"})) }, Kind::Cut, "It was not a stream of events."),
         (wrong(502, "text/html"), Kind::Busy, "OpenAI answered 502"),
         (Script::article(&"long ".repeat(500)), Kind::Cut, "grew past 2.0 KB"),
         (short("max_output_tokens"), Kind::Cut, "longest one allowed"),
@@ -227,6 +230,27 @@ fn a_request_that_never_arrived_says_so_and_one_that_may_have_says_that() {
     let trouble = Service::for_test(&base).generate(&asked, &quick(), &Flight::new()).unwrap_err();
     assert!(trouble.kind == Kind::Unreachable && trouble.text().contains("could not send the request"), "{}", trouble.text());
     assert!(!trouble.text().contains("usage"), "{}", trouble.text());
+}
+
+#[test]
+fn an_answer_is_read_by_what_it_holds_and_not_by_what_it_is_called() {
+    for means in [Means::Plan, Means::Key] {
+        for kind in ["", "text/event-stream", "Text/Event-Stream; charset=utf-8", "text/plain", "application/octet-stream"] {
+            let line = Line::new(means);
+            assert_eq!(line.write(Script { kind, ..Script::article(ARTICLE) }, &quick()), Ok(ARTICLE.to_owned()), "{means:?} {kind:?}");
+            assert_eq!(line.generated(), 1);
+        }
+    }
+}
+
+#[test]
+fn the_id_openai_gave_a_request_is_found_under_each_of_its_labels() {
+    let line = Line::new(Means::Plan);
+    for label in ["x-request-id", "x-oai-request-id", "openai-request-id"] {
+        let script = Script { heads: vec![(label, "req_labelled".to_owned())], ..Script::streamed(started("<p>Half")) };
+        let trouble = line.write(script, &quick()).unwrap_err();
+        assert!(trouble.text().contains("OpenAI's ID for the request is req_labelled."), "{label}: {}", trouble.text());
+    }
 }
 
 fn read_head(stream: &mut std::net::TcpStream) {
