@@ -135,6 +135,12 @@ pub(crate) struct Text {
     pieces: Vec<Unit>,
 }
 
+impl Text {
+    pub(super) fn pieces(&self) -> &[Unit] {
+        &self.pieces
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct File {
     pub(crate) change: Change,

@@ -1,5 +1,6 @@
 pub(crate) mod build;
 pub(crate) mod carried;
+pub(crate) mod editor;
 pub(crate) mod plan;
 #[cfg(test)]
 mod tests;
@@ -288,6 +289,11 @@ pub(crate) fn open(repo: &Repository, commit: &str, branch: &str, seen: &Seen) -
     }))
 }
 
+pub(crate) struct Applied {
+    pub(crate) outcome: Outcome,
+    pub(crate) last: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Split {
     pub(crate) source: Arc<Source>,
@@ -299,7 +305,7 @@ impl Split {
         format!("Split '{}'", self.source.summary)
     }
 
-    pub(crate) fn apply(&self, repo: &Repository) -> std::result::Result<Outcome, Failure> {
+    pub(crate) fn apply(&self, repo: &Repository) -> std::result::Result<Applied, Failure> {
         let source = &self.source;
         let (branch, commit) = (&source.branch, source.commit.as_str());
         let (head_ref, tip) = attached(&source.seen).ok_or_else(|| NO_BRANCH.to_owned())?;
@@ -360,7 +366,7 @@ impl Split {
         let outcome = Outcome::titled(format!("Split one commit into {count}"), detail)
             .undone_as(self.undo_title())
             .moving(crate::journal::Mode::Soft);
-        Ok(crate::operation::backend::offer_force_push(repo, outcome))
+        Ok(Applied { outcome: crate::operation::backend::offer_force_push(repo, outcome), last })
     }
 }
 

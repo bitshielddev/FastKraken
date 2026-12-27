@@ -24,6 +24,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod editing;
+
 struct Dice(u64);
 
 impl Dice {
@@ -85,11 +87,11 @@ fn halves(cut: &Cut) -> Plan {
 }
 
 fn applied(repo: &Repository, source: &Arc<Source>, plan: Plan) -> Outcome {
-    Split { source: source.clone(), plan }.apply(repo).unwrap_or_else(|failure| panic!("{}", failure.text))
+    Split { source: source.clone(), plan }.apply(repo).unwrap_or_else(|failure| panic!("{}", failure.text)).outcome
 }
 
 fn stopped(repo: &Repository, source: &Arc<Source>, plan: Plan) -> String {
-    Split { source: source.clone(), plan }.apply(repo).expect_err("the split is refused").text
+    Split { source: source.clone(), plan }.apply(repo).err().expect("the split is refused").text
 }
 
 fn state(f: &Fixture) -> (Vec<u8>, String, String) {
@@ -427,7 +429,7 @@ fn undo_and_redo_move_only_the_branch_and_keep_staged_and_unsaved_work() {
     let (_, status, staged) = state(&f);
     let source = opened(&f.repo, &oids[1]);
     let split = Split { source: source.clone(), plan: halves(&source.cut) };
-    let entry = entry_of(&f.repo, |repo| split.apply(repo));
+    let entry = entry_of(&f.repo, |repo| split.apply(repo).map(|applied| applied.outcome));
     let after = oid(&f, "main");
     assert_ne!(after, oids[2]);
     assert_eq!(entry.title, "Split 'Cross the valley'");
