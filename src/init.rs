@@ -236,15 +236,13 @@ fn readme(root: &Path, branch: &str) -> Result<(), String> {
     first_commit(root, branch)
 }
 
+pub(crate) fn identified(mut command: std::process::Command, variable: &str) -> bool {
+    command.args(["-c", "user.useConfigOnly=true", "var", variable]);
+    repository::run(&mut command).is_ok_and(|output| output.status.success())
+}
+
 pub(crate) fn identity_problem(root: &Path) -> Option<String> {
-    let known = |variable: &str| {
-        repository::git_command(root)
-            .and_then(|mut command| {
-                command.args(["-c", "user.useConfigOnly=true", "var", variable]);
-                repository::run(&mut command).map_err(|error| error.to_string())
-            })
-            .is_ok_and(|output| output.status.success())
-    };
+    let known = |variable: &str| repository::git_command(root).is_ok_and(|command| identified(command, variable));
     (!known("GIT_AUTHOR_IDENT") || !known("GIT_COMMITTER_IDENT")).then(|| {
         format!("{README} is not committed: Git has no name and email for you yet. Add them in the commit panel, then commit it.")
     })

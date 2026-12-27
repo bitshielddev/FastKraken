@@ -436,7 +436,7 @@ fn names_people(lines: &[&str], at: usize, closing: bool) -> bool {
     (closing && known) || ((known || label.ends_with("-by") || SENDERS.contains(&label.as_str())) && addressed())
 }
 
-fn closing(lines: &[&str]) -> usize {
+pub(crate) fn closing(lines: &[&str]) -> usize {
     let blank = |line: &&str| line.trim().is_empty();
     let label = |at: usize, line: &str| labelled(line).is_some() || (at > 0 && margin(line) > 0) || line.starts_with("(cherry picked from commit ");
     let mut from = lines.len();
@@ -454,20 +454,25 @@ fn closing(lines: &[&str]) -> usize {
     }
 }
 
+pub(crate) fn people(lines: &[&str]) -> Vec<Range<usize>> {
+    let closing = closing(lines);
+    let (mut found, mut at) = (Vec::new(), 0);
+    while at < lines.len() {
+        let gone = if names_people(lines, at, at >= closing) { 1 + folded(lines, at) } else { 0 };
+        if gone > 0 {
+            found.push(at..at + gone);
+        }
+        at += gone.max(1);
+    }
+    found
+}
+
 fn said(message: &Message) -> (Vec<(u32, String)>, usize) {
     let lines: Vec<&str> = message.raw.trim_start_matches(['\n', '\r']).lines().collect();
-    let closing = closing(&lines);
-    let (mut people, mut kept, mut at) = (0, Vec::new(), 0);
-    while at < lines.len() {
-        if names_people(&lines, at, at >= closing) {
-            let gone = 1 + folded(&lines, at);
-            people += gone;
-            at += gone;
-        } else {
-            kept.push((at as u32 + 1, safe(lines[at])));
-            at += 1;
-        }
-    }
+    let named = people(&lines);
+    let people = named.iter().map(Range::len).sum();
+    let numbered = lines.iter().enumerate().filter(|(at, _)| !named.iter().any(|gone| gone.contains(at)));
+    let mut kept: Vec<(u32, String)> = numbered.map(|(at, line)| (at as u32 + 1, safe(line))).collect();
     while kept.last().is_some_and(|(_, line)| line.trim().is_empty()) {
         kept.pop();
     }

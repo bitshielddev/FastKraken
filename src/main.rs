@@ -115,6 +115,8 @@ mod sidebar;
 mod signing;
 mod sparse;
 mod spelling;
+#[cfg_attr(not(test), allow(dead_code))]
+mod split;
 mod start;
 mod stash;
 mod storage;

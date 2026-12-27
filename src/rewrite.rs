@@ -23,7 +23,7 @@ pub(crate) const ACROSS_MERGE: &str = "This range includes a merge. Rewriting ac
 const NOT_A_RUN: &str = "Pick commits that follow one another to squash them";
 const FIRST_COMMIT: &str = "This is the first commit, so there is none before it";
 const NEWEST_COMMIT: &str = "This is the newest commit, so there is none after it";
-const SHALLOW: &str = "The commit before this one was not fetched, as this is a shallow clone. Fetch the full history to rewrite it.";
+pub(crate) const SHALLOW: &str = "The commit before this one was not fetched, as this is a shallow clone. Fetch the full history to rewrite it.";
 const CANCELLED_OUT: &str = "Together these commits change nothing, so there is nothing to squash them into. Drop them instead.";
 const LISTED: usize = 12;
 
@@ -314,11 +314,11 @@ pub(crate) fn shallow_at(repo: &Repository, oid: &str) -> Result<bool, String> {
     }
 }
 
-fn same_tree(repo: &Repository, one: &str, other: &str) -> Result<bool, String> {
+pub(crate) fn same_tree(mut reading: std::process::Command, one: &str, other: &str) -> Result<bool, String> {
     validate_oid(one)?;
     validate_oid(other)?;
     let (one, other) = (format!("{one}^{{tree}}"), format!("{other}^{{tree}}"));
-    let trees = checked(repo.read_command().args(["rev-parse", &one, &other]))?;
+    let trees = checked(reading.args(["rev-parse", &one, &other]))?;
     let trees = String::from_utf8_lossy(&trees);
     let mut lines = trees.lines();
     Ok(lines.next().is_some_and(|tree| Some(tree) == lines.next()))
@@ -429,7 +429,7 @@ pub(crate) fn plan(
     }
     if kind == Kind::Squash
         && let (Some(base), Some(newest)) = (base.as_deref(), chosen.last())
-        && same_tree(repo, base, newest)?
+        && same_tree(repo.read_command(), base, newest)?
     {
         return Ok(Err(CANCELLED_OUT.to_owned()));
     }

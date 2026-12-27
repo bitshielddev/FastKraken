@@ -33,6 +33,7 @@ const PHASES: &[&str] = &[
     "Finding sources",
     "Downloading LFS objects",
     "Uploading LFS objects",
+    "Rewriting commits",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

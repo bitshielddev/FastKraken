@@ -20,7 +20,7 @@ mod look;
 mod manifest;
 mod mark;
 mod markdown;
-mod material;
+pub(crate) mod material;
 mod page;
 mod pieces;
 mod places;

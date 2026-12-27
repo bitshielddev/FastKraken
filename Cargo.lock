@@ -1465,6 +1465,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-linebreak",
+ "unicode-normalization",
  "unicode-segmentation",
  "ureq",
  "url",

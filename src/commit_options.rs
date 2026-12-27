@@ -376,7 +376,7 @@ pub(crate) fn draft_of(text: &str) -> Option<CommitDraft> {
     (!draft.summary.trim().is_empty() || !draft.description.trim().is_empty()).then_some(draft)
 }
 
-fn trailer_line(line: &str) -> bool {
+pub(crate) fn trailer_line(line: &str) -> bool {
     line.split_once(':').is_some_and(|(key, _)| {
         !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
@@ -389,6 +389,20 @@ fn last_paragraph(text: &str) -> &str {
     }
 }
 
+fn ends_in_trailers(text: &str) -> bool {
+    let trailers = last_paragraph(text);
+    trailers.lines().all(trailer_line)
+        && trailers.lines().any(|line| line.split_once(':').is_some_and(|(key, _)| key.contains('-')))
+}
+
+pub(crate) fn without_trailers(text: &str) -> (&str, &str) {
+    if !ends_in_trailers(text) {
+        return (text, "");
+    }
+    let trailers = last_paragraph(text);
+    (text[..text.len() - trailers.len()].trim_end(), trailers)
+}
+
 pub(crate) fn with_coauthor(description: &str, author: &Author) -> String {
     let trailer = author.trailer();
     let kept = description.trim_end();
@@ -398,10 +412,7 @@ pub(crate) fn with_coauthor(description: &str, author: &Author) -> String {
     if kept.is_empty() {
         return trailer;
     }
-    let trailers = last_paragraph(kept);
-    let joined = trailers.lines().all(trailer_line)
-        && trailers.lines().any(|line| line.split_once(':').is_some_and(|(key, _)| key.contains('-')));
-    if joined { format!("{kept}\n{trailer}") } else { format!("{kept}\n\n{trailer}") }
+    if ends_in_trailers(kept) { format!("{kept}\n{trailer}") } else { format!("{kept}\n\n{trailer}") }
 }
 
 pub(crate) fn coauthor(value: &str) -> Option<Author> {

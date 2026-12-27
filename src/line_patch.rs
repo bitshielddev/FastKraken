@@ -29,11 +29,11 @@ struct Row<'a> {
     newline: bool,
 }
 
-struct Range<'a> {
-    old: i64,
-    new: i64,
-    old_count: i64,
-    new_count: i64,
+pub(crate) struct Range<'a> {
+    pub(crate) old: i64,
+    pub(crate) new: i64,
+    pub(crate) old_count: i64,
+    pub(crate) new_count: i64,
     rest: &'a [u8],
 }
 
@@ -48,7 +48,7 @@ fn side(field: &[u8]) -> Option<(i64, i64)> {
     }
 }
 
-fn range(line: &[u8]) -> Option<Range<'_>> {
+pub(crate) fn range(line: &[u8]) -> Option<Range<'_>> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let rest = line.strip_prefix(b"@@ -")?;
     let space = rest.iter().position(|&b| b == b' ')?;

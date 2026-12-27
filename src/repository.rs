@@ -1312,16 +1312,20 @@ impl Repository {
     }
 
     pub(crate) fn blobs(&self, ids: &[String]) -> Result<std::collections::HashMap<String, Vec<u8>>> {
+        Self::objects(self.read_command(), "blob", ids)
+    }
+
+    pub(crate) fn objects(mut command: Command, wanted: &str, ids: &[String]) -> Result<std::collections::HashMap<String, Vec<u8>>> {
         let mut input = Vec::new();
         for id in ids {
             validate_oid(id)?;
             input.extend_from_slice(id.as_bytes());
             input.push(b'\n');
         }
-        let output = run_with_input(self.read_command().args(["cat-file", "--batch=%(objectname) %(objecttype) %(objectsize)"]), input)
+        let output = run_with_input(command.args(["cat-file", "--batch=%(objectname) %(objecttype) %(objectsize)"]), input)
             .map_err(|e| e.to_string())?;
         let output = successful(output)?;
-        let mut blobs = std::collections::HashMap::new();
+        let mut found = std::collections::HashMap::new();
         let mut rest = &output[..];
         while let Some(end) = rest.iter().position(|&b| b == b'\n') {
             let header = String::from_utf8_lossy(&rest[..end]).into_owned();
@@ -1331,11 +1335,11 @@ impl Repository {
             let size: usize = size.parse().map_err(|_| "Git listed an object without a size".to_owned())?;
             let content = rest.get(..size).ok_or("Git ended an object early")?;
             rest = rest.get(size + 1..).unwrap_or_default();
-            if kind == "blob" {
-                blobs.insert(id.to_owned(), content.to_vec());
+            if kind == wanted {
+                found.insert(id.to_owned(), content.to_vec());
             }
         }
-        Ok(blobs)
+        Ok(found)
     }
 
     pub fn stage_hunk(&self, diff: &Diff, index: usize) -> Result<()> {
@@ -1902,6 +1906,10 @@ pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
     successful(run(command).map_err(|e| format!("Run bundled Git: {e}"))?)
 }
 
+pub(crate) fn checked_recording_failure(command: &mut Command, input: Vec<u8>) -> Result<Vec<u8>> {
+    successful(run_recording_failure(command, input).map_err(|e| format!("Run bundled Git: {e}"))?)
+}
+
 pub(crate) const UNANSWERED: &str = "Git did not answer in time, so it was stopped.";
 
 pub(crate) fn unrecorded(command: &mut Command, deadline: std::time::Instant) -> Result<Vec<u8>> {
@@ -2086,6 +2094,14 @@ impl Run for Command {
 }
 
 pub(crate) fn run_with_input(command: &mut Command, input: Vec<u8>) -> std::io::Result<Output> {
+    fed(command, input, |_| true)
+}
+
+pub(crate) fn run_recording_failure(command: &mut Command, input: Vec<u8>) -> std::io::Result<Output> {
+    fed(command, input, |output| !output.status.success())
+}
+
+fn fed(command: &mut Command, input: Vec<u8>, recorded: impl Fn(&Output) -> bool) -> std::io::Result<Output> {
     let (started, at) = (std::time::Instant::now(), std::time::SystemTime::now());
     let result = (|| {
         let mut child = command
@@ -2102,7 +2118,9 @@ pub(crate) fn run_with_input(command: &mut Command, input: Vec<u8>) -> std::io::
             _ => Ok(output),
         }
     })();
-    crate::activity::record(command, started, at, &result);
+    if result.as_ref().map_or(true, recorded) {
+        crate::activity::record(command, started, at, &result);
+    }
     result
 }
 
