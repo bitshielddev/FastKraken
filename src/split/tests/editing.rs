@@ -204,11 +204,11 @@ fn what_was_mended_in_a_plan_is_told_until_the_first_edit() {
     let source = opened(&f.repo, &commit);
     let plan = planned(&source);
     let one = plan.parts[0].units[0];
-    let mended = Mended { missing: vec![one], repeated: Vec::new(), gathered: vec![one, one], dropped: 1 };
+    let mended = Mended { missing: vec![one], hidden: vec![one, one], gathered: vec![one, one], dropped: 1, ..Mended::default() };
     let mut editor = Editor::new(source, plan, mended);
     assert_eq!(
         editor.mended().unwrap(),
-        "1 change was missing from the plan. 2 changes were moved to stay with the changes they are tied to. 1 commit without changes was left out."
+        "1 change was missing from the plan. 2 changes were not shown to the model. 2 changes were moved to stay with the changes they are tied to. 1 commit without changes was left out."
     );
     editor.shift(1);
     assert_eq!(editor.mended(), None);

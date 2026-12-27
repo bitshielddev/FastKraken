@@ -32,6 +32,7 @@ pub(crate) struct Plan {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Mended {
     pub(crate) missing: Vec<Id>,
+    pub(crate) hidden: Vec<Id>,
     pub(crate) repeated: Vec<Id>,
     pub(crate) gathered: Vec<Id>,
     pub(crate) dropped: usize,

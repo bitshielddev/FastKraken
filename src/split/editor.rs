@@ -247,9 +247,10 @@ impl Editor {
         let told = |count: usize, rest: &str| {
             (count > 0).then(|| format!("{} {} {rest}", counted(count, "change", "changes"), were(count)))
         };
-        let Mended { missing, repeated, gathered, dropped } = &self.mended;
+        let Mended { missing, hidden, repeated, gathered, dropped } = &self.mended;
         let said: Vec<String> = [
             told(missing.len(), "missing from the plan."),
+            told(hidden.len(), "not shown to the model."),
             told(repeated.len(), "in the plan more than once."),
             told(gathered.len(), "moved to stay with the changes they are tied to."),
             (*dropped > 0).then(|| format!("{} without changes {} left out.", counted(*dropped, "commit", "commits"), were(*dropped))),

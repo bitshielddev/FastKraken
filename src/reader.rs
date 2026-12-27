@@ -89,4 +89,4 @@ pub(crate) use steer::{
 };
 pub(crate) use story::{atlas as atlas_article, other as other_article};
 pub(crate) use trail::Mode;
-pub(crate) use unseen::unseen;
+pub(crate) use unseen::{hidden, unseen};

@@ -72,7 +72,7 @@ fn spelled(before: &[char], c: char, next: Option<char>) -> bool {
     }
 }
 
-pub(super) fn hidden(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
     if text.is_ascii() {
         return Vec::new();
     }

@@ -1,4 +1,6 @@
 #[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod answer;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod asking;
 pub(crate) mod build;
 pub(crate) mod carried;
@@ -12,6 +14,8 @@ pub(crate) mod plan;
 pub(crate) mod request;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::asking::request_for;
 pub(crate) mod units;
 
 use crate::{

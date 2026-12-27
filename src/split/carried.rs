@@ -5,6 +5,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+const SETTLING: [&str; 9] = ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Line {
     pub(crate) text: String,
@@ -70,6 +72,17 @@ fn references(line: &str) -> Vec<String> {
     }
     found.sort();
     found.into_iter().map(|(_, text)| text).collect()
+}
+
+pub(super) fn settles(line: &str) -> bool {
+    let line = line.trim_start_matches([' ', '\t', '-', '*', '•']);
+    let (word, rest) = line.split_at(line.find(|c: char| !c.is_ascii_alphabetic() && c != '-').unwrap_or(line.len()));
+    let (word, labelled) = (word.to_ascii_lowercase(), rest.trim_start().starts_with(':'));
+    let value = rest.trim_start_matches([':', ' ', '\t']);
+    if word == "change-id" {
+        return labelled && !value.trim().is_empty();
+    }
+    SETTLING.contains(&word.as_str()) && pointed(value).is_some_and(|end| labelled || value[end..].trim_matches(['.', ')', ' ', '\t']).is_empty())
 }
 
 fn labelled(line: &str, whole: bool) -> bool {
