@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 const EVENT: usize = 8 * 1024 * 1024;
 const WHOLE: usize = 64 * 1024 * 1024;
+const BLANK: usize = 4 * 1024;
 const MARK: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub(super) enum End {
     Failed(Box<Said>),
     Short(String),
     Long,
+    Blank,
     Garbled,
 }
 
@@ -91,6 +93,7 @@ pub(super) struct Writing<'a> {
     apart: bool,
     begun: bool,
     chat: bool,
+    blank: Option<usize>,
     reason: Option<String>,
     secrets: &'a [&'a str],
 }
@@ -107,11 +110,15 @@ fn spoken(output: &Value, kind: &str, field: &str) -> Vec<String> {
 
 impl<'a> Writing<'a> {
     pub(super) fn new(longest: usize, secrets: &'a [&'a str]) -> Self {
-        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, begun: false, chat: false, reason: None, secrets }
+        Self { parts: BTreeMap::new(), aside: HashSet::new(), declined: String::new(), longest, words: 0, apart: true, begun: false, chat: false, blank: None, reason: None, secrets }
     }
 
     pub(super) fn chatting(self) -> Self {
         Self { chat: true, ..self }
+    }
+
+    pub(super) fn shaped(self) -> Self {
+        Self { blank: Some(0), ..self }
     }
 
     pub(super) fn closed(&mut self) -> Option<End> {
@@ -126,8 +133,11 @@ impl<'a> Writing<'a> {
         self.begun
     }
 
-    fn long(&self) -> bool {
-        self.parts.values().map(String::len).sum::<usize>() > self.longest
+    fn over(&self) -> Option<End> {
+        if self.parts.values().map(String::len).sum::<usize>() > self.longest {
+            return Some(End::Long);
+        }
+        self.blank.is_some_and(|run| run > BLANK).then_some(End::Blank)
     }
 
     fn count(&mut self, text: &str) {
@@ -135,6 +145,7 @@ impl<'a> Writing<'a> {
             let space = c.is_whitespace();
             self.words += usize::from(self.apart && !space);
             self.apart = space;
+            self.blank = self.blank.map(|run| if space { run + 1 } else { 0 });
         }
     }
 
@@ -158,12 +169,12 @@ impl<'a> Writing<'a> {
                 let Some(text) = event["delta"].as_str() else { return Some(End::Garbled) };
                 self.parts.entry(place).or_default().push_str(text);
                 self.count(text);
-                return self.long().then_some(End::Long);
+                return self.over();
             }
             "response.output_text.done" if !self.aside.contains(&place.0) => {
                 let Some(text) = event["text"].as_str() else { return Some(End::Garbled) };
                 self.parts.insert(place, text.to_owned());
-                return self.long().then_some(End::Long);
+                return self.over();
             }
             "response.refusal.delta" => self.declined.push_str(event["delta"].as_str().unwrap_or_default()),
             "response.refusal.done" => self.declined = event["refusal"].as_str().unwrap_or_default().to_owned(),
@@ -199,7 +210,7 @@ impl<'a> Writing<'a> {
                 self.reason = Some(reason.to_owned());
             }
         }
-        self.long().then_some(End::Long)
+        self.over()
     }
 
     fn finished(&mut self) -> End {

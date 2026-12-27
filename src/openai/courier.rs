@@ -1,9 +1,9 @@
 use super::{
-    generate::{Asked, cancelled, patience},
+    generate::{Asked, SENDS, cancelled, patience},
     office::{Choice, Connection, Health, Office, unusable},
     trouble::{Kind, Trouble},
 };
-use crate::reader::{Account, Answered, Courier, Flight, Help, Means, Model, Offer, Request, Told};
+use crate::reader::{Account, Answered, Courier, Flight, Help, Letter, Means, Model, Offer, Order, Told};
 use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct Connected {
@@ -89,8 +89,8 @@ impl Connected {
         }
     }
 
-    fn written(&self, request: &Request, flight: &Flight) -> Result<String, Told> {
-        let approved = request.identity.account();
+    fn written(&self, letter: &Letter, flight: &Flight) -> Result<String, Told> {
+        let approved = letter.account;
         let Some(model) = &approved.model else { return Err(Told::helped("No model is chosen. Nothing was sent.", Help::Model)) };
         self.stands(approved).map_err(|told| ending(told, false))?;
         let mut loan = self.office.lend(&approved.id).map_err(|trouble| ending(told(&trouble), false))?;
@@ -98,9 +98,9 @@ impl Connected {
         loop {
             self.same(&loan.connection, approved).and_then(|()| self.stands(approved)).map_err(|told| ending(told, renewed))?;
             if flight.stopped() {
-                return Err(told(&cancelled()));
+                return Err(told(&cancelled(letter.task)));
             }
-            let asked = Asked { means: loan.means, bearer: loan.bearer(), model, instruction: &request.instruction, input: &request.input, longest: request.longest };
+            let asked = Asked::new(loan.means, loan.bearer(), model, letter);
             let trouble = match loan.service.generate(&asked, &patience(), flight) {
                 Ok(text) => {
                     flight.whole();
@@ -108,7 +108,7 @@ impl Connected {
                 }
                 Err(trouble) => trouble,
             };
-            if trouble.kind == Kind::Doubted && !renewed {
+            if trouble.kind == Kind::Doubted && !renewed && flight.sends() < SENDS {
                 loan = self.office.lend_anew(&loan).map_err(|trouble| ending(told(&trouble), true))?;
                 renewed = true;
                 continue;
@@ -152,7 +152,7 @@ impl Courier for Connected {
         self.office.pick(&connection.id, model).map(drop).map_err(|trouble| trouble.text())
     }
 
-    fn send(&self, request: &Request, flight: &Flight) -> Answered {
-        self.written(request, flight).map(Some)
+    fn send(&self, order: Order, flight: &Flight) -> Answered {
+        self.written(&order.letter(), flight).map(Some)
     }
 }

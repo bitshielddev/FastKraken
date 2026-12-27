@@ -13,6 +13,7 @@ mod stream;
 mod tests;
 mod trouble;
 mod wire;
+mod wording;
 
 pub(crate) use form::{dialog, preferences};
 pub(crate) use generate::{Patience, hurry_replay};

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -106,6 +106,50 @@ pub(crate) enum Stage {
     Landed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Task {
+    Walkthrough,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Split,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape<'a> {
+    Free,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Json { name: &'a str, schema: &'a str },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Letter<'a> {
+    pub(crate) account: &'a Account,
+    pub(crate) instruction: &'a str,
+    pub(crate) input: &'a str,
+    pub(crate) longest: usize,
+    pub(crate) task: Task,
+    pub(crate) shape: Shape<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Order<'a> {
+    Walkthrough(&'a Request),
+}
+
+impl<'a> Order<'a> {
+    pub(crate) fn letter(self) -> Letter<'a> {
+        match self {
+            Self::Walkthrough(request) => Letter {
+                account: request.identity.account(),
+                instruction: &request.instruction,
+                input: &request.input,
+                longest: request.longest,
+                task: Task::Walkthrough,
+                shape: Shape::Free,
+            },
+        }
+    }
+}
+
 type HangUp = Box<dyn FnOnce() + Send>;
 
 struct Air {
@@ -113,6 +157,7 @@ struct Air {
     hang_up: Mutex<Option<HangUp>>,
     stage: Mutex<Stage>,
     trace: Mutex<Option<String>>,
+    sends: AtomicUsize,
     began: Instant,
 }
 
@@ -127,7 +172,7 @@ fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Flight {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Air { stop: AtomicBool::new(false), hang_up: Mutex::default(), stage: Mutex::default(), trace: Mutex::default(), began: Instant::now() }))
+        Self(Arc::new(Air { stop: AtomicBool::new(false), hang_up: Mutex::default(), stage: Mutex::default(), trace: Mutex::default(), sends: AtomicUsize::new(0), began: Instant::now() }))
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -188,6 +233,14 @@ impl Flight {
         *guard(&self.0.stage)
     }
 
+    pub(crate) fn leaves(&self) {
+        self.0.sends.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sends(&self) -> usize {
+        self.0.sends.load(Ordering::Acquire)
+    }
+
     pub(crate) fn trace(&self, sentence: String) {
         *guard(&self.0.trace) = Some(sentence);
     }
@@ -236,7 +289,7 @@ pub(crate) trait Courier: Send + Sync {
         Ok(())
     }
 
-    fn send(&self, request: &Request, flight: &Flight) -> Answered;
+    fn send(&self, order: Order, flight: &Flight) -> Answered;
 }
 
 type Answer = Box<dyn Fn(&Request) -> String + Send>;
@@ -323,8 +376,11 @@ impl Courier for Rehearsal {
         Ok(())
     }
 
-    fn send(&self, request: &Request, flight: &Flight) -> Answered {
-        guard(&self.sent).push(request.clone());
+    fn send(&self, order: Order, flight: &Flight) -> Answered {
+        match order {
+            Order::Walkthrough(request) => guard(&self.sent).push(request.clone()),
+        }
+        flight.leaves();
         flight.sent();
         let until = Instant::now() + PATIENCE;
         let mut held = guard(&self.held);
@@ -341,6 +397,8 @@ impl Courier for Rehearsal {
             return Err(failure);
         }
         flight.whole();
-        Ok(guard(&self.answer).as_ref().map(|answer| answer(request)))
+        Ok(match order {
+            Order::Walkthrough(request) => guard(&self.answer).as_ref().map(|answer| answer(request)),
+        })
     }
 }

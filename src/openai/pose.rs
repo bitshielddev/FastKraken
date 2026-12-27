@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     Tab,
-    reader::{Means, Model, Told},
+    reader::{Means, Model, Shape, Task, Told},
 };
 use gpui::{BorrowAppContext, Context};
 use std::{path::PathBuf, sync::Arc};
@@ -32,12 +32,12 @@ pub(crate) fn posed_refusal(what: &str) -> Option<Told> {
         "large" => (400, "context_length_exceeded", "Your input exceeds the context window of this model."),
         "ended" => (401, "invalid_token", "The token is not valid."),
         "denied" => (403, "insufficient_permissions", "You have insufficient permissions for this operation."),
-        "cut" => return Some(told(&interrupted("The connection ended early.", "OpenAI"))),
+        "cut" => return Some(told(&interrupted(Task::Walkthrough, "The connection ended early.", "OpenAI"))),
         _ => return None,
     };
     let means = if matches!(what, "funds" | "spend" | "denied") { Means::Key } else { Means::Plan };
     let model = Model { slug: "rehearsal-large".to_owned(), name: "Rehearsal Large".to_owned() };
-    let asked = Asked { means, bearer: "", model: &model, instruction: "", input: "", longest: 0 };
+    let asked = Asked { means, bearer: "", model: &model, instruction: "", input: "", longest: 0, task: Task::Walkthrough, shape: Shape::Free };
     Some(told(&refused(&asked, &said(status, code, message), None)))
 }
 

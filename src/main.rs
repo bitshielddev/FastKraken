@@ -272,7 +272,7 @@ impl Tab {
         done: impl FnOnce(&mut Self, Option<R>, &mut Context<Self>) + 'static,
     ) {
         let (say, heard) = async_channel::bounded(1);
-        let spawned = std::thread::Builder::new().name("walkthrough".into()).spawn(move || say.send_blocking(activity::traced(work)).is_ok());
+        let spawned = std::thread::Builder::new().name("asking".into()).spawn(move || say.send_blocking(activity::traced(work)).is_ok());
         cx.spawn(async move |tab, cx| {
             let (result, trail) = heard.recv().await.map_or_else(|_| (None, None), |(result, trail)| (Some(result), Some(trail)));
             let _ = tab.update(cx, |tab, cx| {

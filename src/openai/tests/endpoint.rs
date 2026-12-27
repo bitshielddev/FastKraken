@@ -1,12 +1,12 @@
 use super::*;
 use crate::{
-    acceptance::openai_mock::{Script, chunk},
+    acceptance::openai_mock::{Script, Unshaped, chunk},
     openai::{
         generate::{Asked, refused},
         stream::{End, Events, Writing},
         wire::{endpoint, named},
     },
-    reader::{Account, Help, Told},
+    reader::{Account, Help, Shape, Task, Told},
 };
 
 const ARTICLE: &str = "<h1>Contours</h1>\n<p>Every fifth line “speaks”.</p>";
@@ -44,7 +44,7 @@ impl Elsewhere {
     }
 
     fn send(&self) -> Result<String, Told> {
-        self.courier().send(&request_for(&self.account()), &Flight::new()).map(Option::unwrap)
+        self.courier().send(Order::Walkthrough(&request_for(&self.account())), &Flight::new()).map(Option::unwrap)
     }
 
     fn asked(&self, tail: &str) -> usize {
@@ -121,7 +121,7 @@ fn a_service_without_responses_is_written_to_by_chat_completions() {
     let line = Elsewhere::new("gateway/v1", true);
     line.courier().find_models().unwrap();
     let request = request_for(&line.account());
-    assert_eq!(line.courier().send(&request, &Flight::new()), Ok(Some(ARTICLE.to_owned())));
+    assert_eq!(line.courier().send(Order::Walkthrough(&request), &Flight::new()), Ok(Some(ARTICLE.to_owned())));
     assert_eq!(line.send(), Ok(ARTICLE.to_owned()));
     let generations = line.desk.fake.generations();
     assert_eq!(generations.iter().map(|made| (made.body["messages"].is_array(), made.status)).collect::<Vec<_>>(), [(true, 200); 2]);
@@ -133,12 +133,39 @@ fn a_service_without_responses_is_written_to_by_chat_completions() {
         "max_completion_tokens": 64_000,
     });
     assert_eq!(generations[0].body, wanted);
+    let messages = json!([{"role": "system", "content": request.instruction}, {"role": "user", "content": request.input}]);
+    assert_eq!(generations[0].text, format!(r#"{{"model":"gpt-api","messages":{messages},"store":false,"stream":true,"max_completion_tokens":64000}}"#));
     assert_eq!(line.asked("/responses"), 1, "a missing route is remembered");
 
     let cut = [said("<p>Half"), stopped("length"), b"data: [DONE]\n\n".to_vec()].concat();
     line.desk.fake.answer(Script::streamed(vec![crate::acceptance::openai_mock::Act::Say(cut)]));
     let told = line.send().unwrap_err();
     assert!(told.text.contains("cut off") && told.text.contains(&format!("What {} had already written", line.host)), "{}", told.text);
+}
+
+#[test]
+fn a_gateway_that_does_not_know_the_form_is_asked_again_without_it() {
+    let schema = r#"{"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false}"#;
+    for (chat_only, unshaped) in [(true, Unshaped::Named), (true, Unshaped::Told), (true, Unshaped::Listed), (false, Unshaped::Listed)] {
+        let line = Elsewhere::new("gateway/v1", chat_only);
+        line.courier().find_models().unwrap();
+        let (account, loan) = (line.account(), line.desk.office.lend(&line.connection.id).map_err(|trouble| trouble.text()).unwrap());
+        let shape = Shape::Json { name: "note", schema };
+        let asked = Asked { means: loan.means, bearer: loan.bearer(), model: account.model.as_ref().unwrap(), instruction: "Plan", input: "Changes", longest: 2_000, task: Task::Split, shape };
+        let ask = || loan.service.generate(&asked, &crate::openai::generate::PATIENCE, &Flight::new());
+        assert_eq!(ask(), Ok(ARTICLE.to_owned()));
+        line.desk.fake.set(|stage| stage.unshaped = Some(unshaped));
+        assert_eq!(ask(), Ok(ARTICLE.to_owned()), "{unshaped:?}");
+        assert_eq!(ask(), Ok(ARTICLE.to_owned()));
+        let generations = line.desk.fake.generations();
+        assert_eq!(generations.iter().map(|made| made.status / 100).collect::<Vec<_>>(), [2, 4, 2, 2], "{unshaped:?}");
+        let setting = |at: usize| ["text", "response_format"].map(|name| !generations[at].body[name].is_null());
+        assert_eq!([0, 1, 2, 3].map(setting), [[!chat_only, chat_only], [!chat_only, chat_only], [false; 2], [false; 2]]);
+        if chat_only {
+            let end = format!(r#","max_completion_tokens":64000,"response_format":{{"type":"json_schema","json_schema":{{"name":"note","strict":true,"schema":{schema}}}}}}}"#);
+            assert!(generations[0].text.ends_with(&end), "{}", generations[0].text);
+        }
+    }
 }
 
 #[test]
@@ -153,7 +180,7 @@ fn the_wrong_endpoint_says_so_before_and_after_saving() {
     desk.office.assign(&directory, Some(&connection.id)).unwrap();
     let courier = Connected { office: desk.office.clone(), directory };
     courier.find_models().unwrap();
-    let told = courier.send(&request_for(&courier.account().unwrap()), &Flight::new()).unwrap_err();
+    let told = courier.send(Order::Walkthrough(&request_for(&courier.account().unwrap())), &Flight::new()).unwrap_err();
     assert!(told.help == Some(Help::Connection) && told.text.contains("has nothing at this endpoint that can write a walkthrough"), "{told:?}");
     assert!(desk.fake.generations().is_empty() && desk.fake.seen().iter().all(|seen| seen.path.starts_with("/nowhere/")));
 }
@@ -203,7 +230,7 @@ fn chat_chunks_become_the_article_or_say_why_not() {
 #[test]
 fn refusals_from_another_service_send_people_there() {
     let model = Model { slug: "model-1".into(), name: "Model One".into() };
-    let asked = Asked { means: Means::Key, bearer: KEY, model: &model, instruction: "", input: "", longest: 1 };
+    let asked = Asked { means: Means::Key, bearer: KEY, model: &model, instruction: "", input: "", longest: 1, task: Task::Walkthrough, shape: Shape::Free };
     let elsewhere = |status: u16, code: &str| {
         let said = Said::read(status, &json!({"error": {"code": code, "message": "In its words"}}), Some("req_1".into()), &[]).by(Some("models.example.com"));
         refused(&asked, &said, None)

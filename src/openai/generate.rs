@@ -2,8 +2,9 @@ use super::{
     stream::{End, Events, Writing},
     trouble::{Kind, Said, Trouble, clean, code, traced},
     wire::{self, LATER, Route, Service, reason},
+    wording::{self, Wording},
 };
-use crate::reader::{Flight, Means, Model};
+use crate::reader::{Flight, Letter, Means, Model, Shape, Task};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read},
@@ -22,7 +23,10 @@ const DENIED: &[&str] = &[
     "chatpass_v2_invalid_authorization_context",
 ];
 const REPLY: u64 = 64 * 1024;
-const ONCE: &str = "Nothing was asked again by itself. Generate walkthrough asks for a new one.";
+pub(super) const SENDS: usize = 3;
+const CAPABILITY: &str = "subscription_sharing_unsupported_capability";
+const SHAPED: [&str; 4] = ["json_schema", "response_format", "text.format", "structured output"];
+const UNRELATED: &[&str] = &["context_length_exceeded", "string_above_max_length", "model_not_found", "invalid_prompt", "bio_policy", "misalignment_policy_violation"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Patience {
@@ -53,6 +57,24 @@ pub(super) struct Asked<'a> {
     pub(super) instruction: &'a str,
     pub(super) input: &'a str,
     pub(super) longest: usize,
+    pub(super) task: Task,
+    pub(super) shape: Shape<'a>,
+}
+
+impl<'a> Asked<'a> {
+    pub(super) fn new(means: Means, bearer: &'a str, model: &'a Model, letter: &Letter<'a>) -> Self {
+        let Letter { instruction, input, longest, task, shape, .. } = *letter;
+        Self { means, bearer, model, instruction, input, longest, task, shape }
+    }
+
+    fn words(&self) -> &'static Wording {
+        wording::of(self.task)
+    }
+}
+
+enum Reply {
+    Whole(String),
+    Unshaped(Trouble),
 }
 
 struct Given<'a> {
@@ -100,6 +122,49 @@ pub(super) fn chat(asked: &Asked) -> Value {
     })
 }
 
+pub(super) fn written(asked: &Asked, route: Route, shaped: bool) -> String {
+    let mut text = match route {
+        Route::Responses => body(asked),
+        Route::Chat => chat(asked),
+    }
+    .to_string();
+    if let (true, Shape::Json { name, schema }) = (shaped, asked.shape) {
+        let named = format!(r#""name":"{name}","strict":true,"schema":{schema}"#);
+        text.pop();
+        text.push_str(&match route {
+            Route::Responses => format!(r#","text":{{"format":{{"type":"json_schema",{named}}}}}}}"#),
+            Route::Chat => format!(r#","response_format":{{"type":"json_schema","json_schema":{{{named}}}}}}}"#),
+        });
+    }
+    text
+}
+
+fn turns_down_shape(status: u16, told: &Value, said: &Said, means: Means) -> bool {
+    if !matches!(status, 400 | 422) || said.coded(UNRELATED) {
+        return false;
+    }
+    let setting = |name: &str| name == "text" || name.starts_with("text.") || name.starts_with("response_format");
+    let about = [&told["error"]["param"], &told["param"]].into_iter().find_map(|param| param.as_str()).filter(|param| !param.is_empty());
+    if let Some(about) = about.filter(|about| *about != "model") {
+        return setting(about);
+    }
+    if about.is_none() && means == Means::Plan && said.coded(&[CAPABILITY]) {
+        return true;
+    }
+    let names = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        SHAPED.iter().any(|name| text.contains(name)) && !text.contains("context length")
+    };
+    let sentences = [&told["error"]["message"], &told["error"], &told["detail"], &told["message"]];
+    let mut faults = told["detail"].as_array().into_iter().flatten();
+    sentences.iter().any(|text| text.as_str().is_some_and(names))
+        || faults.any(|fault| fault["loc"].as_array().into_iter().flatten().find(|part| *part != "body").and_then(Value::as_str).is_some_and(setting))
+}
+
+fn once(task: Task) -> String {
+    format!("Nothing was asked again by itself. {} asks for a new one.", wording::of(task).button)
+}
+
 fn counted(who: &str) -> String {
     format!("What {who} had already written may count toward your usage.")
 }
@@ -108,8 +173,8 @@ fn whom(own: Option<&str>) -> String {
     own.map_or_else(|| "OpenAI at api.openai.com".to_owned(), str::to_owned)
 }
 
-pub(super) fn cancelled() -> Trouble {
-    Trouble::new(Kind::Cancelled, "The walkthrough was cancelled.", "")
+pub(super) fn cancelled(task: Task) -> Trouble {
+    Trouble::new(Kind::Cancelled, wording::of(task).cancelled, "")
 }
 
 fn minutes(time: Duration) -> String {
@@ -120,7 +185,7 @@ fn minutes(time: Duration) -> String {
     }
 }
 
-fn unreached(error: &ureq::Error, began: bool, gone: bool, own: Option<&str>) -> Trouble {
+fn unreached(task: Task, error: &ureq::Error, began: bool, gone: bool, own: Option<&str>) -> Trouble {
     let who = own.unwrap_or("OpenAI");
     let shut = match error {
         ureq::Error::Io(error) => error.kind() == io::ErrorKind::BrokenPipe || (!gone && error.kind() == io::ErrorKind::ConnectionReset),
@@ -138,10 +203,10 @@ fn unreached(error: &ureq::Error, began: bool, gone: bool, own: Option<&str>) ->
         return Trouble::new(Kind::Unreachable, what, "Part of the changes may have arrived there. Check your internet connection, then try again.");
     }
     let unsure = format!("FastKraken cannot tell whether {who} had begun, so it may count toward your usage.");
-    Trouble::new(Kind::Cut, format!("The request was sent, but no answer came back. {}", reason(error)), format!("{unsure} {ONCE}"))
+    Trouble::new(Kind::Cut, format!("The request was sent, but no answer came back. {}", reason(error)), format!("{unsure} {}", once(task)))
 }
 
-fn cut(error: &io::Error, patience: &Patience, who: &str) -> Trouble {
+fn cut(task: Task, error: &io::Error, patience: &Patience, who: &str) -> Trouble {
     let inner = error.get_ref().and_then(|error| error.downcast_ref::<ureq::Error>());
     let why = match inner {
         Some(ureq::Error::Timeout(Timeout::Global)) => format!("It was still being written after {}, which is as long as FastKraken waits.", minutes(patience.overall)),
@@ -149,31 +214,32 @@ fn cut(error: &io::Error, patience: &Patience, who: &str) -> Trouble {
         Some(error) => reason(error),
         None => format!("The connection failed ({}).", error.kind()),
     };
-    interrupted(&why, who)
+    interrupted(task, &why, who)
 }
 
-pub(super) fn interrupted(why: &str, who: &str) -> Trouble {
-    Trouble::new(Kind::Cut, format!("The article stopped before its end, so it is not shown. {why}"), format!("{} {ONCE}", counted(who)))
+pub(super) fn interrupted(task: Task, why: &str, who: &str) -> Trouble {
+    Trouble::new(Kind::Cut, format!("{} {why}", wording::of(task).stopped), format!("{} {}", counted(who), once(task)))
 }
 
-fn garbled(who: &str) -> Trouble {
-    let what = format!("{who}'s answer was not in the form FastKraken expects, so no article can be shown.");
+fn garbled(task: Task, who: &str) -> Trouble {
+    let what = format!("{who}'s answer was not in the form FastKraken expects, {}.", wording::of(task).unread);
     Trouble::new(Kind::Cut, what, format!("{} If it keeps happening, this version of FastKraken may no longer match {who}'s service.", counted(who)))
 }
 
 fn ended(asked: &Asked, end: End, request: Option<&str>, own: Option<&str>) -> Result<String, Trouble> {
     let who = own.unwrap_or("OpenAI");
+    let words = asked.words();
     match end {
         End::Whole(text) => Ok(text),
-        End::Declined(words) => {
-            let what = format!("{who}'s model declined to write about these changes.");
-            let words = clean(&words, &[asked.bearer]);
-            Err(Trouble::new(Kind::Content, what, "Untick what may have caused it, or choose another model.").answered(format!("It said: “{words}”")))
+        End::Declined(told) => {
+            let what = format!("{who}'s model {}.", words.declined);
+            let told = clean(&told, &[asked.bearer]);
+            Err(Trouble::new(Kind::Content, what, format!("{}, or choose another model.", words.avoid)).answered(format!("It said: “{told}”")))
         }
         End::Failed(said) => {
             let said = Said { request: request.map(str::to_owned), who: own.map(str::to_owned), ..*said };
             let mut trouble = refused(asked, &said, None);
-            trouble.what = format!("{} The article was not finished.", trouble.what);
+            trouble.what = format!("{} {}", trouble.what, words.unfinished);
             trouble.next = format!("{} {}", trouble.next, counted(who));
             if trouble.kind == Kind::Doubted {
                 trouble.kind = Kind::Refused;
@@ -181,31 +247,32 @@ fn ended(asked: &Asked, end: End, request: Option<&str>, own: Option<&str>) -> R
             Err(trouble)
         }
         End::Short(reason) => Err(match reason.as_str() {
-            "max_output_tokens" => Trouble::new(Kind::Cut, "The article was cut off, because the answer reached the longest one allowed. It is not shown.", format!("Write about fewer commits, or untick some of it. {}", counted(who))),
-            "content_filter" => Trouble::new(Kind::Content, format!("{who}'s content filter stopped the article before its end."), format!("Untick what may have caused it, or choose another model. {}", counted(who))),
+            "max_output_tokens" => Trouble::new(Kind::Cut, words.cut_off, format!("{} {}", words.shorter, counted(who))),
+            "content_filter" => Trouble::new(Kind::Content, format!("{who}'s content filter {}.", words.filtered), format!("{}, or choose another model. {}", words.avoid, counted(who))),
             other => {
                 let why = code(other).map_or_else(|| format!("{who} gave no reason."), |code| format!("{who} gave the reason {code}."));
-                interrupted(&why, who)
+                interrupted(asked.task, &why, who)
             }
         }),
         End::Long => Err(Trouble::new(
             Kind::Cut,
-            format!("The article grew past {}, the longest FastKraken shows, so it was stopped there.", crate::conflict::size(asked.longest as u64)),
-            format!("Another model may keep to the length it is asked for. {}", counted(who)),
+            format!("{} {}, {}, so it was stopped there.", words.grew, crate::conflict::size(asked.longest as u64), words.longest),
+            format!("{} {}", words.briefer, counted(who)),
         )),
-        End::Garbled => Err(garbled(who)),
+        End::Blank => Err(Trouble::new(Kind::Cut, format!("{who} sent nothing but empty space for a long time, so the answer was stopped there."), format!("{} {}", counted(who), once(asked.task)))),
+        End::Garbled => Err(garbled(asked.task, who)),
     }
 }
 
 pub(super) fn refused(asked: &Asked, said: &Said, wait: Option<u64>) -> Trouble {
-    let model = &asked.model.name;
+    let (model, words) = (&asked.model.name, asked.words());
     let plan = asked.means == Means::Plan;
     let own = said.own().filter(|_| !plan);
     let who = own.unwrap_or("OpenAI");
     let ask = |about: &str| own.map(|own| format!("Ask whoever runs {own} {about}, or change the connection."));
     let too_much = said.message.as_deref().is_some_and(|text| text.to_ascii_lowercase().contains("request too large"));
     let about = said.param.as_deref().unwrap_or_default();
-    let another = "Choose another model, then Generate walkthrough.";
+    let another = format!("Choose another model, then {}.", words.button);
     let soon = wait.filter(|wait| (1..=3600).contains(wait)).map(|wait| format!("Wait {wait} seconds, then try again."));
     let later = || soon.clone().unwrap_or_else(|| "Try again in a while.".to_owned());
     let unverified = said.message.as_deref().is_some_and(|text| text.to_ascii_lowercase().contains("must be verified"));
@@ -215,12 +282,12 @@ pub(super) fn refused(asked: &Asked, said: &Said, wait: Option<u64>) -> Trouble 
     } else if unverified {
         let next = match own {
             Some(own) => format!("Ask whoever runs {own} about it, or choose another model."),
-            None => "Verify the organization at platform.openai.com, in Settings under General. It can take a while to count. Then choose Generate walkthrough again, or choose another model.".to_owned(),
+            None => format!("Verify the organization at platform.openai.com, in Settings under General. It can take a while to count. Then choose {} again, or choose another model.", words.button),
         };
         (Kind::Model, format!("{who} lets only verified organizations use {model} this way, and the one behind this connection is not verified."), next)
     } else if said.coded(&["subscription_sharing_usage_limit_exceeded"]) {
-        let what = "A usage limit was reached, so no walkthrough was written. It may be the limit of your ChatGPT plan, or one set for FastKraken.";
-        (Kind::Limit, what.to_owned(), "Choose Manage usage to see which limit it was.".to_owned())
+        let what = format!("A usage limit was reached, {}. It may be the limit of your ChatGPT plan, or one set for FastKraken.", words.nothing);
+        (Kind::Limit, what, "Choose Manage usage to see which limit it was.".to_owned())
     } else if said.coded(&["subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable"]) {
         (Kind::Busy, "OpenAI could not check the usage of your ChatGPT plan just now.".to_owned(), later())
     } else if said.coded(&["credit_balance_exhausted", "insufficient_quota"]) {
@@ -238,24 +305,24 @@ pub(super) fn refused(asked: &Asked, said: &Said, wait: Option<u64>) -> Trouble 
         (Kind::Spend, format!("The spending limit set for {whose} at {who} was reached."), ask("about it").unwrap_or_else(|| "Choose Open limits to see it, or change the connection.".to_owned()))
     } else if too_much {
         let what = format!("This is more than your {who} account may send to this model in one minute.");
-        (Kind::Large, what, "Untick some of it, read fewer commits, or choose another model.".to_owned())
+        (Kind::Large, what, words.lighten.to_owned())
     } else if said.status == 413 || said.coded(&["context_length_exceeded", "string_above_max_length"]) {
-        (Kind::Large, format!("This is more than {model} can read at once."), "Untick some of it, read fewer commits, or choose another model.".to_owned())
+        (Kind::Large, format!("This is more than {model} can read at once."), words.lighten.to_owned())
     } else if unrouted {
-        (Kind::Refused, format!("{who} has nothing at this endpoint that can write a walkthrough."), "Check the endpoint. It is usually the address that ends in /v1.".to_owned())
+        (Kind::Refused, format!("{who} has nothing at this endpoint that {}.", words.able), "Check the endpoint. It is usually the address that ends in /v1.".to_owned())
     } else if said.coded(&["model_not_found"]) || about == "model" || said.status == 404 {
-        (Kind::Model, format!("{who} does not offer {model} to this connection."), another.to_owned())
-    } else if said.coded(&["subscription_sharing_unsupported_capability"]) && about.is_empty() {
-        (Kind::Model, format!("OpenAI does not let {model} write this with a ChatGPT plan."), another.to_owned())
+        (Kind::Model, format!("{who} does not offer {model} to this connection."), another)
+    } else if said.coded(&[CAPABILITY]) && about.is_empty() {
+        (Kind::Model, format!("OpenAI does not let {model} {}.", words.with_plan), another)
     } else if said.coded(&["invalid_prompt", "bio_policy", "misalignment_policy_violation"]) {
-        (Kind::Content, format!("{who}'s safety check turned this request down."), "Untick what may have caused it, or choose another model.".to_owned())
+        (Kind::Content, format!("{who}'s safety check turned this request down."), format!("{}, or choose another model.", words.avoid))
     } else if said.status == 400 && !about.is_empty() {
         let what = format!("{who} did not accept one setting of the request, {about}, for {model}.");
-        (Kind::Model, what, another.to_owned())
+        (Kind::Model, what, another)
     } else if said.status == 429 || said.coded(&["rate_limit_exceeded", "slow_down"]) {
         (Kind::Busy, format!("{who} is limiting requests for now."), soon.unwrap_or_else(|| "Wait a while, then try again.".to_owned()))
     } else if said.status >= 500 || said.coded(&["server_error", "server_is_overloaded"]) {
-        (Kind::Busy, format!("{who} could not write the walkthrough just now."), format!("Nothing is lost here. {}", later()))
+        (Kind::Busy, format!("{who} could not {} just now.", words.doing), format!("Nothing is lost here. {}", later()))
     } else if plan && said.status == 401 {
         let next = "Disconnect this connection and sign in again. If it keeps happening, this version of FastKraken may no longer match OpenAI's service.";
         (Kind::Doubted, "OpenAI did not accept this ChatGPT sign-in, even after renewing it.".to_owned(), next.to_owned())
@@ -271,7 +338,7 @@ pub(super) fn refused(asked: &Asked, said: &Said, wait: Option<u64>) -> Trouble 
         (Kind::Refused, format!("{who} did not let this API key in."), next)
     } else if said.status == 403 {
         let next = ask("to let the key write model responses").unwrap_or_else(|| "At platform.openai.com, let the key write model responses, or change the connection.".to_owned());
-        (Kind::Refused, "This API key, or its project, may not ask for a walkthrough.".to_owned(), next)
+        (Kind::Refused, format!("This API key, or its project, {}.", words.barred), next)
     } else {
         (Kind::Other, format!("{who} did not accept the request."), LATER.to_owned())
     };
@@ -321,18 +388,36 @@ impl Service {
     pub(super) fn generate(&self, asked: &Asked, patience: &Patience, flight: &Flight) -> Result<String, Trouble> {
         self.allowed()?;
         let route = self.way(asked)?;
+        let (means, model) = (asked.means, &asked.model.slug);
+        let shaped = asked.shape != Shape::Free && self.shapes(route, means, model);
+        let trouble = match self.deliver(asked, route, shaped, patience, flight)? {
+            Reply::Whole(text) => return Ok(text),
+            Reply::Unshaped(trouble) => trouble,
+        };
+        self.unshape(route, means, model);
+        if flight.sends() >= SENDS {
+            return Err(trouble);
+        }
+        match self.deliver(asked, route, false, patience, flight)? {
+            Reply::Whole(text) => Ok(text),
+            Reply::Unshaped(trouble) => Err(trouble),
+        }
+    }
+
+    fn deliver(&self, asked: &Asked, route: Route, shaped: bool, patience: &Patience, flight: &Flight) -> Result<Reply, Trouble> {
         if flight.stopped() {
-            return Err(cancelled());
+            return Err(cancelled(asked.task));
         }
         let (own, who) = (self.own.as_deref(), self.name());
-        let (path, body) = match route {
-            Route::Responses => (RESPONSES, body(asked)),
-            Route::Chat => (CHAT, chat(asked)),
+        let path = match route {
+            Route::Responses => RESPONSES,
+            Route::Chat => CHAT,
         };
-        let body = body.to_string();
+        let body = written(asked, route, shaped);
         let agent = self.writer(patience);
         let line = agent.clone();
         flight.on_stop(move || line.shutdown());
+        flight.leaves();
         let mut given = Given { left: body.as_bytes(), flight };
         let answer = agent
             .post(format!("{}{path}", self.api))
@@ -343,42 +428,48 @@ impl Service {
             .send(SendBody::from_reader(&mut given));
         let (began, gone) = (given.left.len() < body.len(), given.left.is_empty());
         if flight.stopped() {
-            return Err(cancelled());
+            return Err(cancelled(asked.task));
         }
-        let mut response = answer.map_err(|error| unreached(&error, began, gone, own))?;
+        let mut response = answer.map_err(|error| unreached(asked.task, &error, began, gone, own))?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
         let (request, kind) = (header("x-request-id").as_deref().and_then(code), header("content-type").unwrap_or_default());
         if status != 200 {
             let wait = wait(&response);
             let bytes = response.body_mut().with_config().limit(REPLY).read_to_vec().unwrap_or_default();
+            if flight.stopped() {
+                return Err(cancelled(asked.task));
+            }
             let told = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            return Err(refused(asked, &Said::read(status, &told, request, &[asked.bearer]).by(own), wait));
+            let said = Said::read(status, &told, request, &[asked.bearer]).by(own);
+            let trouble = refused(asked, &said, wait);
+            return if shaped && turns_down_shape(status, &told, &said, asked.means) { Ok(Reply::Unshaped(trouble)) } else { Err(trouble) };
         }
         if !kind.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")) {
-            return Err(garbled(who).traced_at(own, request.as_deref()));
+            return Err(garbled(asked.task, who).traced_at(own, request.as_deref()));
         }
         if let Some(request) = &request {
             flight.trace(traced(own, request));
         }
         let end = listen(asked, response, patience, flight, route, who);
-        end.and_then(|end| ended(asked, end, request.as_deref(), own)).map_err(|trouble| trouble.traced_at(own, request.as_deref()))
+        end.and_then(|end| ended(asked, end, request.as_deref(), own)).map(Reply::Whole).map_err(|trouble| trouble.traced_at(own, request.as_deref()))
     }
 }
 
 fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flight: &Flight, route: Route, who: &str) -> Result<End, Trouble> {
     let secrets = [asked.bearer];
     let writing = Writing::new(asked.longest, &secrets);
+    let writing = if asked.shape == Shape::Free { writing } else { writing.shaped() };
     let (mut events, mut writing) = (Events::default(), if route == Route::Chat { writing.chatting() } else { writing });
     let mut reader = response.body_mut().as_reader();
     let mut part = [0; 16 * 1024];
     loop {
         let read = reader.read(&mut part);
         if flight.stopped() {
-            return Err(cancelled());
+            return Err(cancelled(asked.task));
         }
         match read {
-            Ok(0) => return writing.closed().ok_or_else(|| interrupted("The connection ended early.", who)),
+            Ok(0) => return writing.closed().ok_or_else(|| interrupted(asked.task, "The connection ended early.", who)),
             Ok(count) => {
                 let end = events.take(&part[..count], |name, data| writing.hear(name, data));
                 if writing.begun() {
@@ -392,7 +483,7 @@ fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flig
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(cut(&error, patience, who)),
+            Err(error) => return Err(cut(asked.task, &error, patience, who)),
         }
     }
 }

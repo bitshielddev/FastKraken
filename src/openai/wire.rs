@@ -114,6 +114,7 @@ pub(crate) struct Service {
     pub(super) api: String,
     pub(super) own: Option<String>,
     routes: Arc<Mutex<BTreeMap<String, Route>>>,
+    unshaped: Arc<Mutex<Vec<(String, Route, Means, String)>>>,
 }
 
 pub(crate) fn endpoint(typed: &str) -> Result<Option<String>, &'static str> {
@@ -168,12 +169,12 @@ impl Service {
     pub(crate) fn current() -> Self {
         match REPLAYED.get().filter(|_| crate::acceptance::replaying()) {
             Some(origin) => Self::at(agent(true), origin.clone()),
-            None => Self { http: agent(false), sign_in: SIGN_IN.into(), api: API.into(), own: None, routes: Arc::default() },
+            None => Self { http: agent(false), sign_in: SIGN_IN.into(), api: API.into(), own: None, routes: Arc::default(), unshaped: Arc::default() },
         }
     }
 
     fn at(http: Agent, origin: String) -> Self {
-        Self { http, api: format!("{origin}/v1"), sign_in: origin, own: None, routes: Arc::default() }
+        Self { http, api: format!("{origin}/v1"), sign_in: origin, own: None, routes: Arc::default(), unshaped: Arc::default() }
     }
 
     #[cfg(test)]
@@ -200,6 +201,17 @@ impl Service {
 
     pub(super) fn found(&self, route: Route) {
         self.routes.lock().unwrap_or_else(|held| held.into_inner()).insert(self.api.clone(), route);
+    }
+
+    pub(super) fn shapes(&self, route: Route, means: Means, model: &str) -> bool {
+        let unshaped = self.unshaped.lock().unwrap_or_else(|held| held.into_inner());
+        !unshaped.iter().any(|(api, at, by, slug)| *api == self.api && *at == route && *by == means && slug == model)
+    }
+
+    pub(super) fn unshape(&self, route: Route, means: Means, model: &str) {
+        if self.shapes(route, means, model) {
+            self.unshaped.lock().unwrap_or_else(|held| held.into_inner()).push((self.api.clone(), route, means, model.to_owned()));
+        }
     }
 
     pub(super) fn local(&self) -> bool {
@@ -458,7 +470,7 @@ pub(crate) fn denied(means: Means, said: &Said) -> Trouble {
         (Means::Key, 401) if said.coded(&["invalid_api_key"]) => {
             (Kind::KeyRefused, "OpenAI did not accept this API key.", "Copy the key again, or make a new one at platform.openai.com.")
         }
-        (Means::Key, 401 | 403) => (Kind::Refused, "OpenAI did not let this key list its models. A key with few permissions can still be a good one.", "If a walkthrough fails later, check the key's permissions at platform.openai.com."),
+        (Means::Key, 401 | 403) => (Kind::Refused, "OpenAI did not let this key list its models. A key with few permissions can still be a good one.", "If a request fails later, check the key's permissions at platform.openai.com."),
         (_, 429) => (Kind::Busy, "OpenAI is limiting requests for now.", "Wait a while, then try again."),
         (_, 500..) => (Kind::Busy, "OpenAI could not answer just now.", "Nothing is lost here. Try again in a while."),
         _ => (Kind::Refused, "OpenAI did not give its list of models.", LATER),
@@ -472,7 +484,7 @@ fn denied_elsewhere(own: &str, said: &Said) -> Trouble {
         401 | 403 => (
             Kind::Refused,
             format!("{own} did not let this key list its models. A key with few permissions can still be a good one."),
-            format!("If a walkthrough fails later, ask whoever runs {own} what the key may do."),
+            format!("If a request fails later, ask whoever runs {own} what the key may do."),
         ),
         404 | 405 => (Kind::Refused, format!("{own} has no list of models at this endpoint."), "Check the endpoint. It is usually the address that ends in /v1.".to_owned()),
         429 => (Kind::Busy, format!("{own} is limiting requests for now."), "Wait a while, then try again.".to_owned()),

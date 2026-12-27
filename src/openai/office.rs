@@ -30,7 +30,7 @@ const LONGEST: usize = 512;
 const NAME: usize = 60;
 const TAIL: usize = 4;
 const FRESH: Duration = Duration::from_secs(60 * 60);
-const WORDLESS: &str = "Its list holds none that can write a walkthrough.";
+const WORDLESS: &str = "Its list holds none that can write text.";
 const UNLISTED: &str = "This key may not list its models, so these are the ones OpenAI documents. It may not be allowed to use all of them.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

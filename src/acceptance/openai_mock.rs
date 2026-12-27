@@ -82,6 +82,27 @@ pub(crate) enum Consent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Unshaped {
+    Named,
+    Told,
+    Listed,
+    Plan,
+}
+
+impl Unshaped {
+    fn answer(self, chat: bool) -> (u16, Value) {
+        let (setting, inner) = if chat { ("response_format", "json_schema") } else { ("text", "format") };
+        match self {
+            Self::Named => (400, json!({"error": {"code": null, "type": "invalid_request_error", "param": if chat { "response_format" } else { "text.format" }, "message": "This value is not supported with this model."}})),
+            Self::Told => (400, json!({"error": {"message": format!("This model does not take a {} of type json_schema.", if chat { "response_format" } else { "text.format" }), "type": "BadRequestError", "param": null, "code": 400}})),
+            Self::Listed => (422, json!({"detail": [{"type": "extra_forbidden", "loc": ["body", setting, inner], "msg": "Extra inputs are not permitted"}]})),
+            Self::Plan => (400, json!({"error": {"code": "subscription_sharing_unsupported_capability", "type": "invalid_request_error", "message": "This capability is not supported."}})),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bearer {
     None,
     Plan,
@@ -165,6 +186,8 @@ pub(crate) fn started(text: &str) -> Vec<Act> {
 pub(crate) struct Generation {
     pub(crate) bearer: Bearer,
     pub(crate) body: Value,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) text: String,
     pub(crate) status: u16,
     pub(crate) hung_up: bool,
 }
@@ -200,6 +223,7 @@ pub(crate) struct Stage {
     pub(crate) article: String,
     pub(crate) generations: Vec<Generation>,
     pub(crate) chat_only: bool,
+    pub(crate) unshaped: Option<Unshaped>,
     clients: BTreeMap<String, String>,
     codes: BTreeMap<String, Pending>,
     refresh: BTreeMap<String, Session>,
@@ -304,6 +328,7 @@ impl Stage {
             article: String::new(),
             generations: Vec::new(),
             chat_only: false,
+            unshaped: None,
             clients: BTreeMap::new(),
             codes: BTreeMap::new(),
             refresh: BTreeMap::new(),
@@ -458,10 +483,41 @@ impl Stage {
     }
 }
 
+fn closed(schema: &Value) -> bool {
+    match schema["type"].as_str() {
+        Some("object") => {
+            let (Some(held), Some(wanted)) = (schema["properties"].as_object(), schema["required"].as_array()) else { return false };
+            schema["additionalProperties"] == false && held.len() == wanted.len() && held.keys().all(|name| wanted.contains(&json!(name))) && held.values().all(closed)
+        }
+        Some("array") => closed(&schema["items"]),
+        Some("string") => true,
+        _ => false,
+    }
+}
+
+fn shaped(setting: &Value) -> bool {
+    let named = setting["name"].as_str().is_some_and(|name| (1..=64).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)));
+    named && setting["strict"] == true && setting["schema"]["type"] == "object" && closed(&setting["schema"])
+}
+
+fn holds(value: &Value, names: &[&str]) -> bool {
+    value.as_object().is_some_and(|held| held.len() == names.len() && names.iter().all(|name| held.contains_key(*name)))
+}
+
+fn asked_in_text(body: &Value) -> bool {
+    let format = &body["text"]["format"];
+    holds(&body["text"], &["format"]) && holds(format, &["type", "name", "strict", "schema"]) && format["type"] == "json_schema" && shaped(format)
+}
+
+fn asked_in_chat(body: &Value) -> bool {
+    let format = &body["response_format"];
+    holds(format, &["type", "json_schema"]) && format["type"] == "json_schema" && holds(&format["json_schema"], &["name", "strict", "schema"]) && shaped(&format["json_schema"])
+}
+
 fn unchatty(body: &Value) -> Option<(u16, Value)> {
     let wrong = |param: &str| Some((400, json!({"error": {"code": "invalid_value", "type": "invalid_request_error", "param": param, "message": format!("Unsupported parameter: {param}")}})));
     let Some(fields) = body.as_object() else { return wrong("body") };
-    let known = ["max_completion_tokens", "messages", "model", "store", "stream"];
+    let known = ["max_completion_tokens", "messages", "model", "response_format", "store", "stream"];
     if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
         return wrong(name);
     }
@@ -470,6 +526,7 @@ fn unchatty(body: &Value) -> Option<(u16, Value)> {
         ("messages", body["messages"].as_array().is_some_and(|messages| messages.len() == 2) && said(0, "system") && said(1, "user")),
         ("store", body["store"] == false),
         ("stream", body["stream"] == true),
+        ("response_format", body["response_format"].is_null() || asked_in_chat(body)),
         ("max_completion_tokens", body["max_completion_tokens"].as_u64().is_some_and(|most| most >= 1_000)),
     ];
     checks.iter().find(|(_, right)| !right).and_then(|(name, _)| wrong(name))
@@ -481,7 +538,7 @@ fn malformed(body: &Value, plan: bool) -> Option<(u16, Value)> {
         Some((400, json!({"error": {"code": code, "type": "invalid_request_error", "param": param, "message": format!("Unsupported parameter: {param}")}})))
     };
     let Some(fields) = body.as_object() else { return wrong("body") };
-    let mut known = vec!["input", "instructions", "model", "store", "stream"];
+    let mut known = vec!["input", "instructions", "model", "store", "stream", "text"];
     if !plan {
         known.push("max_output_tokens");
     }
@@ -494,6 +551,7 @@ fn malformed(body: &Value, plan: bool) -> Option<(u16, Value)> {
         ("instructions", body["instructions"].as_str().is_some_and(|text| !text.is_empty())),
         ("store", body["store"] == false),
         ("stream", body["stream"] == true),
+        ("text", body["text"].is_null() || asked_in_text(body)),
         ("max_output_tokens", plan || body["max_output_tokens"].as_u64().is_some_and(|most| most >= 1_000)),
     ];
     checks.iter().find(|(_, right)| !right).and_then(|(name, _)| wrong(name))
@@ -549,11 +607,13 @@ fn generate(mut stream: TcpStream, asked: &Asked, stage: &Mutex<Stage>, stop: &A
         };
         let missing = || (404, json!({"error": {"code": "model_not_found", "type": "invalid_request_error", "param": "model", "message": "The model does not exist or you do not have access to it."}}));
         let refusal = refusal.or_else(|| (known.0 == 200 && !listed("models", "slug") && !listed("data", "id")).then(missing));
+        let form = !body["text"].is_null() || !body["response_format"].is_null();
+        let refusal = refusal.or_else(|| stage.unshaped.filter(|_| form).map(|unshaped| unshaped.answer(chat)));
         let script = match refusal {
             Some((status, told)) => Script::refused(status, &told),
             None => stage.scripts.pop_front().unwrap_or_else(|| if chat { Script::chat(&stage.article) } else { Script::article(&stage.article) }),
         };
-        stage.generations.push(Generation { bearer, body, status: script.status, hung_up: false });
+        stage.generations.push(Generation { bearer, body, text: asked.body.clone(), status: script.status, hung_up: false });
         (script, stage.generations.len() - 1)
     };
     let performed = perform(&mut stream, &script, stage, stop);

@@ -1,7 +1,7 @@
 use super::{
     atlas::{self, Atlas, Edit, Remote},
     brief::{self, Format},
-    courier::{Account, Courier, Flight, Means, Rehearsal, Stage},
+    courier::{Account, Courier, Flight, Means, Order, Rehearsal, Stage},
     limits::{LIMITS, Limits},
     manifest::{Mistake, Origin},
     material::{Finding, Key, Material, Part, Refused, Spot, Why},
@@ -643,9 +643,9 @@ fn the_rehearsal_keeps_what_it_was_given() {
     assert_eq!(courier.account(), None);
     courier.switch(Some(Rehearsal::pretend(Means::Key)));
     let request = Outgoing::new(&material, &all(&material), Format::Html, &LIMITS).addressed(&feature(), &resolved, &courier.account().unwrap(), &material, &LIMITS);
-    assert_eq!(courier.send(&request, &Flight::new()), Ok(None));
+    assert_eq!(courier.send(Order::Walkthrough(&request), &Flight::new()), Ok(None));
     courier.fail(Some("The line is down."));
-    assert_eq!(courier.send(&request, &Flight::new()), Err("The line is down.".to_owned().into()));
+    assert_eq!(courier.send(Order::Walkthrough(&request), &Flight::new()), Err("The line is down.".to_owned().into()));
     assert_eq!(courier.sent(), [request.clone(), request]);
 }
 

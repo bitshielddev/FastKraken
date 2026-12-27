@@ -2,7 +2,7 @@ use super::{
     Local, Resolved, Scope,
     article::{Article, Block, Kind, Words},
     brief::Format,
-    courier::{Account, Courier, Flight, Help, Leash, Model, Offer, Stage, Told},
+    courier::{Account, Courier, Flight, Help, Leash, Model, Offer, Order, Stage, Told},
     limits::{LIMITS, Limits},
     material::{Key, Material, Part, Refused, Spot},
     pieces::Prose,
@@ -735,7 +735,7 @@ fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
     Tab::work_apart(
         cx,
         move || {
-            let answer = courier.send(&request, &flight)?;
+            let answer = courier.send(Order::Walkthrough(&request), &flight)?;
             let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.told(&text).traced(&flight));
             answer.map(read).transpose()
         },

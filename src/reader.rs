@@ -61,7 +61,7 @@ pub(crate) use article::To;
 pub(crate) use bases::field_focused;
 pub(crate) use brief::Format;
 pub(crate) use commands::{COMMANDS, commit_button, commit_offer, picked_button, picked_offer};
-pub(crate) use courier::{Account, Answered, Courier, Flight, Help, Means, Model, Offer, Rehearsal, Stage, Told};
+pub(crate) use courier::{Account, Answered, Courier, Flight, Help, Letter, Means, Model, Offer, Order, Rehearsal, Shape, Stage, Task, Told};
 pub(crate) use launcher::{launcher, menu};
 pub(crate) use limits::{LIMITS, Limits};
 pub(crate) use local::{Change, Group, Local, Message};

@@ -14,7 +14,7 @@ use super::{
 use crate::{
     acceptance::openai_mock::{Bearer, Consent, Fake, LENA, OMAR, Spoil, browse, claims, fetched, header, listed_keys, request, sent_back, token},
     auth::secret::{self, Locked},
-    reader::{Courier, Flight, Means, request_for},
+    reader::{Courier, Flight, Means, Order, request_for},
     repository::bundled_command,
     storage::tests::Folder,
 };
@@ -737,7 +737,7 @@ fn an_approval_for_one_key_never_sends_another() {
     let work = with_key(&desk, "Work", KEY);
     desk.office.assign(&atlas, Some(&work.id)).unwrap();
     let courier = Connected { office: desk.office.clone(), directory: atlas.clone() };
-    let send = |courier: &Connected, request| courier.send(request, &Flight::new()).unwrap_err().text;
+    let send = |courier: &Connected, request| courier.send(Order::Walkthrough(request), &Flight::new()).unwrap_err().text;
     courier.find_models().unwrap();
     let request = request_for(&courier.account().unwrap());
     desk.office.keep_key(Some(&work.id), "", OTHER_KEY, None).unwrap();
