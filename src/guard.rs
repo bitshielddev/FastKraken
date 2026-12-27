@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -45,10 +45,7 @@ fn line(bytes: &[u8]) -> &[u8] {
 }
 
 impl Repository {
-    pub(crate) fn expect_checkout(&self, seen: &Seen) -> Result<()> {
-        if let Some(head) = &seen.head {
-            validate_oid(head)?;
-        }
+    pub(crate) fn checkout(&self) -> Result<Seen> {
         let reference = self
             .read_command()
             .args(["symbolic-ref", "--quiet", "HEAD"])
@@ -64,13 +61,15 @@ impl Repository {
             .args(["rev-parse", "--quiet", "--verify", "HEAD^{commit}"])
             .run()
             .map_err(|e| format!("Run bundled Git: {e}"))?;
-        let tip = tip.status.success().then(|| line(&tip.stdout).to_vec());
-        if reference.as_deref() != seen.head_ref.as_deref().map(OsStr::as_bytes)
-            || tip.as_deref() != seen.head.as_deref().map(str::as_bytes)
-        {
-            return Err(CHECKOUT_CHANGED.into());
+        let tip = tip.status.success().then(|| String::from_utf8_lossy(line(&tip.stdout)).into_owned());
+        Ok(Seen { head_ref: reference.map(OsString::from_vec), head: tip })
+    }
+
+    pub(crate) fn expect_checkout(&self, seen: &Seen) -> Result<()> {
+        if let Some(head) = &seen.head {
+            validate_oid(head)?;
         }
-        Ok(())
+        if self.checkout()? == *seen { Ok(()) } else { Err(CHECKOUT_CHANGED.into()) }
     }
 
     pub(crate) fn expect_ref(&self, full_name: &OsStr, oid: &str) -> Result<()> {

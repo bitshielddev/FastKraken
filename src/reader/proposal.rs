@@ -334,6 +334,11 @@ impl State {
         open.proposing().filter(|proposal| proposal.ready())?.request(&open.scope, &self.limits)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn courier(&self) -> Option<Arc<dyn Courier>> {
+        self.courier.clone()
+    }
+
     pub(crate) fn wants_connection(&self) -> bool {
         !self.rehearsed
     }

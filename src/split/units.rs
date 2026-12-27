@@ -69,7 +69,6 @@ impl fmt::Display for Id {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
     Pieces,
-    #[cfg_attr(not(test), allow(dead_code))]
     Whole,
 }
 
@@ -169,6 +168,10 @@ impl File {
         if self.text.is_some() { self.form } else { Form::Whole }
     }
 
+    pub(crate) fn whole(&self) -> Id {
+        self.whole.id
+    }
+
     fn turning(&self) -> Vec<Id> {
         let units = self.units();
         match self.change {
@@ -187,7 +190,6 @@ pub(crate) struct Cut {
 }
 
 impl Cut {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn regroup(&mut self, file: usize, form: Form) {
         if let Some(file) = self.files.get_mut(file) {
             file.form = form;
@@ -200,6 +202,10 @@ impl Cut {
 
     pub(crate) fn ties(&self) -> Vec<Vec<Id>> {
         self.tied.iter().map(|group| group.iter().flat_map(|&file| self.files[file].turning()).collect()).collect()
+    }
+
+    pub(crate) fn tied(&self) -> &[Vec<usize>] {
+        &self.tied
     }
 
     pub(crate) fn choices(&self) -> usize {

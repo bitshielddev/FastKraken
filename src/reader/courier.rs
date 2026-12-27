@@ -1,4 +1,5 @@
 use super::request::Request;
+use crate::split::request::Request as Planning;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -109,14 +110,12 @@ pub(crate) enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Task {
     Walkthrough,
-    #[cfg_attr(not(test), allow(dead_code))]
     Split,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape<'a> {
     Free,
-    #[cfg_attr(not(test), allow(dead_code))]
     Json { name: &'a str, schema: &'a str },
 }
 
@@ -133,6 +132,8 @@ pub(crate) struct Letter<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Order<'a> {
     Walkthrough(&'a Request),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Split(&'a Planning),
 }
 
 impl<'a> Order<'a> {
@@ -146,6 +147,7 @@ impl<'a> Order<'a> {
                 task: Task::Walkthrough,
                 shape: Shape::Free,
             },
+            Self::Split(request) => request.letter(),
         }
     }
 }
@@ -293,6 +295,7 @@ pub(crate) trait Courier: Send + Sync {
 }
 
 type Answer = Box<dyn Fn(&Request) -> String + Send>;
+type Plan = Box<dyn Fn(&Planning) -> String + Send>;
 
 pub(crate) struct Rehearsal {
     account: Mutex<Option<Account>>,
@@ -301,6 +304,8 @@ pub(crate) struct Rehearsal {
     held: Mutex<bool>,
     wrote: Mutex<usize>,
     answer: Mutex<Option<Answer>>,
+    asked: Mutex<Vec<Planning>>,
+    plan: Mutex<Option<Plan>>,
     freed: Condvar,
 }
 
@@ -313,6 +318,8 @@ impl Rehearsal {
             held: Mutex::default(),
             wrote: Mutex::default(),
             answer: Mutex::default(),
+            asked: Mutex::default(),
+            plan: Mutex::default(),
             freed: Condvar::new(),
         }
     }
@@ -344,6 +351,16 @@ impl Rehearsal {
 
     pub(crate) fn answer(&self, answer: impl Fn(&Request) -> String + Send + 'static) {
         *guard(&self.answer) = Some(Box::new(answer));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn plan(&self, plan: impl Fn(&Planning) -> String + Send + 'static) {
+        *guard(&self.plan) = Some(Box::new(plan));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn asked(&self) -> Vec<Planning> {
+        guard(&self.asked).clone()
     }
 
     pub(crate) fn hold(&self, held: bool) {
@@ -379,6 +396,7 @@ impl Courier for Rehearsal {
     fn send(&self, order: Order, flight: &Flight) -> Answered {
         match order {
             Order::Walkthrough(request) => guard(&self.sent).push(request.clone()),
+            Order::Split(request) => guard(&self.asked).push(request.clone()),
         }
         flight.leaves();
         flight.sent();
@@ -399,6 +417,7 @@ impl Courier for Rehearsal {
         flight.whole();
         Ok(match order {
             Order::Walkthrough(request) => guard(&self.answer).as_ref().map(|answer| answer(request)),
+            Order::Split(request) => guard(&self.plan).as_ref().map(|plan| plan(request)),
         })
     }
 }

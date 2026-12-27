@@ -24,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod asking;
 mod editing;
 
 struct Dice(u64);

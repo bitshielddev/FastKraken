@@ -1,9 +1,15 @@
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod asking;
 pub(crate) mod build;
 pub(crate) mod carried;
 pub(crate) mod editor;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod material;
 pub(crate) mod rehearsal;
 pub(crate) mod view;
 pub(crate) mod plan;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod request;
 #[cfg(test)]
 mod tests;
 pub(crate) mod units;
@@ -216,7 +222,6 @@ pub(crate) struct Source {
     pub(crate) seen: Seen,
     pub(crate) commit: String,
     pub(crate) summary: String,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) body: String,
     pub(crate) carried: Carried,
     pub(crate) cut: Cut,

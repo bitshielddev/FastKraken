@@ -199,7 +199,7 @@ pub(crate) fn safe(text: &str) -> String {
     drawn
 }
 
-fn bare(text: &str) -> Cow<'_, str> {
+pub(crate) fn bare(text: &str) -> Cow<'_, str> {
     if !text.contains("<U+") {
         return Cow::Borrowed(text);
     }
@@ -219,7 +219,7 @@ fn bare(text: &str) -> Cow<'_, str> {
     Cow::Owned(kept)
 }
 
-fn named(path: &Path) -> String {
+pub(crate) fn named(path: &Path) -> String {
     safe(&path.to_string_lossy())
 }
 
@@ -349,7 +349,7 @@ fn mode<'a>(text: &'a str, head: &str) -> Option<&'a str> {
     text.lines().find_map(|line| line.strip_prefix(head))
 }
 
-fn kind_of(mode: Option<&str>) -> &'static str {
+pub(crate) fn kind_of(mode: Option<&str>) -> &'static str {
     match mode {
         Some("120000") => "a symbolic link",
         Some("160000") => "a submodule",
@@ -468,7 +468,11 @@ pub(crate) fn people(lines: &[&str]) -> Vec<Range<usize>> {
 }
 
 fn said(message: &Message) -> (Vec<(u32, String)>, usize) {
-    let lines: Vec<&str> = message.raw.trim_start_matches(['\n', '\r']).lines().collect();
+    without_people(&message.raw)
+}
+
+pub(crate) fn without_people(raw: &str) -> (Vec<(u32, String)>, usize) {
+    let lines: Vec<&str> = raw.trim_start_matches(['\n', '\r']).lines().collect();
     let named = people(&lines);
     let people = named.iter().map(Range::len).sum();
     let numbered = lines.iter().enumerate().filter(|(at, _)| !named.iter().any(|gone| gone.contains(at)));
@@ -490,7 +494,7 @@ fn joined(numbers: impl Iterator<Item = u32>) -> Vec<Range<u32>> {
     ranges
 }
 
-fn looked<'a>(lines: impl Iterator<Item = (Place, &'a str)>) -> Vec<Finding> {
+pub(crate) fn looked<'a>(lines: impl Iterator<Item = (Place, &'a str)>) -> Vec<Finding> {
     let found = lines.filter_map(|(place, text)| Some(Finding { what: secrets::written(&bare(text))?, spot: Spot::Line(place) }));
     found.take(FOUND).collect()
 }
