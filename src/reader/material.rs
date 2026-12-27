@@ -102,6 +102,7 @@ pub(crate) struct Material {
 pub(crate) enum Refused {
     Commits(usize),
     Files(usize),
+    Sources(usize),
     Failed(Problem),
 }
 
@@ -739,7 +740,7 @@ impl Material {
                 room -= patch.blocks.len();
             }
         }
-        let manifest = Manifest::number(origins(&raw));
+        let manifest = Manifest::number(origins(&raw)).map_err(Refused::Sources)?;
         let ids = manifest.sources().iter().map(|source| source.id.clone()).collect::<Vec<_>>();
         let mut writer = Writer { ids: ids.into_iter(), commits };
         let (mut parts, mut left) = (Vec::new(), Vec::new());
@@ -756,6 +757,10 @@ impl Material {
         let picked = matches!(scope, Scope::Commits(_));
         let merges = picked && notes.iter().any(|(_, note)| matches!(note, Note::FirstParent(_)));
         Ok(Self { about: about(scope, resolved), picked, merges, notes: remarks(&notes, commits), commits, parts, left, manifest })
+    }
+
+    pub(super) fn file_count(&self) -> usize {
+        self.parts.iter().filter(|part| part.file.is_some()).count() + self.left.len()
     }
 
     pub(crate) fn part(&self, key: &Key) -> Option<&Part> {

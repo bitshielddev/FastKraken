@@ -3,12 +3,14 @@ use super::{
     *,
 };
 use crate::{
+    preferences::{Action as Preference, Section},
     reader::{
         Action as Read, Base, Format, Key, LIMITS, Limits, Means, Mistake, Origin, Refusal, Refused, Rehearsal, Request, Scope, Sending, Step, View,
         atlas::{Atlas, Edit, FEATURE, Remote, STAGED, UNSTAGED},
     },
     tabs,
 };
+use gpui::Focusable;
 use std::sync::Arc;
 
 const APART: &str = "the estuary sentinel of the other repository";
@@ -521,16 +523,36 @@ impl Replay<'_> {
     }
 
     async fn a_long_list(&mut self, atlas: &Atlas, courier: &Arc<Rehearsal>) -> Result<()> {
-        let files: Vec<Edit> = (1..=LIMITS.files).map(|sheet| Edit::write(format!("sheets/{sheet}.txt"), format!("Sheet {sheet}\n"))).collect();
+        let count = LIMITS.files + 1;
+        let files: Vec<Edit> = (1..=count).map(|sheet| Edit::write(format!("sheets/{sheet}.txt"), format!("Sheet {sheet}\n"))).collect();
         let sheets = atlas.commit(83, &[&atlas.guide], &files, "Add every sheet")?;
         self.read_action(Read::Open(Scope::Commit(sheets)))?;
         self.seen("a commit with many files").await?;
+        let sent = courier.sent().len();
         self.ask(Step::Open)?;
+        self.previewed("one file over the suggested limit").await?;
+        let refused = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview()?.refused().cloned())?;
+        same("The default file limit", &refused, &Some(Refused::Files(count)))?;
+        self.ask(Step::Generate)?;
+        self.action(Action::Preferences(Preference::Open(Some(Section::OpenAi))))?;
+        self.until("the file limit in Preferences", |tab| tab.ui.preferences.open() && tab.ui.preferences.section() == Section::OpenAi).await?;
+        for (typed, expected) in [("0", LIMITS.files), ("many", LIMITS.files), (count.to_string().as_str(), count)] {
+            self.tab.update(self.cx, |tab, window, cx| window.focus(&tab.ui.preferences.walkthrough_files.focus_handle(cx), cx))?;
+            self.key(view::key("cmd-a", "ctrl-a"))?;
+            self.tab.update(self.cx, |tab, window, cx| {
+                tab.ui.preferences.walkthrough_files.update(cx, |field, cx| field.replace_text_in_range(None, typed, window, cx))
+            })?;
+            self.action(Action::Preferences(Preference::ApplyWalkthroughLimit))?;
+            let limit = self.tab.read_with(self.cx, |_, cx| settings::settings(cx).walkthrough_files())?;
+            same("The saved file limit", &limit, &expected)?;
+        }
+        self.action(Action::Preferences(Preference::Close))?;
         self.previewed("the preview of many files").await?;
+        same("Raising the limit only opens the preview", &(self.preview_ready()?, courier.sent().len()), &(true, sent))?;
         let sight = |tab: &Tab| tab.ui.reader.preview().and_then(|preview| preview.seen());
-        let rows = LIMITS.files + 3;
-        let (top, count) = self.tab.read_with(self.cx, |tab, _| sight(tab))?.ok_or("No rows are listed")?;
-        same("The rows listed at the top", &(top.start, count), &(0, rows))?;
+        let rows = count + 3;
+        let (top, listed) = self.tab.read_with(self.cx, |tab, _| sight(tab))?.ok_or("No rows are listed")?;
+        same("The rows listed at the top", &(top.start, listed), &(0, rows))?;
         let mut reached = None;
         for _ in 0..160 {
             self.key("tab")?;
@@ -569,7 +591,13 @@ impl Replay<'_> {
         let (end, _) = self.tab.read_with(self.cx, |tab, _| sight(tab))?.ok_or("No rows are listed")?;
         same("The rows listed at the end", &(end.end, end.start > 200), &(rows, true))?;
         let request = self.sent_once_more(courier, "the request for many files").await?;
-        same("The files of a long request", &request.input.matches("\nfile sheets/").count(), &LIMITS.files)?;
+        same("The files of a long request", &request.input.matches("\nfile sheets/").count(), &count)?;
+        self.action(Action::Preferences(Preference::Open(Some(Section::OpenAi))))?;
+        self.action(Action::Preferences(Preference::ResetWalkthroughLimit))?;
+        self.action(Action::Preferences(Preference::Close))?;
+        self.previewed("the preview after restoring the suggested limit").await?;
+        let refused = self.tab.read_with(self.cx, |tab, _| tab.ui.reader.preview()?.refused().cloned())?;
+        same("The reset limit also applies to a cached preview", &refused, &Some(Refused::Files(count)))?;
         self.read_closed().await
     }
 

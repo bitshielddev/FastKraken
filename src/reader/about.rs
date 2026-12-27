@@ -36,6 +36,10 @@ pub(crate) const HELP: &[(&str, &str)] = &[
         "Choose Create AI walkthrough… in Reader (AI walkthrough… in a narrow window). An OpenAI model can explain the changes in an article with numbered references to the source. Choose Connect OpenAI… if you need a connection. Untick anything you want to keep private, then choose Read the exact text to check the request. Choose HTML for an article laid out with steps, comparisons and excerpts, or Markdown for a plain one. Nothing from your repository is sent until you choose Generate walkthrough.",
     ),
     (
+        "Larger walkthroughs",
+        "Reader suggests a limit of 300 changed files. Choose Change file limit… in the preview, or open Preferences → OpenAI and set Maximum changed files. Choose Apply to use it for all repositories. If the request is still too large, untick files or select fewer commits.",
+    ),
+    (
         "Two ways to connect",
         "Continue with ChatGPT signs you in with your browser and uses your ChatGPT plan. Set up API key uses a key from platform.openai.com, or from a service that offers OpenAI's models at its own endpoint. Choose one for each repository. FastKraken never switches to the other by itself. Choose the model under Model in the preview. Each connection remembers its own.",
     ),

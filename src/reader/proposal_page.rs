@@ -15,6 +15,7 @@ use crate::{
     kit,
     openai::Action::Connect,
     paging::grouped,
+    preferences,
     theme::{px, *},
     view::{self, Desk},
 };
@@ -117,9 +118,14 @@ pub(super) fn stopped(refused: &Refused, limits: &Limits) -> String {
             limits.commits
         ),
         Refused::Files(count) => format!(
-            "These change {} files, and a walkthrough covers {} at most. Compare with a closer branch, or select fewer commits.",
+            "This selection changes {} files. Your current settings allow at most {}. Raise the limit in Preferences → OpenAI or select fewer commits.",
             grouped(*count),
-            limits.files
+            grouped(limits.files)
+        ),
+        Refused::Sources(count) => format!(
+            "These changes need {} source references. A walkthrough can use at most {}. Each message and each side of a file can need its own reference. Compare with a closer branch or select fewer commits.",
+            grouped(*count),
+            grouped(super::manifest::ROOM)
         ),
         Refused::Failed(problem) => format!("The changes could not be read. {}", problem.text()),
     }
@@ -213,9 +219,15 @@ fn head<T: Desk>(proposal: &Proposal, limits: &Limits, cx: &Context<T>) -> [Div;
     let title = approval::heading("Create AI walkthrough", NOTHING_YET);
     let top = div().pt(px(28.)).pb(px(20.)).flex().flex_col().gap(px(18.)).child(title).children(proposal.told.as_ref().map(|told| said(told, &ways(), cx)));
     if let Some(refused) = &proposal.refused {
-        let failed = matches!(refused, Refused::Failed(_));
-        let again = div().flex().child(kit::btn("reader-proposal-again", "Try again").on(act(Step::Again), cx));
-        return [top.child(alert(stopped(refused, limits))).when(failed, |d| d.child(again)), div(), div()];
+        let action = match refused {
+            Refused::Failed(_) => Some(kit::btn("reader-proposal-again", "Try again").on(act(Step::Again), cx)),
+            Refused::Files(_) => {
+                let open = view::Action::Preferences(preferences::Action::Open(Some(preferences::Section::OpenAi)));
+                Some(kit::btn("reader-file-limit", "Change file limit…").on(open, cx))
+            }
+            _ => None,
+        };
+        return [top.child(alert(stopped(refused, limits))).children(action.map(|button| div().flex().child(button))), div(), div()];
     }
     let Some(material) = &proposal.material else {
         let reading = div().flex().items_center().gap_2().child(kit::spinner("reader-gathering")).child(kit::muted("Reading the changes…"));

@@ -127,7 +127,7 @@ pub(crate) struct Tally {
 fn head(material: &Material, included: &BTreeSet<Key>) -> String {
     let chosen = |message: bool| material.parts.iter().filter(|part| part.file.is_none() == message && included.contains(&part.key)).count();
     let (messages, files) = (chosen(true), chosen(false));
-    let all = material.parts.iter().filter(|part| part.file.is_some()).count() + material.left.len();
+    let all = material.file_count();
     let mut head = format!("CHANGES\n{}\n{}, {} included\n", material.about, plural(material.commits, "commit"), plural(messages, "message"));
     head.push_str(&format!("{} changed, {files} included\n", plural(all, "file")));
     let parts = [(material.commits - messages, "message"), (all - files, "file")];

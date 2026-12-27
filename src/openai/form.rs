@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     kit,
-    preferences::{group, setting},
+    preferences::{group, setting, walkthrough_limit},
     reader::Means,
     theme::{px, *},
     view::{self, Desk, Ui},
@@ -486,6 +486,8 @@ pub(crate) fn preferences<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
         .flex()
         .flex_col()
         .child(words("An OpenAI model can write a walkthrough of a change in Reader, or plan how to split a commit. Each repository remembers which connection it uses, and FastKraken never switches to another one by itself."))
+        .child(group("AI WALKTHROUGHS"))
+        .child(walkthrough_limit(ui, cx))
         .child(group("CONNECTIONS"))
         .children(rows.collect::<Vec<_>>())
         .when(connections.is_empty(), |d| d.child(div().py_2().child(kit::muted("Nothing is connected."))))

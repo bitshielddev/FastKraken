@@ -72,7 +72,7 @@ pub(crate) use material::{Key, Refused};
 pub(crate) use page::View;
 pub(crate) use places::{Place, Side};
 pub(crate) use progress::{remember, unpark, watch};
-pub(crate) use proposal::{Sending, Step, account_changed};
+pub(crate) use proposal::{Sending, Step, account_changed, file_limit_changed};
 pub(crate) use prose::{dragged, overrun, point_of, press, rolled};
 pub(crate) use push::{offer, told};
 pub(crate) use request::{Refusal, Request};

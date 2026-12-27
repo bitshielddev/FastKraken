@@ -509,8 +509,9 @@ pub(super) fn abandon(tab: &mut Tab, why: &str) {
 pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
     progress::remember(tab, cx);
     crate::openai::attach(tab, cx);
-    let format = settings(cx).walkthrough;
+    let chosen = settings(cx);
     let reader = &mut tab.ui.reader;
+    reader.limits.files = chosen.walkthrough_files();
     let (account, offer, limits, rehearsed) = (reader.account(), reader.offer(), reader.limits.clone(), reader.rehearsed);
     (reader.quiet, reader.contents, reader.looking) = (false, false, false);
     reader.picker.close();
@@ -524,8 +525,8 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     proposal.charge(account);
-    (proposal.format, proposal.rehearsed, proposal.offer, proposal.picking, proposal.unlisted) = (format, rehearsed, offer, false, false);
-    if proposal.resolved == resolved && proposal.material.is_some() {
+    (proposal.format, proposal.rehearsed, proposal.offer, proposal.picking, proposal.unlisted) = (chosen.walkthrough, rehearsed, offer, false, false);
+    if proposal.resolved == resolved && proposal.material.as_ref().is_some_and(|material| material.file_count() <= limits.files) {
         proposal.reconsider(&open.scope, &limits);
     } else {
         proposal.told = proposal.recall(None, &limits);
@@ -603,6 +604,23 @@ fn standing(tab: &mut Tab, epoch: u64, held: u64) -> Option<&mut Proposal> {
     tab.ui.reader.open.as_mut()?.proposal.as_deref_mut().filter(|proposal| same && proposal.ticket == held)
 }
 
+pub(crate) fn file_limit_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
+    let files = crate::settings::peek(cx, Settings::walkthrough_files);
+    let reader = &mut tab.ui.reader;
+    if reader.limits.files == files {
+        return;
+    }
+    reader.limits.files = files;
+    let Some(proposal) = reader.open.as_ref().and_then(Open::proposing) else { return };
+    if proposal.reading {
+        let resolved = proposal.resolved.clone();
+        gather(tab, resolved, cx);
+    } else {
+        reread(tab, cx);
+    }
+    cx.notify();
+}
+
 pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.reader.open.as_ref().filter(|open| open.proposing().is_some()) else { return };
     if open.adrift() {
@@ -612,7 +630,16 @@ pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     let Some(resolved) = open.resolved.clone() else { return };
-    let Some(proposal) = open.proposing().filter(|proposal| proposal.resolved != resolved) else { return };
+    let Some(proposal) = open.proposing() else { return };
+    if proposal.resolved == resolved {
+        let limit = tab.ui.reader.limits.files;
+        let allowed = matches!(proposal.refused, Some(Refused::Files(count)) if count <= limit);
+        let over = proposal.material.as_ref().is_some_and(|material| material.file_count() > limit);
+        if !proposal.locked() && (allowed || over) {
+            gather(tab, resolved, cx);
+        }
+        return;
+    }
     match proposal.sending {
         Sending::Going => {}
         Sending::Sent | Sending::Failed => {

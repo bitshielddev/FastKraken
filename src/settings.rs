@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::{
     ffi::OsStr,
     fs,
+    num::NonZeroUsize,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -124,6 +125,9 @@ pub(crate) struct Settings {
     pub(crate) walkthrough: crate::reader::Format,
     #[serde(deserialize_with = "storage::lenient")]
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) walkthrough_file_limit: Option<NonZeroUsize>,
+    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) browser_port: Option<u16>,
 }
 
@@ -137,6 +141,10 @@ impl Settings {
 
     pub(crate) fn fetch_minutes(&self) -> u32 {
         self.fetch_every.unwrap_or(FETCH_MINUTES).min(MAX_FETCH_MINUTES)
+    }
+
+    pub(crate) fn walkthrough_files(&self) -> usize {
+        self.walkthrough_file_limit.map_or(crate::reader::LIMITS.files, NonZeroUsize::get)
     }
 
     pub(crate) fn clone_folder(&self) -> Option<PathBuf> {
@@ -197,6 +205,7 @@ impl Default for Settings {
             check_spelling: true,
             reader: crate::reader::Look::default(),
             walkthrough: crate::reader::Format::default(),
+            walkthrough_file_limit: None,
             browser_port: None,
         }
     }
@@ -1047,6 +1056,7 @@ pub(crate) mod tests {
             check_spelling: false,
             reader: crate::reader::Look { size: 17, wrap: false, numbers: false, marks: false, body: false, column: false, whole: true },
             walkthrough: crate::reader::Format::Markdown,
+            walkthrough_file_limit: NonZeroUsize::new(301),
             browser_port: Some(8138),
         };
         let memory = sample_memory();
@@ -1269,6 +1279,23 @@ pub(crate) mod tests {
         assert_eq!(memory.repositories[2].merge, None);
         assert_eq!(memory.repositories[3].merge, Some(crate::merge::Mode::NoFastForward));
         assert_eq!(memory.repositories[0].merge, None);
+    }
+
+    #[test]
+    fn walkthrough_file_limits_default_safely_and_can_be_reset_on_disk() {
+        let folder = Folder::new();
+        for file in ["{}", r#"{"walkthrough_file_limit":0}"#, r#"{"walkthrough_file_limit":-1}"#, r#"{"walkthrough_file_limit":"many"}"#] {
+            fs::write(folder.0.join(SETTINGS), file).unwrap();
+            let (settings, _, notice) = read(&folder.0);
+            assert_eq!((settings.walkthrough_files(), notice), (300, None), "{file}");
+        }
+        let saved = Settings { walkthrough_file_limit: NonZeroUsize::new(301), ..Settings::default() };
+        let memory = Memory::default();
+        write_files(&folder.0, &saved, &memory, None).unwrap();
+        assert_eq!(read(&folder.0).0.walkthrough_files(), 301);
+        let reset = Settings { walkthrough_file_limit: NonZeroUsize::new(crate::reader::LIMITS.files), ..Settings::default() };
+        write_files(&folder.0, &reset, &memory, Some(&(saved, memory.clone()))).unwrap();
+        assert_eq!(read(&folder.0).0.walkthrough_files(), 300);
     }
 
     #[test]

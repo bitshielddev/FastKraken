@@ -13,7 +13,7 @@ use gpui::{
     Window, div, prelude::*, rgb,
 };
 use crate::theme::px;
-use std::{os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{num::NonZeroUsize, os::unix::ffi::OsStrExt, path::PathBuf};
 
 pub(crate) const COMMANDS: &[Command] = &[Command::new(
     "app.preferences",
@@ -98,6 +98,8 @@ pub(crate) enum Action {
     ToggleReopen,
     ToggleLoginPath,
     FetchEvery(u32),
+    ApplyWalkthroughLimit,
+    ResetWalkthroughLimit,
     ToggleCheckNotices,
     ToggleSystemCheckAlerts,
     ChooseCloneFolder,
@@ -111,6 +113,7 @@ pub(crate) struct State {
     open: bool,
     section: Section,
     pub(crate) branch: Entity<CommitInput>,
+    pub(crate) walkthrough_files: Entity<CommitInput>,
     pub(crate) filter: Entity<CommitInput>,
     scroll: UniformListScrollHandle,
     page_scroll: gpui::ScrollHandle,
@@ -123,6 +126,8 @@ impl State {
     pub(crate) fn new(cx: &mut Context<Tab>) -> Self {
         let branch = cx.new(|cx| CommitInput::with_placeholder(cx, "main"));
         cx.observe(&branch, |tab, _, cx| branch_typed(tab, cx)).detach();
+        let walkthrough_files = cx.new(|cx| CommitInput::with_placeholder(cx, "Files"));
+        cx.observe(&walkthrough_files, |_, _, cx| cx.notify()).detach();
         let filter = cx.new(|cx| CommitInput::with_placeholder(cx, "Filter shortcuts"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         Self {
@@ -132,6 +137,7 @@ impl State {
             open: false,
             section: Section::General,
             branch,
+            walkthrough_files,
             filter,
             scroll: UniformListScrollHandle::new(),
             page_scroll: gpui::ScrollHandle::new(),
@@ -160,6 +166,15 @@ impl State {
 
     pub(crate) fn shows_branch(&self) -> bool {
         self.open && self.section == Section::General
+    }
+
+    fn typed_limit(&self, cx: &App) -> Option<NonZeroUsize> {
+        self.walkthrough_files.read(cx).text().trim().parse().ok()
+    }
+
+    fn show_limit(&self, cx: &mut App) {
+        let files = settings::peek(cx, Settings::walkthrough_files);
+        self.walkthrough_files.update(cx, |field, cx| field.set_text(&files.to_string(), cx));
     }
 
     pub(crate) fn shows_identity(&self) -> bool {
@@ -223,6 +238,18 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
         }
         Action::FetchEvery(minutes) => Settings::update(cx, |s| s.fetch_every = Some(minutes.min(MAX_FETCH_MINUTES))),
+        Action::ApplyWalkthroughLimit | Action::ResetWalkthroughLimit => {
+            let limit = if matches!(action, Action::ApplyWalkthroughLimit) {
+                let Some(files) = tab.ui.preferences.typed_limit(cx) else { return };
+                Some(files)
+            } else {
+                // Omitted settings are preserved on disk, so write the suggested value on reset.
+                NonZeroUsize::new(crate::reader::LIMITS.files)
+            };
+            Settings::update(cx, |s| s.walkthrough_file_limit = limit);
+            tab.ui.preferences.show_limit(cx);
+            crate::reader::file_limit_changed(tab, cx);
+        }
         Action::ChooseCloneFolder => {
             let start = Some(crate::clone::default_parent(cx));
             let ask = Ask { title: "Clone new repositories into", button: "Use this folder", want: Want::Folder, start };
@@ -264,7 +291,11 @@ fn show(tab: &mut Tab, section: Section, cx: &mut Context<Tab>) {
             crate::difftool::read(tab, cx);
         }
         Section::Diff => crate::diff_text::look(tab, cx),
-        Section::OpenAi => crate::openai::shown(tab, cx),
+        Section::OpenAi => {
+            tab.ui.preferences.show_limit(cx);
+            tab.ui.preferences.page_scroll.set_offset(gpui::Point::default());
+            crate::openai::shown(tab, cx);
+        }
         #[cfg(feature = "remote")]
         Section::Browser => crate::browser_access::shown(tab, cx),
         Section::Repository => {
@@ -525,6 +556,29 @@ pub(crate) fn tick<T: Desk>(
                 .child(kit::muted(help)),
         );
     kit::pressable(row, action, cx)
+}
+
+pub(crate) fn walkthrough_limit<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
+    let typed = ui.preferences.typed_limit(cx).map(NonZeroUsize::get);
+    let current = settings::peek(cx, Settings::walkthrough_files);
+    let suggested = crate::reader::LIMITS.files;
+    let help = if typed.is_none() {
+        format!("Enter a positive whole number. The current limit is {current}.")
+    } else {
+        format!("We suggest {suggested} for all repositories. Larger previews take longer to prepare. Request size limits still apply.")
+    };
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().w(px(86.)).child(ui.preferences.walkthrough_files.clone()))
+        .child(kit::btn("walkthrough-limit-apply", "Apply").small()
+            .enabled(typed.is_some_and(|files| files != current))
+            .on(view::Action::Preferences(Action::ApplyWalkthroughLimit), cx))
+        .child(kit::btn("walkthrough-limit-reset", "Reset").small().ghost()
+            .enabled(current != suggested || typed != Some(suggested))
+            .on(view::Action::Preferences(Action::ResetWalkthroughLimit), cx));
+    setting("Maximum changed files", Some(help.into()), controls)
 }
 
 fn general<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> Div {
@@ -816,6 +870,8 @@ fn shortcuts<T: Desk>(ui: &Ui, cx: &mut Context<T>) -> Div {
 
 pub(crate) fn field_focused(ui: &Ui, window: &Window, cx: &App) -> bool {
     (!ui.preferences.shows_branch() && ui.preferences.branch.focus_handle(cx).is_focused(window))
+        || ((!ui.preferences.open || ui.preferences.section != Section::OpenAi)
+            && ui.preferences.walkthrough_files.focus_handle(cx).is_focused(window))
         || ((!ui.preferences.open || ui.preferences.section != Section::Repository)
             && ui.preferences.agent.label.focus_handle(cx).is_focused(window))
         || (!ui.preferences.shows_filter() && ui.preferences.filter.focus_handle(cx).is_focused(window))

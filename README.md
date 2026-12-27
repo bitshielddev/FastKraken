@@ -10,6 +10,8 @@ To read a sequence, click the first commit in the graph and Shift-click the last
 
 For an explanation, choose **Create AI walkthrough…** (**AI walkthrough…** in narrow windows). Review the messages and changes, then choose **Generate walkthrough** when you're ready to send them to OpenAI.
 
+Walkthroughs default to **300 changed files**. To review a larger change, choose **Change file limit…** in the preview or open **Preferences → OpenAI → AI walkthroughs**. Enter a new **Maximum changed files** value and choose **Apply**. The setting applies to all repositories. **Reset** restores 300. If the request is still too large, untick some files in the preview.
+
 ## Split a commit with AI
 
 To break up a commit that does too much, choose **Split commit with AI…** from its menu. It works on commits of the checked-out branch that are not merges. A model proposes how to group the changes into smaller commits and writes their messages.

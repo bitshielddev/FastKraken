@@ -745,6 +745,7 @@ pub(crate) fn mirror(tab: &mut Tab, cx: &mut Context<Tab>) {
     }
     crate::diff_options::follow(tab, &chosen, cx);
     crate::diff_text::follow(tab, &chosen);
+    crate::reader::file_limit_changed(tab, cx);
 }
 
 
