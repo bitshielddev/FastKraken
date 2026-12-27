@@ -158,6 +158,7 @@ impl State {
             let stops = &mut tab.ui.openai.stops;
             stops.resize_with(rows.max(stops.len()), || std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
             crate::reader::account_changed(tab, cx);
+            crate::split::proposal::account_changed(tab, cx);
             cx.notify();
         });
         Self {
@@ -439,7 +440,7 @@ fn joined(connection: &Connection, told: Option<Trouble>) -> Notice {
     };
     match told {
         Some(told) => Notice::new(Tone::Info, title, format!("One thing to know: {}", told.text())).sticky(),
-        None => Notice::new(Tone::Success, title, "Nothing is sent until you choose Generate walkthrough."),
+        None => Notice::new(Tone::Success, title, "Nothing is sent until you choose Generate walkthrough or Plan the split."),
     }
 }
 

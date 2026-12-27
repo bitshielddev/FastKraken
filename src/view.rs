@@ -13,7 +13,7 @@ pub(crate) use diff_view::{
     clipped as diff_clipped, doc_row as diff_doc_row, drawn as diff_drawn, highlights as diff_highlights,
     line_background as diff_background, marker as diff_marker,
     part as diff_part, part_at as diff_part_at, piece as diff_piece, placeholder_text as diff_placeholder, state_text,
-    rows as diff_rows, shaped as diff_shaped, visual_of as diff_visual_of, width_in_cells as diff_cells,
+    rows as diff_rows, shaped as diff_shaped, visual_of as diff_visual_of, width_in_cells as diff_cells, wide,
 };
 use crate::diff_doc::{DiffDoc, PatchState};
 use gpui::{
@@ -1284,7 +1284,7 @@ impl Ui {
     }
 
     pub(crate) fn shown(&self) -> Shown {
-        Shown { sidebar: !self.sidebar_hidden, panel: !self.panel_hidden && !self.split.open() }
+        Shown { sidebar: !self.sidebar_hidden, panel: !self.panel_hidden && !self.split.engaged() }
     }
 
     pub(crate) fn columns_drawn(&self, viewport: f32) -> (f32, f32, f32) {
@@ -3202,7 +3202,7 @@ pub(crate) fn centre(ui: &Ui) -> Centre {
     let browsing = !crate::operation::owns_panel(ui);
     if ui.activity.open() {
         Centre::Activity
-    } else if ui.split.open() {
+    } else if ui.split.engaged() {
         Centre::SplitCommit
     } else if ui.reader.open() {
         Centre::Reader

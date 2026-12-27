@@ -150,7 +150,7 @@ pub(crate) struct Wrapped {
     first: Vec<usize>,
 }
 
-fn wide(c: char) -> bool {
+pub(crate) fn wide(c: char) -> bool {
     matches!(
         c as u32,
         0x1100..=0x115f

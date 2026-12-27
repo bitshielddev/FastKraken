@@ -217,7 +217,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         tab.dispatch(view::Action::Activity(crate::activity::Action::Step(how)), window, cx);
         return;
     }
-    if crate::split::view::showing(ui) && zone != Zone::Sidebar {
+    if (crate::split::view::showing(ui) || crate::split::view::previewing(ui)) && zone != Zone::Sidebar {
         crate::split::view::key(tab, action, window, cx);
         return;
     }

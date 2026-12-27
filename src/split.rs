@@ -1,16 +1,15 @@
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod answer;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod asking;
 pub(crate) mod build;
 pub(crate) mod carried;
 pub(crate) mod editor;
-#[cfg_attr(not(test), allow(dead_code))]
+mod exact;
 pub(crate) mod material;
+pub(crate) mod proposal;
+mod proposal_page;
 pub(crate) mod rehearsal;
 pub(crate) mod view;
 pub(crate) mod plan;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod request;
 #[cfg(test)]
 mod tests;
@@ -20,6 +19,7 @@ pub(crate) mod units;
 
 use crate::{
     guard::{Seen, display},
+    journal::{Change, Mode},
     notice::{self, Failure, Outcome},
     repository::{Repository, checked, validate_oid},
 };
@@ -255,6 +255,7 @@ fn told(repo: &Repository, commit: &str) -> Result<(Vec<u8>, Option<String>)> {
 }
 
 pub(crate) fn open(repo: &Repository, commit: &str, branch: &str, seen: &Seen) -> Result<std::result::Result<Source, String>> {
+    build::tidy(&std::env::temp_dir());
     let Some((head_ref, tip)) = attached(seen) else { return Ok(Err(NO_BRANCH.to_owned())) };
     let range = match range(repo, commit, tip, branch)? {
         Ok(range) => range,
@@ -318,6 +319,10 @@ impl Split {
     }
 
     pub(crate) fn apply(&self, repo: &Repository) -> std::result::Result<Applied, Failure> {
+        self.made(repo).map_err(Failure::changing_nothing)
+    }
+
+    fn made(&self, repo: &Repository) -> std::result::Result<Applied, Failure> {
         let source = &self.source;
         let (branch, commit) = (&source.branch, source.commit.as_str());
         let (head_ref, tip) = attached(&source.seen).ok_or_else(|| NO_BRANCH.to_owned())?;
@@ -372,12 +377,13 @@ impl Split {
             1 => format!("1 later commit was rewritten. {branch} is at {}.", notice::short(&head)),
             n => format!("{n} later commits were rewritten. {branch} is at {}.", notice::short(&head)),
         };
-        if build::copy_notes(repo, range.later.iter().map(|(oid, _)| (oid, &moved[oid]))).is_err() {
-            detail.push_str(" Their notes could not be copied.");
+        if build::copy_notes(repo, moved.iter()).is_err() {
+            detail.push_str(" The notes on the commits it replaces could not be copied.");
         }
+        let change = head_ref.to_str().map(|name| Change::MoveBranch { reference: name.to_owned(), before: tip.to_owned(), after: head.clone(), mode: Mode::Soft });
         let outcome = Outcome::titled(format!("Split one commit into {count}"), detail)
             .undone_as(self.undo_title())
-            .moving(crate::journal::Mode::Soft);
+            .changing_only(change);
         Ok(Applied { outcome: crate::operation::backend::offer_force_push(repo, outcome), last })
     }
 }

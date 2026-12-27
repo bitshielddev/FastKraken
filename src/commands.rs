@@ -904,7 +904,7 @@ fn run_on<T: Desk>(app: &mut T, id: &str, targets: &[Target], window: &mut Windo
 }
 
 pub(crate) fn targets(ui: &Ui) -> Vec<Target> {
-    if crate::reader::showing(ui) {
+    if crate::reader::showing(ui) || crate::split::view::previewing(ui) {
         return vec![Target::Repo];
     }
     let current = Target::current(ui);

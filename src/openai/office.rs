@@ -3,7 +3,7 @@ use super::{
     identity::Identity,
     models::{documented, offered, suggested},
     trouble::{Kind, Trouble, local, stored},
-    wire::{self, Model, Renewed, Service, UNCONFIRMED},
+    wire::{self, Model, Renewed, Route, Service, UNCONFIRMED},
 };
 use crate::{
     auth::secret,
@@ -352,8 +352,9 @@ impl Office {
     }
 
     pub(super) fn offer(&self, connection: &Connection) -> Offer {
+        let formless = self.formless(connection);
         let offers = guard(&self.offers);
-        let Some(offered) = offers.get(&connection.id) else { return Offer { stale: true, picked: connection.model.is_some(), ..Offer::default() } };
+        let Some(offered) = offers.get(&connection.id) else { return Offer { stale: true, picked: connection.model.is_some(), formless, ..Offer::default() } };
         let listed = |picked: &Model| offered.models.iter().any(|model| model.slug == picked.slug);
         let gone = connection.model.as_ref().filter(|picked| !listed(picked)).map(|picked| format!("{} is no longer offered to this connection. Choose another model.", picked.name));
         Offer {
@@ -361,7 +362,15 @@ impl Office {
             note: gone.or_else(|| offered.note.map(str::to_owned)),
             picked: connection.model.is_some(),
             stale: offered.at.elapsed() > FRESH,
+            formless,
         }
+    }
+
+    fn formless(&self, connection: &Connection) -> bool {
+        let endpoint = connection.endpoint.as_deref().filter(|_| connection.means == Means::Key);
+        let (Some(model), Ok(service)) = (self.model(connection), self.service.through(endpoint)) else { return false };
+        let route = if service.own.is_none() { Some(Route::Responses) } else { service.route() };
+        route.is_some_and(|route| !service.shapes(route, connection.means, &model.slug))
     }
 
     pub(super) fn pick(&self, id: &str, model: &Model) -> Result<Connection, Trouble> {

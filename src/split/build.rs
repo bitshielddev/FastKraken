@@ -18,7 +18,11 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
+
+const FOLDER: &str = "fastkraken-split-";
+const FORGOTTEN: Duration = Duration::from_secs(24 * 60 * 60);
 
 const SCRATCH: &[&str] = &[
     "-c",
@@ -126,6 +130,16 @@ fn named(output: &[u8]) -> Result<String> {
     Ok(oid)
 }
 
+pub(super) fn tidy(folder: &Path) {
+    let Ok(held) = fs::read_dir(folder) else { return };
+    for entry in held.flatten().filter(|entry| entry.file_name().as_bytes().starts_with(FOLDER.as_bytes())) {
+        let made = entry.metadata().ok().filter(fs::Metadata::is_dir).and_then(|made| made.modified().ok());
+        if made.and_then(|made| made.elapsed().ok()).is_some_and(|age| age > FORGOTTEN) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub(crate) fn trees(repo: &Repository, cut: &Cut, parts: &[Part], from: usize) -> Result<Vec<String>> {
     if !fits(cut, parts) {
         return Err(STALE.to_owned());
@@ -134,7 +148,7 @@ pub(crate) fn trees(repo: &Repository, cut: &Cut, parts: &[Part], from: usize) -
         return Ok(Vec::new());
     }
     let scratch = tempfile::Builder::new()
-        .prefix("fastkraken-split-")
+        .prefix(FOLDER)
         .tempdir()
         .map_err(|e| format!("Make a private folder for the split: {e}"))?;
     let index = scratch.path().join("index");

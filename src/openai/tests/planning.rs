@@ -131,6 +131,38 @@ fn a_renewed_sign_in_and_a_refused_form_together_send_three_times_at_most() {
 }
 
 #[test]
+fn a_failure_after_a_second_send_does_not_say_that_nothing_was_sent_again() {
+    let formless = || Script::refused(400, &json!({"error": {"code": "invalid_value", "param": "text.format", "message": "No"}}));
+    let cut = || Script::streamed([started("{\"commits\": ["), vec![Act::Cut]].concat());
+    for (scripts, wanted) in [
+        (vec![cut()], "Nothing was asked again by itself. Plan the split asks for a new one."),
+        (vec![formless(), cut()], "The request was sent twice, because the first was turned away. Nothing more is sent until you choose Plan the split."),
+        (vec![formless(), Script::streamed(started("{"))], "The request was sent twice, because the first was turned away. Nothing more is sent until you choose Plan the split."),
+    ] {
+        let planner = Planner::new(Means::Key, None, false);
+        let request = planner.request();
+        let sends = scripts.len();
+        scripts.into_iter().for_each(|script| planner.desk.fake.answer(script));
+        let told = planner.send(&request, &Flight::new()).unwrap_err().text;
+        assert_eq!(planner.statuses().len(), sends);
+        assert!(told.contains(wanted) && told.contains("asked again") == (sends == 1), "{told}");
+    }
+}
+
+#[test]
+fn a_page_hears_from_the_connection_that_the_form_was_refused_for_this_model() {
+    for (planner, unshaped) in Planner::all().into_iter().zip([Unshaped::Plan, Unshaped::Named, Unshaped::Listed, Unshaped::Told]) {
+        let request = planner.request();
+        assert!(!planner.courier().offer().formless);
+        planner.send(&request, &Flight::new()).unwrap();
+        assert!(!planner.courier().offer().formless, "{unshaped:?}");
+        planner.desk.fake.set(|stage| stage.unshaped = Some(unshaped));
+        planner.send(&request, &Flight::new()).unwrap();
+        assert!(planner.courier().offer().formless, "{unshaped:?}");
+    }
+}
+
+#[test]
 fn a_plan_is_never_asked_for_again_after_a_cut_a_wait_or_an_error() {
     let planner = Planner::new(Means::Key, None, false);
     let request = planner.request();

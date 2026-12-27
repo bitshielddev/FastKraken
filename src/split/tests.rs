@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::{
-    journal::{Way, replay, tests::entry_of},
+    journal::{Change as Moved, Mode, Way, replay, tests::{entry_of, tried}},
     operation::{
         tests::{commit, oid, write},
         with_input,
@@ -26,6 +26,7 @@ use std::{
 
 mod answering;
 pub(super) mod asking;
+mod proposal;
 mod editing;
 
 struct Dice(u64);
@@ -445,6 +446,58 @@ fn undo_and_redo_move_only_the_branch_and_keep_staged_and_unsaved_work() {
 }
 
 #[test]
+fn undoing_a_split_leaves_other_branches_and_tags_as_they_became_meanwhile() {
+    let (f, oids) = camp();
+    for name in ["side", "gone"] {
+        f.git(&["branch", name, &oids[0]]);
+    }
+    let source = opened(&f.repo, &oids[1]);
+    let split = Split { source: source.clone(), plan: halves(&source.cut) };
+    let entry = entry_of(&f.repo, |repo| {
+        f.git(&["branch", "--force", "side", &oids[1]]);
+        f.git(&["branch", "--delete", "--force", "gone"]);
+        f.git(&["branch", "fresh", &oids[2]]);
+        f.git(&["tag", "seen", &oids[2]]);
+        split.apply(repo).map(|applied| applied.outcome)
+    });
+    let moved = Moved::MoveBranch { reference: "refs/heads/main".into(), before: oids[2].clone(), after: oid(&f, "main"), mode: Mode::Soft };
+    assert_eq!(entry.changes, [moved]);
+    let refs = || git(&f.repo, &["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads", "refs/tags"]);
+    let main = |oid: &str| format!("fresh {0}\nmain {oid}\nside {1}\nseen {0}", oids[2], oids[1]);
+    let after = oid(&f, "main");
+    let undone = replay(&f.repo, &entry, Way::Undo).unwrap();
+    assert_eq!(refs(), main(&oids[2]));
+    replay(&f.repo, &undone.entry, Way::Redo).unwrap();
+    assert_eq!(refs(), main(&after));
+}
+
+#[test]
+fn a_split_on_a_branch_that_stands_for_another_can_be_undone() {
+    let (f, oids) = camp();
+    f.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+    f.git(&["symbolic-ref", "HEAD", "refs/heads/alias"]);
+    let source = Arc::new(open(&f.repo, &oids[1], "main", &f.repo.checkout().unwrap()).unwrap().unwrap());
+    let split = Split { source: source.clone(), plan: halves(&source.cut) };
+    let entry = entry_of(&f.repo, |repo| split.apply(repo).map(|applied| applied.outcome));
+    assert_ne!(oid(&f, "main"), oids[2]);
+    replay(&f.repo, &entry, Way::Undo).unwrap();
+    assert_eq!((oid(&f, "main"), oid(&f, "alias")), (oids[2].clone(), oids[2].clone()));
+}
+
+#[test]
+fn a_split_that_was_refused_leaves_nothing_to_undo_when_someone_else_moved_the_branch() {
+    let (f, oids) = camp();
+    let source = opened(&f.repo, &oids[1]);
+    let split = Split { source: source.clone(), plan: halves(&source.cut) };
+    let (result, entry) = tried(&f.repo, |repo| {
+        commit(&f, "mine.txt", "mine\n", "Work elsewhere");
+        split.apply(repo).map(|applied| applied.outcome)
+    });
+    assert_eq!(result.err().unwrap().text, "The checked-out branch or its tip changed. Reopen the action.");
+    assert!(entry.is_none(), "{entry:?}");
+}
+
+#[test]
 fn a_branch_that_moved_or_an_operation_in_progress_stops_the_split() {
     let (f, oids) = camp();
     let source = opened(&f.repo, &oids[1]);
@@ -646,6 +699,28 @@ fn a_commit_whose_objects_were_cleaned_up_after_the_preview_is_still_split_whole
     sound(&f.repo);
     assert_eq!(git(&f.repo, &["rev-parse", "main~1^{tree}"]), shown[0]);
     assert_eq!(oid(&f, "main~5"), oids[0]);
+}
+
+#[test]
+fn folders_an_interrupted_split_left_behind_are_removed_after_a_day_and_nothing_else_is() {
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name: &str| folder.path().join(name);
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+    let age = |name: &str| fs::File::open(at(name)).unwrap().set_modified(long_ago).unwrap();
+    for name in ["fastkraken-split-old", "fastkraken-split-new", "fastkraken-hooks-old", "kept"] {
+        fs::create_dir(at(name)).unwrap();
+        fs::write(at(name).join("0"), "part of a file\n").unwrap();
+    }
+    fs::write(at("fastkraken-split-file"), "a file\n").unwrap();
+    for name in ["fastkraken-split-old", "fastkraken-split-file", "fastkraken-hooks-old", "kept"] {
+        age(name);
+    }
+    symlink(at("kept"), at("fastkraken-split-link")).unwrap();
+    build::tidy(folder.path());
+    let mut left: Vec<String> = fs::read_dir(folder.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["fastkraken-hooks-old", "fastkraken-split-file", "fastkraken-split-link", "fastkraken-split-new", "kept"]);
+    assert!(at("kept").join("0").is_file());
 }
 
 #[test]
@@ -931,16 +1006,20 @@ fn the_facts_name_what_stays_behind_and_a_pushed_commit_offers_a_force_push() {
 }
 
 #[test]
-fn notes_follow_later_commits_only_when_the_settings_ask_for_it() {
+fn notes_go_to_the_last_part_and_to_later_commits_only_when_the_settings_ask_for_it() {
     for asked in [false, true] {
         let (f, oids) = camp();
+        f.git(&["notes", "add", "-m", "Cold", &oids[1]]);
         f.git(&["notes", "add", "-m", "Windy", &oids[2]]);
         if asked {
             f.git(&["config", "notes.rewriteRef", "refs/notes/commits"]);
         }
         let source = opened(&f.repo, &oids[1]);
         applied(&f.repo, &source, halves(&source.cut));
-        assert_eq!(git(&f.repo, &["log", "--max-count=1", "--format=%N", "main"]), if asked { "Windy" } else { "" });
+        let shown = git(&f.repo, &["log", "--max-count=3", "--format=%s: %N", "main"]);
+        let shown: Vec<&str> = shown.lines().filter(|line| !line.is_empty()).map(str::trim_end).collect();
+        let wanted = if asked { ["Reach the summit: Windy", "Finish: Cold", "Begin:"] } else { ["Reach the summit:", "Finish:", "Begin:"] };
+        assert_eq!(shown, wanted);
     }
 }
 

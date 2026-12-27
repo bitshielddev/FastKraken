@@ -2002,7 +2002,7 @@ impl Tab {
                 settings::Settings::update(cx, |s| s.diff_mode = mode);
                 cx.notify();
             }
-            Action::CloseDiff if self.ui.split.open() => {
+            Action::CloseDiff if self.ui.split.engaged() => {
                 split::view::dispatch(self, split::view::Action::Cancel, window, cx);
             }
             Action::CloseDiff if self.ui.blame.open() => {

@@ -186,7 +186,6 @@ pub(crate) fn started(text: &str) -> Vec<Act> {
 pub(crate) struct Generation {
     pub(crate) bearer: Bearer,
     pub(crate) body: Value,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) text: String,
     pub(crate) status: u16,
     pub(crate) hung_up: bool,

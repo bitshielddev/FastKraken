@@ -10,6 +10,14 @@ To read a sequence, click the first commit in the graph and Shift-click the last
 
 For an explanation, choose **Create AI walkthrough…** (**AI walkthrough…** in narrow windows). Review the messages and changes, then choose **Generate walkthrough** when you're ready to send them to OpenAI.
 
+## Split a commit with AI
+
+To break up a commit that does too much, choose **Split commit with AI…** from its menu. It works on commits of the checked-out branch that are not merges. A model proposes how to group the changes into smaller commits and writes their messages.
+
+The page that opens lists each file as **Full text**, **Name only** or **Hidden**, says which files may hold a secret, and shows the exact text that would go to OpenAI. A file sent by name only goes into one commit as a whole. Lines of the message that name people are left out. Nothing is sent until you choose **Plan the split**.
+
+Then review the plan: move changes between commits, edit messages, reorder or join commits. FastKraken makes the commits itself when you choose **Split into … commits**, and the files at the end are identical to those of the original. The commits in between are not built or tested. **Undo** takes the split back.
+
 ## Use FastKraken in a browser
 
 Open **Preferences**, select **Browser access**, and choose **Start**. FastKraken then answers at an address that only this Mac can reach. **Open in browser** opens it here, and **Copy address** copies it. Whoever has the address can use FastKraken as you. It changes each time you start. **Stop** or quitting FastKraken ends the access, and with it anything the browser has not finished, such as a push.

@@ -163,7 +163,7 @@ impl File {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn form(&self) -> Form {
         if self.text.is_some() { self.form } else { Form::Whole }
     }

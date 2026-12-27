@@ -46,7 +46,7 @@ pub(crate) const COMMANDS: &[commands::Command] = {
             |_, target, _| always(target),
             |_, _| Some(view::Action::Help(Action::Reader)),
         )
-        .words(&["reader help", "chapters", "read changes locally", "how to", "walkthrough", "explain", "openai", "chatgpt"])
+        .words(&["reader help", "chapters", "read changes locally", "how to", "walkthrough", "explain", "split commit", "openai", "chatgpt"])
         .icon("book")
         .bar(Bar::Help),
     ]
@@ -174,6 +174,10 @@ fn heading(group: Group) -> &'static str {
     }
 }
 
+fn section(command: &commands::Command) -> &'static str {
+    if command.id.starts_with("split-commit.") { "Reviewing a split" } else { heading(command.group) }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Listed {
     pub section: &'static str,
@@ -183,13 +187,13 @@ pub(crate) struct Listed {
 
 pub(crate) fn listing(ui: &Ui) -> Vec<Listed> {
     let mut commands: Vec<_> = commands::all()
-        .filter(|command| command.shortcut.is_some() && crate::split::view::listed_in_help(command.id, ui))
+        .filter(|command| command.shortcut.is_some())
         .collect();
-    commands.sort_by_key(|command| heading_order(heading(command.group)));
+    commands.sort_by_key(|command| heading_order(section(command)));
     let mut listed: Vec<Listed> = commands
         .into_iter()
         .map(|command| Listed {
-            section: heading(command.group),
+            section: section(command),
             keys: commands::keys(command.shortcut.unwrap_or_default()),
             title: (command.title)(ui, &commands::Target::Repo),
         })
@@ -212,6 +216,7 @@ fn heading_order(section: &str) -> usize {
         "Repository",
         "Fetch, pull and push",
         "Changes and commits",
+        "Reviewing a split",
         "Branches",
         "View",
         "Reader",

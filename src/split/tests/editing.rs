@@ -199,6 +199,50 @@ fn a_change_is_found_at_the_line_it_has_in_its_own_commit() {
 }
 
 #[test]
+fn everything_that_is_not_placed_moves_at_once_and_comes_back_with_one_undo() {
+    let (f, commit) = trail();
+    let source = opened(&f.repo, &commit);
+    let mut plan = planned(&source);
+    plan.unplaced = plan.parts.remove(1).units;
+    plan.unplaced.extend(std::mem::take(&mut plan.parts[1].units));
+    let waiting = plan.unplaced.clone();
+    let mut editor = Editor::new(source, plan.clone(), Mended::default());
+    assert_eq!((editor.current(), waiting.len()), (Some(&Row::Unplaced), 4));
+    assert_eq!(editor.move_to(0, To::Unplaced), None);
+    assert_eq!(editor.move_to(0, To::Part(1)), Some(1));
+    assert_eq!((editor.plan().parts[1].units.clone(), editor.problem()), (waiting.clone(), None));
+    assert!(editor.undo().is_some() && *editor.plan() == plan && !editor.can_undo());
+    assert_eq!(editor.move_to(0, To::New), Some(2));
+    assert_eq!((editor.plan().parts[2].units.clone(), editor.place()), (waiting, Some(2)));
+}
+
+#[test]
+fn a_file_the_model_was_not_shown_is_told_apart_from_one_it_forgot() {
+    let (f, commit) = trail();
+    let mut source = (*opened(&f.repo, &commit)).clone();
+    let at = |source: &Source, path: &str| source.cut.files.iter().position(|file| file.path == Path::new(path)).unwrap();
+    let map = at(&source, "map.txt");
+    source.cut.regroup(map, Form::Whole);
+    let mut plan = planned(&Arc::new(source.clone()));
+    let (hidden, forgotten) = (plan.parts[2].units.pop().unwrap(), plan.parts[1].units.pop().unwrap());
+    plan.unplaced = vec![forgotten, hidden];
+    let mended = Mended { missing: vec![forgotten], hidden: vec![hidden], ..Mended::default() };
+    let mut editor = Editor::new(Arc::new(source), plan, mended);
+    let unshown = |editor: &Editor| -> Vec<(String, bool)> {
+        let files = editor.rows().iter().filter_map(|row| if let Row::File(file) = row { Some(file) } else { None });
+        files.map(|file| (file.path.display().to_string(), file.unshown)).collect()
+    };
+    assert_eq!(unshown(&editor), [("guide.txt".to_owned(), false), ("map.txt".to_owned(), true)]);
+    assert!(!editor.unshown());
+    let row = row(&editor, "Added map.txt 1/1");
+    editor.highlight(row);
+    assert!(editor.unshown());
+    editor.move_to(row, To::Part(0));
+    editor.highlight(1);
+    assert!(unshown(&editor).iter().all(|(_, unshown)| !unshown), "once placed it is a file like any other");
+}
+
+#[test]
 fn what_was_mended_in_a_plan_is_told_until_the_first_edit() {
     let (f, commit) = trail();
     let source = opened(&f.repo, &commit);

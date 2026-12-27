@@ -30,11 +30,12 @@ pub(crate) struct Roll<const N: usize> {
     stops: Vec<[FocusHandle; N]>,
     followed: Cell<Option<usize>>,
     pressed: Rc<Cell<bool>>,
+    kept: Cell<Option<f32>>,
 }
 
 impl<const N: usize> Roll<N> {
     pub(crate) fn new(row: f32) -> Self {
-        Self { scroll: ScrollHandle::new(), row, stops: Vec::new(), followed: Cell::new(None), pressed: Rc::default() }
+        Self { scroll: ScrollHandle::new(), row, stops: Vec::new(), followed: Cell::new(None), pressed: Rc::default(), kept: Cell::new(None) }
     }
 
     pub(crate) fn hold(&mut self, rows: usize, cx: &mut App) {
@@ -89,8 +90,23 @@ impl<const N: usize> Roll<N> {
 
     pub(crate) fn in_view(&self, index: usize) -> bool {
         let (scroll, row) = (&self.scroll, self.tall());
-        let top = self.top_of(index).map(|top| top + f32::from(scroll.offset().y));
-        top.is_some_and(|top| top >= 0. && top + row <= f32::from(scroll.bounds().size.height))
+        self.place_of(index).is_some_and(|top| top >= 0. && top + row <= f32::from(scroll.bounds().size.height))
+    }
+
+    pub(crate) fn place_of(&self, index: usize) -> Option<f32> {
+        self.top_of(index).map(|top| top + f32::from(self.scroll.offset().y))
+    }
+
+    pub(crate) fn stay(&self) {
+        self.kept.set(self.place_of(0));
+    }
+
+    fn steadied(&self) -> Div {
+        let Some(list) = self.scroll.bounds_for_item(HEAD) else { return div() };
+        let Some(place) = self.kept.take() else { return div() };
+        self.scroll.scroll_to_top_of_item(HEAD + 1);
+        let above = gpui::px(-place) - list.size.height;
+        div().flex_shrink_0().mt(above).mb(-above)
     }
 
     fn follow(&self, window: &Window) {
@@ -134,6 +150,7 @@ impl<const N: usize> Roll<N> {
             div()
         };
         let pressed = self.pressed.clone();
+        let steadied = listed.is_some().then(|| self.steadied());
         let page = measured
             .id(names[0])
             .capture_any_mouse_down(move |_, window, _| {
@@ -148,6 +165,7 @@ impl<const N: usize> Roll<N> {
             .track_scroll(&self.scroll)
             .children(head.map(lane))
             .children(listed)
+            .children(steadied)
             .child(div().h(px(48.)).flex_shrink_0());
         div().flex_1().min_h_0().relative().child(page).child(kit::scrollbar(names[1], &self.scroll))
     }

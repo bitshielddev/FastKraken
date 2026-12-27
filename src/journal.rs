@@ -211,6 +211,7 @@ pub(crate) struct Report {
     pub(crate) changes: Vec<Change>,
     pub(crate) refused: Option<String>,
     pub(crate) offered: bool,
+    pub(crate) stated: bool,
 }
 
 impl Outcome {
@@ -229,6 +230,12 @@ impl Outcome {
         self
     }
 
+    pub(crate) fn changing_only(mut self, change: Option<Change>) -> Self {
+        self.journal.changes.extend(change);
+        self.journal.stated = true;
+        self
+    }
+
     pub(crate) fn offering_undo(mut self) -> Self {
         self.journal.offered = true;
         self
@@ -236,6 +243,13 @@ impl Outcome {
 
     pub(crate) fn not_undoable(mut self, reason: impl Into<String>) -> Self {
         self.journal.refused = Some(reason.into());
+        self
+    }
+}
+
+impl Failure {
+    pub(crate) fn changing_nothing(mut self) -> Self {
+        self.journal.stated = true;
         self
     }
 }
@@ -465,13 +479,13 @@ pub(crate) fn watched(
     let (mut was, mut head) = (None, None);
     if let Some(before) = before {
         let Ok(after) = Refs::read(repo) else { return (result, Some(watched)) };
-        if after.busy {
+        if after.busy && !report.stated {
             if watch.pending.is_none() && !before.busy {
                 watched.next = Next::Set(Pending { refs: before, title: report.title, mode: report.mode });
             }
             return (result, Some(watched));
         }
-        if watch.pending.is_some() {
+        if watch.pending.is_some() && !after.busy {
             watched.next = Next::Clear;
         }
         let (base, report, finished) = match watch.pending.filter(|_| before.busy) {
@@ -482,7 +496,7 @@ pub(crate) fn watched(
             }
             None => (before, report.clone(), false),
         };
-        if !base.busy {
+        if !base.busy && !report.stated {
             for change in derive(&base, &after, &report) {
                 let moved = matches!(change, Change::MoveBranch { .. } | Change::Checkout { .. });
                 if (moved || !finished) && !changes.contains(&change) {
@@ -1416,12 +1430,17 @@ fn redo_one(repo: &Repository, change: &Change) -> Step {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn entry_of(repo: &Repository, job: impl FnOnce(&Repository) -> Result<Outcome, Failure>) -> Entry {
+    pub(crate) fn tried(repo: &Repository, job: impl FnOnce(&Repository) -> Result<Outcome, Failure>) -> (Result<Outcome, Failure>, Option<Entry>) {
         let mut state = State::default();
         let watch = state.watch(true);
         let (result, seen) = watched(repo, Some(watch), || job(repo));
+        (result, state.settle(seen.unwrap()).cloned())
+    }
+
+    pub(crate) fn entry_of(repo: &Repository, job: impl FnOnce(&Repository) -> Result<Outcome, Failure>) -> Entry {
+        let (result, entry) = tried(repo, job);
         result.expect("the job ran");
-        state.settle(seen.unwrap()).cloned().expect("an entry")
+        entry.expect("an entry")
     }
     use crate::operation::tests::{commit, oid, write};
     use crate::repository::tests::Fixture;

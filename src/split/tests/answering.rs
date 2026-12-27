@@ -105,7 +105,9 @@ fn an_answer_that_cannot_be_used_says_why_in_one_sentence_and_can_be_copied() {
     for (answer, fault) in cases {
         assert_eq!(read(&request, &answer), Err(fault.clone()), "{answer}");
         let told = fault.told(&answer);
-        assert!(told.text.starts_with("The plan cannot be used, because ") && told.text.ends_with('.') && told.text.matches(". ").count() == 0, "{}", told.text);
+        let why = fault.text();
+        assert!(why.starts_with("The plan cannot be used, because ") && why.ends_with('.') && why.matches(". ").count() == 0 && !why.contains("JSON"), "{why}");
+        assert_eq!(told.text, format!("{why} It counts toward your usage all the same. Nothing more is sent until you choose Plan the split. Another model may do better."));
         assert_eq!(told.answer.as_deref(), Some(answer.as_str()).filter(|answer| !answer.trim().is_empty()));
     }
     let long = format!("u\u{202e}{}\n", "9".repeat(5_000));
@@ -132,6 +134,44 @@ fn messages_from_the_model_lose_what_cannot_be_seen_and_what_is_not_the_models_t
     assert_eq!((third.summary.as_str(), third.body.chars().count()), ("", 20_001));
     let last = request.source.carried.message(third, true);
     assert!(last.contains("Fixes #12") && last.contains("Co-authored-by: Wren") && last.contains("Change-Id: I0123"), "{last}");
+}
+
+#[test]
+fn no_credit_from_the_model_becomes_a_trailer_once_the_lines_after_it_are_gone() {
+    let (f, wide) = trail("Change the camp\n\nFixes: 12ab34cd (\"Pitch the\n camp\")");
+    let request = hiding(&f, &wide);
+    let written = |body: &str| {
+        let (plan, _) = split(&request, &planned(&[commit("One", body, &["u1", "u2"]), commit("Two", "", &["u3", "u4"])]));
+        plan.parts[0].body.clone()
+    };
+    for ending in [
+        "Co-authored-by: Eve",
+        "Co-authored-by: Eve\n\nFixes #9",
+        "Co-authored-by: Eve\n\nCloses #9.",
+        "Co-authored-by: Eve\n\nChange-Id: I99\n\nResolves #8, #9",
+        "Co-authored-by:\n Eve <eve@example.invalid>",
+        "Co-authored-by:\n Eve\n\nFixes #9",
+        "Reviewed-by:\n Lena\n\nCo-authored-by:\n Eve\n\nFixes #9",
+        "Co-authored-by: Eve\n\n camp\")",
+    ] {
+        assert_eq!(written(&format!("It holds.\n\n{ending}")), "It holds.", "{ending}");
+    }
+    assert_eq!(written("Cc: is a header here.\n\nIt holds.\n\nFixes #9"), "Cc: is a header here.\n\nIt holds.");
+}
+
+#[test]
+fn a_person_named_on_the_line_below_a_label_stays_out_of_the_request_and_on_the_new_commits() {
+    let (f, wide) = trail("Change the camp\n\nReviewed-by: Bob <bob@example.invalid>\nCo-authored-by:\n Eve <eve@example.invalid>");
+    let request = hiding(&f, &wide);
+    assert!(!request.input.contains("Eve") && !request.input.contains("eve@") && !request.input.contains("authored-by"), "{}", request.input);
+    let (mut plan, _) = split(&request, &planned(&[commit("One", "", &["u1", "u2"]), commit("Two", "", &["u3", "u4"])]));
+    let hidden = std::mem::take(&mut plan.unplaced);
+    plan.parts[1].units.extend(hidden);
+    applied(&f.repo, &request.source, plan);
+    for name in ["main~1", "main"] {
+        let trailers = git(&f.repo, &["log", "--max-count=1", "--format=%(trailers:only,unfold)", name]);
+        assert_eq!(trailers, "Reviewed-by: Bob <bob@example.invalid>\nCo-authored-by: Eve <eve@example.invalid>", "{name}");
+    }
 }
 
 #[test]

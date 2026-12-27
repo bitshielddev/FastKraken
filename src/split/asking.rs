@@ -1,6 +1,6 @@
 use super::{
     Source,
-    material::{Bar, Entry, Held, Material, TOO_LONG},
+    material::{Bar, Entry, GENERATED, Held, Material, TOO_LONG},
     request::{self, Identity, Place, Request},
     units::{Form, Id},
 };
@@ -60,7 +60,7 @@ impl Refusal {
                     format!("This is about {} tokens, and a request holds {} at most.", grouped(*tokens), grouped(limits.input))
                 };
                 if largest.is_empty() {
-                    return format!("{held} Every file is sent by name only already, so hide some of them.");
+                    return format!("{held} Sending more files by name only would not make enough room, so hide some of them.");
                 }
                 let named = largest.iter().map(|(path, bytes)| format!("{path} ({})", size(*bytes as u64))).collect::<Vec<_>>().join(", ");
                 format!("{held} Send more files by name only, or hide some. The largest: {named}.")
@@ -81,7 +81,8 @@ pub(crate) struct Outgoing {
 
 impl Outgoing {
     pub(crate) fn whole(&self) -> String {
-        format!("{}\n{}\n{}\n", self.instruction, self.input, self.form)
+        let parts = [self.instruction.as_str(), &self.input, self.form].into_iter().filter(|part| !part.is_empty());
+        parts.map(|part| format!("{part}\n")).collect()
     }
 }
 
@@ -93,6 +94,7 @@ pub(crate) struct Asking {
     states: Vec<State>,
     message: bool,
     trimmed: BTreeSet<usize>,
+    formless: bool,
     limits: Limits,
 }
 
@@ -122,7 +124,7 @@ impl Page {
 }
 
 fn started(entry: &Entry) -> State {
-    if entry.bar.is_none() && entry.findings.is_empty() { State::Full } else { State::Named }
+    if entry.bar.is_none() && !entry.suspect() { State::Full } else { State::Named }
 }
 
 impl Asking {
@@ -132,7 +134,11 @@ impl Asking {
         let groups = source.cut.tied().iter().enumerate().flat_map(|(group, files)| files.iter().map(move |file| (*file, group))).collect();
         let states = material.files.iter().map(started).collect();
         let message = material.message.findings.is_empty();
-        let mut asking = Self { source, material: Arc::new(material), groups, states, message, trimmed: BTreeSet::new(), limits: limits.clone() };
+        let telling: Vec<usize> = (0..material.files.len()).filter(|file| material.files[*file].telling.is_some()).collect();
+        let mut asking = Self { source, material: Arc::new(material), groups, states, message, trimmed: BTreeSet::new(), formless: false, limits: limits.clone() };
+        for file in telling {
+            asking.set(file, State::Hidden);
+        }
         asking.trim();
         asking
     }
@@ -153,19 +159,33 @@ impl Asking {
         self.message
     }
 
-    pub(crate) fn show_message(&mut self, shown: bool) {
-        self.message = shown;
+    pub(crate) fn show_message(&mut self, shown: bool) -> bool {
+        std::mem::replace(&mut self.message, shown) != shown
+    }
+
+    pub(crate) fn leave_form_out(&mut self, formless: bool) -> bool {
+        std::mem::replace(&mut self.formless, formless) != formless
+    }
+
+    fn form(&self) -> &'static str {
+        if self.formless { "" } else { request::FORM }
     }
 
     pub(crate) fn trimmed(&self) -> &BTreeSet<usize> {
         &self.trimmed
     }
 
+    pub(crate) fn trimmed_generated(&self) -> usize {
+        self.trimmed.iter().filter(|file| self.material.files[**file].generated).count()
+    }
+
     pub(crate) fn held_back(&self, file: usize) -> Option<String> {
         let entry = self.material.files.get(file)?;
         match &entry.bar {
             Some(bar) => Some(bar.text()),
-            None => self.trimmed.contains(&file).then(|| Bar::Kept(Why::Crowded).text()),
+            None if !self.trimmed.contains(&file) => None,
+            None if entry.generated => Some("Generated, so left out first to make room".to_owned()),
+            None => Some(Bar::Kept(Why::Crowded).text()),
         }
     }
 
@@ -199,6 +219,7 @@ impl Asking {
                 self.trimmed.insert(at);
             }
         }
+        self.formless = before.formless;
         if self.material.message == before.material.message {
             self.message = before.message;
         }
@@ -210,25 +231,43 @@ impl Asking {
     }
 
     fn trim(&mut self) {
+        let long: Vec<usize> = (0..self.states.len()).filter(|file| self.long(*file)).collect();
+        self.withhold(long, State::Named, |entry| entry.bytes);
+    }
+
+    pub(crate) fn hide_to_fit(&mut self) -> bool {
+        let short: Vec<usize> = (0..self.states.len()).filter(|file| self.states[*file] != State::Hidden && !self.long(*file)).collect();
+        self.withhold(short, State::Hidden, |entry| entry.head.len())
+    }
+
+    fn long(&self, file: usize) -> bool {
+        self.states[file] == State::Full && self.material.files[file].bytes > WORTHWHILE
+    }
+
+    fn withhold(&mut self, mut files: Vec<usize>, state: State, weight: impl Fn(&Entry) -> usize) -> bool {
         if self.fits() {
-            return;
+            return false;
         }
-        let start = self.states.clone();
-        let weight = |file: &usize| self.material.files[*file].bytes;
-        let mut largest: Vec<usize> = (0..start.len()).filter(|file| start[*file] == State::Full && weight(file) > WORTHWHILE).collect();
-        largest.sort_by_key(|file| (Reverse(weight(file)), *file));
-        let (mut least, mut most) = (0, largest.len());
+        let material = self.material.clone();
+        files.sort_by_key(|file| (!material.files[*file].generated, Reverse(weight(&material.files[*file])), *file));
+        let before = (self.states.clone(), self.trimmed.clone());
         let take = |asking: &mut Self, count: usize| {
-            asking.states.clone_from(&start);
-            largest[..count].iter().for_each(|file| asking.states[*file] = State::Named);
-            asking.trimmed = largest[..count].iter().copied().collect();
+            (asking.states, asking.trimmed) = before.clone();
+            for file in &files[..count] {
+                asking.set(*file, state);
+                if state == State::Named {
+                    asking.trimmed.insert(*file);
+                }
+            }
         };
+        let (mut least, mut most) = (0, files.len());
         while least < most {
             let middle = (least + most) / 2;
             take(self, middle);
             if self.fits() { most = middle } else { least = middle + 1 }
         }
         take(self, least);
+        least > 0
     }
 
     fn head(&self, page: &mut Page) {
@@ -280,7 +319,11 @@ impl Asking {
                 State::Hidden => {}
                 State::Named => {
                     let mode = entry.mode.as_ref().map(|mode| format!(", {mode}")).unwrap_or_default();
-                    let told = if self.trimmed.contains(&at) { TOO_LONG } else { entry.told() };
+                    let told = match self.trimmed.contains(&at) {
+                        true if entry.generated => GENERATED,
+                        true => TOO_LONG,
+                        false => entry.told(),
+                    };
                     page.say(&format!("\n{}\n", entry.head));
                     page.say(&name(entry.whole, group, &format!("the whole file, {told}{mode}")));
                 }
@@ -301,7 +344,7 @@ impl Asking {
     pub(crate) fn tally(&self) -> Tally {
         let mut page = Page::default();
         page.say(request::INSTRUCTION);
-        page.say(request::FORM);
+        page.say(self.form());
         let (names, bound) = self.write(&mut page);
         let count = |state: State| self.states.iter().filter(|held| **held == state).count();
         Tally {
@@ -320,8 +363,8 @@ impl Asking {
             return Some(Refusal::Few);
         }
         if tally.bytes > self.limits.request || tally.tokens > self.limits.input {
-            let files = self.material.files.iter().zip(&self.states).filter(|(_, state)| **state == State::Full);
-            let mut largest: Vec<(String, usize)> = files.map(|(entry, _)| (crate::reader::material::named(&entry.path), entry.bytes)).collect();
+            let files = self.material.files.iter().enumerate().filter(|(at, _)| self.long(*at));
+            let mut largest: Vec<(String, usize)> = files.map(|(_, entry)| (crate::reader::material::named(&entry.path), entry.bytes)).collect();
             largest.sort_by_key(|(_, bytes)| Reverse(*bytes));
             largest.truncate(LARGEST);
             return Some(Refusal::Large { bytes: tally.bytes, tokens: tally.tokens, largest });
@@ -335,7 +378,7 @@ impl Asking {
     pub(crate) fn outgoing(&self) -> Outgoing {
         let mut page = Page { text: Some(String::new()), ..Page::default() };
         let (names, _) = self.write(&mut page);
-        Outgoing { instruction: request::INSTRUCTION.to_owned(), input: page.text.unwrap_or_default(), form: request::FORM, names }
+        Outgoing { instruction: request::INSTRUCTION.to_owned(), input: page.text.unwrap_or_default(), form: self.form(), names }
     }
 
     pub(crate) fn identity(&self, place: &Place, account: &Account, outgoing: &Outgoing) -> Identity {

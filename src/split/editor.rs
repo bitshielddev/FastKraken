@@ -35,6 +35,7 @@ pub(crate) struct Listed {
     pub(crate) count: Count,
     pub(crate) here: usize,
     pub(crate) changes: usize,
+    pub(crate) unshown: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub(crate) struct Editor {
     source: Arc<Source>,
     plan: Plan,
     mended: Mended,
+    hidden: HashSet<Id>,
     units: HashMap<Id, (usize, usize)>,
     changes: usize,
     rows: Vec<Row>,
@@ -134,6 +136,16 @@ pub(crate) fn counted(count: usize, one: &str, many: &str) -> String {
     }
 }
 
+pub(super) fn told(change: Change) -> &'static str {
+    match change {
+        Change::Added => "Added",
+        Change::Deleted => "Deleted",
+        Change::Retyped => "Type changed",
+        Change::Renamed => crate::repository::RENAMED,
+        Change::Modified => "Modified",
+    }
+}
+
 impl Editor {
     pub(crate) fn new(source: Arc<Source>, plan: Plan, mended: Mended) -> Self {
         let mut units = HashMap::new();
@@ -143,6 +155,7 @@ impl Editor {
         let mut editor = Self {
             source,
             plan,
+            hidden: mended.hidden.iter().copied().collect(),
             mended,
             changes: units.len(),
             units,
@@ -216,6 +229,14 @@ impl Editor {
             Row::Change { id, .. } => Some(self.units.get(id)?.0),
             Row::Unplaced | Row::Part(_) => None,
         }
+    }
+
+    fn withheld(&self, ids: &[Id]) -> bool {
+        self.place.is_none() && ids.iter().all(|id| self.hidden.contains(id))
+    }
+
+    pub(crate) fn unshown(&self) -> bool {
+        self.file().is_some() && self.withheld(&self.picked(self.highlighted))
     }
 
     pub(crate) fn can_undo(&self) -> bool {
@@ -338,15 +359,13 @@ impl Editor {
             let path = self.named(file, |id| before.contains(&id) || ids.contains(&id));
             let begun = file.units().iter().any(|unit| before.contains(&unit.id));
             let status = match file.change {
-                Change::Added if !begun => "Added",
-                Change::Deleted => "Deleted",
-                Change::Retyped => "Type changed",
-                Change::Renamed if old != path => crate::repository::RENAMED,
-                _ => "Modified",
+                Change::Added if begun => told(Change::Modified),
+                Change::Renamed if old == path => told(Change::Modified),
+                change => told(change),
             };
             let changes = file.units().len();
             let count = self.count(&ids);
-            rows.push(Row::File(Listed { file: at, from: (old != path).then_some(old), path, status, count, here: ids.len(), changes }));
+            rows.push(Row::File(Listed { file: at, from: (old != path).then_some(old), path, status, count, here: ids.len(), changes, unshown: self.withheld(&ids) }));
             if changes < 2 || !self.opened.contains(&at) {
                 continue;
             }
@@ -469,6 +488,7 @@ impl Editor {
                 here.filter(|id| self.units.get(id).is_some_and(|(file, _)| *file == listed.file)).collect()
             }
             Some(Row::Change { id, .. }) => vec![*id],
+            Some(Row::Unplaced) => self.plan.unplaced.clone(),
             _ => Vec::new(),
         }
     }

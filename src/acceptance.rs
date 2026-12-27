@@ -40,6 +40,7 @@ mod publishing;
 mod publishing_mock;
 mod reader;
 mod reversals;
+mod planning;
 mod splitting;
 mod stashes;
 mod upstream;
@@ -93,7 +94,7 @@ const FOLDERS: &[&str] = &[
     "FLD01", "FLD02", "FLD03", "FLD04", "FLD05", "FLD06", "FLD07", "FLD08", "FLD09", "FLD10", "FLD11", "FLD12", "FLD13", "FLD14",
 ];
 
-const SPLIT: &[&str] = &["SPL01", "SPL02", "SPL03", "SPL04", "SPL05", "SPL06", "SPL07", "SPL08", "SPL09", "SPL10", "SPL11"];
+const SPLIT: &[&str] = &["SPL01", "SPL02", "SPL03", "SPL04", "SPL05", "SPL06", "SPL07", "SPL08", "SPL09", "SPL10", "SPL11", "SPL12", "SPL13", "SPL14", "SPL15", "SPL16", "SPL17", "SPL18", "SPL19", "SPL20"];
 
 const GAP_WAVES: &[(u8, &[&str])] =
     &[

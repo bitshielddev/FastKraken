@@ -583,7 +583,7 @@ fn covered(ui: &Ui) -> [bool; 15] {
         ui.stash.options_open(),
         ui.commit_options.picking(),
         ui.author_picker.open(),
-        ui.split.open(),
+        ui.split.engaged(),
     ]
 }
 

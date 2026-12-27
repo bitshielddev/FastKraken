@@ -41,7 +41,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Who pays, and limits",
-        "With a ChatGPT plan, a walkthrough counts toward the plan's limits, or uses your ChatGPT credits if you allow that in ChatGPT. Manage usage opens the page that shows what is used. With an API key, the organization that owns the key pays for every token sent and received, and no ChatGPT plan covers it. When a limit is reached FastKraken says so, and asks nothing again by itself.",
+        "With a ChatGPT plan, a walkthrough or a plan for a split counts toward the plan's limits, or uses your ChatGPT credits if you allow that in ChatGPT. Manage usage opens the page that shows what is used. With an API key, the organization that owns the key pays for every token sent and received, and no ChatGPT plan covers it. When a limit is reached FastKraken says so, and asks nothing again by itself.",
     ),
     (
         "What leaves this computer",
@@ -54,6 +54,10 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     (
         "Disconnect",
         "Open Preferences and choose OpenAI to disconnect a ChatGPT account or remove a key. The sign-in or key is deleted from where your passwords are kept. FastKraken then asks, in each repository that used it, what to use instead.",
+    ),
+    (
+        "Split a commit with AI",
+        "Choose Split commit with AI… from the menu of a commit on the checked-out branch. An OpenAI model proposes how to group its changes into smaller commits, and writes their messages. A page opens first and shows what would be sent: for each file its changed lines and the lines around them, its name only, or nothing. The original message goes too if you leave it ticked, and so do a few counts. Lines that name people stay out. Nothing is sent until you choose Plan the split. FastKraken makes the commits itself, after you have reviewed the plan, and nothing changes before that. Splitting can be undone like any other change to the history.",
     ),
     (
         "What stays here",

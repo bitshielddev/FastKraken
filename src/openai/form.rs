@@ -20,11 +20,11 @@ const WIDTH: f32 = 540.;
 const WIDER: f32 = 584.;
 const SIGN_IN: &str = "Continue with ChatGPT";
 const ROW: f32 = 57.;
-const AROUND: f32 = 403.;
+const AROUND: f32 = 420.;
 const NOTE: f32 = 64.;
-const USES: &str = "When you generate a walkthrough, it uses your ChatGPT plan, or your ChatGPT credits if you allow that. In ChatGPT you can see what is used, set a limit for FastKraken and choose whether it may use credits.";
-const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough: what is ticked there, the names of the compared branches, and a few counts and notes. The exact text can be read first.";
-const ELSEWHERE: &str = "Optional. Fill it in only if your organization reaches OpenAI's models through another service. That service then gets the key and the text of each walkthrough.";
+const USES: &str = "Generating a walkthrough or planning a split uses your ChatGPT plan, or your ChatGPT credits if you allow that. In ChatGPT you can see what is used, set a limit for FastKraken and choose whether it may use credits.";
+const NOT_YET: &str = "Connecting sends nothing from your repositories. Text is sent to OpenAI only when you choose Generate walkthrough or Plan the split. The page with that button lists what goes: changes, file names and messages you have not taken out, a few counts and notes, and for a walkthrough the names of the compared branches. The exact text can be read first.";
+const ELSEWHERE: &str = "Optional. Fill it in only if your organization reaches OpenAI's models through another service. That service then gets the key and the text of each request.";
 
 fn not_yet(who: &str) -> String {
     NOT_YET.replace("to OpenAI only", &format!("to {who} only"))
@@ -204,7 +204,7 @@ fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
     let choice = state.directory.as_ref().zip(office).map_or(Choice::None, |(directory, office)| office.chosen(directory));
     let place = state.directory.as_deref().map(folder);
     let intro = match &place {
-        Some(place) => format!("An OpenAI model writes the walkthrough. Choose what pays for it in {place}. Other repositories keep their own choice."),
+        Some(place) => format!("An OpenAI model writes walkthroughs and plans how to split a commit. Choose what pays for that in {place}. Other repositories keep their own choice."),
         None => "Add a connection here, then choose it in each repository that should use it.".to_owned(),
     };
     let standing = state.directory.as_ref().filter(|_| choice == Choice::Gone).and_then(|_| lacking(&choice));
@@ -219,7 +219,7 @@ fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
         "openai-none",
         choice == Choice::None,
         "No connection".to_owned(),
-        "Walkthroughs cannot be generated in this repository".to_owned(),
+        "No walkthrough or split can be asked for in this repository".to_owned(),
         (choice != Choice::None).then_some(Action::Choose(None)),
         cx,
     );
@@ -236,7 +236,7 @@ fn choosing<T: Desk>(ui: &Ui, window: &Window, cx: &Context<T>) -> Div {
         .gap_2()
         .child(way(
             "ChatGPT plan",
-            "For ChatGPT Plus and Pro. Sign in with your browser. Walkthroughs use your plan's limits, or your ChatGPT credits if you allow that, and are not billed as API usage. FastKraken cannot see your conversations.",
+            "For ChatGPT Plus and Pro. Sign in with your browser. Requests use your plan's limits, or your ChatGPT credits if you allow that, and are not billed as API usage. FastKraken cannot see your conversations.",
             sign_in(cx),
         ))
         .child(way(
@@ -375,7 +375,7 @@ fn entering<T: Desk>(state: &State, saving: bool, told: Option<&Trouble>, replac
     };
     let through = match (&reached, &host) {
         (Err(problem), _) => (*problem).to_owned(),
-        (Ok(_), Some(host)) => format!("The key and each walkthrough go to {host} instead of OpenAI."),
+        (Ok(_), Some(host)) => format!("The key and the text of each request go to {host} instead of OpenAI."),
         (Ok(_), None) => ELSEWHERE.to_owned(),
     };
     let submit = cx.listener(|app: &mut T, event: &KeyDownEvent, window: &mut Window, cx| {
@@ -485,7 +485,7 @@ pub(crate) fn preferences<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
     div()
         .flex()
         .flex_col()
-        .child(words("Reader can ask an OpenAI model to write a walkthrough of a change. Each repository remembers which connection it uses, and FastKraken never switches to another one by itself."))
+        .child(words("An OpenAI model can write a walkthrough of a change in Reader, or plan how to split a commit. Each repository remembers which connection it uses, and FastKraken never switches to another one by itself."))
         .child(group("CONNECTIONS"))
         .children(rows.collect::<Vec<_>>())
         .when(connections.is_empty(), |d| d.child(div().py_2().child(kit::muted("Nothing is connected."))))

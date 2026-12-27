@@ -55,6 +55,7 @@ pub(crate) struct Offer {
     pub(crate) note: Option<String>,
     pub(crate) picked: bool,
     pub(crate) stale: bool,
+    pub(crate) formless: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +80,7 @@ impl Told {
         Self { text: format!("{} {more}", self.text), ..self.clone() }
     }
 
-    pub(super) fn traced(self, flight: &Flight) -> Self {
+    pub(crate) fn traced(self, flight: &Flight) -> Self {
         let trace = guard(&flight.0.trace).clone();
         if let Some(trace) = trace { self.and(&trace) } else { self }
     }
@@ -116,6 +117,7 @@ pub(crate) enum Task {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape<'a> {
     Free,
+    Described,
     Json { name: &'a str, schema: &'a str },
 }
 
@@ -132,7 +134,6 @@ pub(crate) struct Letter<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Order<'a> {
     Walkthrough(&'a Request),
-    #[cfg_attr(not(test), allow(dead_code))]
     Split(&'a Planning),
 }
 
@@ -353,12 +354,10 @@ impl Rehearsal {
         *guard(&self.answer) = Some(Box::new(answer));
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan(&self, plan: impl Fn(&Planning) -> String + Send + 'static) {
         *guard(&self.plan) = Some(Box::new(plan));
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn asked(&self) -> Vec<Planning> {
         guard(&self.asked).clone()
     }

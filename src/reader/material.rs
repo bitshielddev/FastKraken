@@ -413,11 +413,15 @@ fn address(text: &str) -> bool {
     })
 }
 
-fn labelled(line: &str) -> Option<(String, &str)> {
+fn headed(line: &str) -> Option<(String, &str)> {
     let (label, rest) = line.split_once(':')?;
     let label = label.trim();
     let whole = !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    (whole && !rest.trim().is_empty()).then(|| (label.to_ascii_lowercase(), rest))
+    whole.then(|| (label.to_ascii_lowercase(), rest))
+}
+
+fn labelled(line: &str) -> Option<(String, &str)> {
+    headed(line).filter(|(_, rest)| !rest.trim().is_empty())
 }
 
 fn margin(line: &str) -> usize {
@@ -428,8 +432,12 @@ fn folded(lines: &[&str], at: usize) -> usize {
     lines[at + 1..].iter().take_while(|line| !line.trim().is_empty() && margin(line) > margin(lines[at])).count()
 }
 
+fn person_below(lines: &[&str], at: usize) -> bool {
+    folded(lines, at) > 0 && headed(lines[at]).is_some_and(|(label, rest)| rest.trim().is_empty() && PEOPLE.contains(&label.as_str()))
+}
+
 fn names_people(lines: &[&str], at: usize, closing: bool) -> bool {
-    let Some((label, rest)) = labelled(lines[at]) else { return false };
+    let Some((label, rest)) = headed(lines[at]).filter(|(_, rest)| !rest.trim().is_empty() || folded(lines, at) > 0) else { return false };
     let known = PEOPLE.contains(&label.as_str());
     let more = &lines[at + 1..at + 1 + folded(lines, at)];
     let addressed = || address(rest) || more.iter().any(|line| address(line));
@@ -438,12 +446,14 @@ fn names_people(lines: &[&str], at: usize, closing: bool) -> bool {
 
 pub(crate) fn closing(lines: &[&str]) -> usize {
     let blank = |line: &&str| line.trim().is_empty();
-    let label = |at: usize, line: &str| labelled(line).is_some() || (at > 0 && margin(line) > 0) || line.starts_with("(cherry picked from commit ");
+    let label = |start: usize, at: usize, line: &str| {
+        labelled(line).is_some() || (at > 0 && margin(line) > 0) || person_below(lines, start + at) || line.starts_with("(cherry picked from commit ")
+    };
     let mut from = lines.len();
     loop {
         let end = lines[..from].iter().rposition(|line| !blank(line)).map_or(0, |at| at + 1);
         let start = lines[..end].iter().rposition(blank).map_or(0, |at| at + 1);
-        let labels = lines[start..end].iter().enumerate().all(|(at, line)| label(at, line));
+        let labels = lines[start..end].iter().enumerate().all(|(at, line)| label(start, at, line));
         if start == 0 || (from < lines.len() && !labels) {
             return from;
         }

@@ -58,6 +58,7 @@ pub(crate) const COMMANDS: &[crate::commands::Command] = {
         )
         .words(&["squash", "fixup", "combine", "meld", "join commits"])
         .icon("merge"),
+        crate::split::proposal::COMMAND,
         Command::new(
             "commit.move-up",
             Group::Reverse,
@@ -144,7 +145,7 @@ fn rewritable(ui: &Ui) -> crate::commands::Availability {
     crate::commands::Availability::unless(busy(ui).or_else(|| operating(ui)))
 }
 
-fn on_branch(ui: &Ui, oids: &[String]) -> bool {
+pub(crate) fn on_branch(ui: &Ui, oids: &[String]) -> bool {
     let Some(head) = ui.head.as_deref().filter(|_| crate::rebase::on_branch(ui)) else {
         return false;
     };

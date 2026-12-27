@@ -1,5 +1,5 @@
 use super::{
-    carried,
+    carried::{self, Carried},
     plan::{self, Draft, Mended, Plan},
     request::Request,
     units::Id,
@@ -13,6 +13,7 @@ const SUMMARY: usize = 300;
 const BODY: usize = 20_000;
 const WHY: usize = 1_000;
 const NAMED: usize = 40;
+const SPENT: &str = "It counts toward your usage all the same. Nothing more is sent until you choose Plan the split. Another model may do better.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +53,7 @@ impl Fault {
     pub(crate) fn text(&self) -> String {
         let why = match self {
             Self::Empty => "the answer was empty",
-            Self::Prose => "the answer was not written as the JSON that was asked for",
+            Self::Prose => "the answer is not in the form that was asked for",
             Self::Cut => "the answer stops before its end",
             Self::Form => "a field of the answer is missing, unknown or of the wrong kind",
             Self::Nothing => "the answer holds no commits",
@@ -65,7 +66,7 @@ impl Fault {
     }
 
     pub(crate) fn told(&self, answer: &str) -> Told {
-        Told { answer: (!answer.trim().is_empty()).then(|| answer.into()), ..Told::helped(self.text(), Help::Model) }
+        Told { answer: (!answer.trim().is_empty()).then(|| answer.into()), ..Told::helped(format!("{} {SPENT}", self.text()), Help::Model) }
     }
 }
 
@@ -108,15 +109,21 @@ fn line(text: &str, most: usize) -> String {
     capped(&plain(text).split_whitespace().collect::<Vec<_>>().join(" "), most)
 }
 
-fn message(summary: &str, body: &str) -> (String, String) {
+fn message(carried: &Carried, summary: &str, body: &str) -> (String, String) {
     let summary = line(summary, SUMMARY);
-    let body = plain(body);
-    let lines: Vec<&str> = [summary.as_str(), ""].into_iter().chain(body.trim_matches('\n').lines().map(str::trim_end)).collect();
-    let gone: HashSet<usize> = people(&lines).into_iter().flatten().collect();
-    let left = |at: usize| !gone.contains(&at) && !carried::settles(lines[at]);
-    let kept: Vec<&str> = (2..lines.len()).filter(|at| left(*at)).map(|at| lines[at]).collect();
-    let body = capped(kept.join("\n").trim(), BODY);
-    (if left(0) { summary } else { String::new() }, body)
+    let body = carried.taken_from(&plain(body));
+    let mut lines: Vec<&str> = [summary.as_str(), ""].into_iter().chain(body.lines().map(str::trim_end)).collect();
+    loop {
+        let gone: HashSet<usize> = people(&lines).into_iter().flatten().collect();
+        let left = |at: usize| !gone.contains(&at) && !carried::settles(lines[at]);
+        let first = if left(0) { lines[0] } else { "" };
+        let rest = (2..lines.len()).filter(|at| left(*at)).map(|at| lines[at]);
+        let kept: Vec<&str> = [first, ""].into_iter().chain(rest).collect();
+        if kept == lines {
+            return (first.to_owned(), capped(lines[2..].join("\n").trim(), BODY));
+        }
+        lines = kept;
+    }
 }
 
 pub(crate) fn read(request: &Request, text: &str) -> Result<Answer, Fault> {
@@ -138,7 +145,7 @@ pub(crate) fn read(request: &Request, text: &str) -> Result<Answer, Fault> {
     for commit in reply.commits {
         let find = |name: &String| known.get(name).map(Id::to_string).ok_or_else(|| Fault::Unknown(crate::openai::excerpt(name, NAMED)));
         let units = commit.units.iter().map(find).collect::<Result<Vec<_>, _>>()?;
-        let (summary, body) = message(&commit.summary, &commit.body);
+        let (summary, body) = message(&request.source.carried, &commit.summary, &commit.body);
         drafts.push(Draft { summary, body, reason: line(&commit.why, WHY), units });
     }
     if drafts.iter().all(|draft| draft.units.is_empty()) {

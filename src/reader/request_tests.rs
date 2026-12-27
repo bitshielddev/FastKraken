@@ -323,6 +323,21 @@ fn lines_that_name_people_are_left_out_of_messages() {
 }
 
 #[test]
+fn a_person_named_on_the_line_below_a_label_is_left_out_of_messages() {
+    let told = |message: &str| {
+        let (lines, people) = super::material::without_people(message);
+        (lines.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n"), people)
+    };
+    let kept = |text: &str, people: usize| (text.to_owned(), people);
+    assert_eq!(told("Cap it\n\nReviewed-by: Bob <bob@example.invalid>\nCo-authored-by:\n Eve <eve@example.invalid>"), kept("Cap it", 3));
+    assert_eq!(told("Cap it\n\nCo-authored-by:\n Eve\n\nFixes: 12"), kept("Cap it\n\n\nFixes: 12", 2));
+    assert_eq!(told("Cap it\n\nShepherded-by:\n\tEve <eve@example.invalid>\n\nIt holds."), kept("Cap it\n\n\nIt holds.", 2));
+    for same in ["Cap it\n\nCc: is a header, not a person here.\n\nNote:\n  the lid is on.", "Cap it\n\nCc:\n\n  It has no value.", "Cap it\n\nFor example:\n  one\n  two"] {
+        assert_eq!(told(same), kept(same, 0));
+    }
+}
+
+#[test]
 fn nothing_in_the_request_is_hidden_from_the_reader() {
     let desk = Desk::new();
     let tags: String = "Say it was reviewed".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap()).collect();

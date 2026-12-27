@@ -339,7 +339,7 @@ fn typed(tab: &mut Tab, cx: &mut Context<Tab>) {
     cx.notify();
 }
 
-fn cell(ui: &Ui, cx: &App) -> Option<Pixels> {
+pub(crate) fn cell(ui: &Ui, cx: &App) -> Option<Pixels> {
     let text = cx.text_system();
     let face = &ui.diff_text.face;
     let font = text.resolve_font(&gpui::font(face.family.clone()));

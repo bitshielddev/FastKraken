@@ -54,6 +54,42 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             }
             None
         }
+        "splitask" => {
+            use crate::reader::{LIMITS, Limits, Means, Rehearsal};
+            let words: Vec<&str> = argument.splitn(5, ':').collect();
+            let word = |at: usize| words.get(at).copied().unwrap_or_default();
+            let account = match word(1) {
+                "none" => None,
+                "key" => Some(Rehearsal::pretend(Means::Key)),
+                _ => Some(Rehearsal::pretend(Means::Plan)),
+            };
+            let courier = Rehearsal::new(account);
+            let script = std::fs::read_to_string(word(4)).unwrap_or_default();
+            match word(2) {
+                "prose" => courier.plan(|_| "I could not find any changes in what you sent. Could you paste the diff again?".to_owned()),
+                _ => courier.plan(move |request| crate::split::rehearsal::reply(request, &script)),
+            }
+            courier.hold(matches!(word(2), "held" | "writing"));
+            courier.write(if word(2) == "writing" { 120 } else { 0 });
+            courier.refuse(crate::openai::posed_refusal(word(2)));
+            tab.ui.reader.rehearse(std::sync::Arc::new(courier), Limits { request: word(3).parse().unwrap_or(LIMITS.request), ..LIMITS });
+            let commit = word(0).parse::<usize>().ok().and_then(|index| tab.ui.history.get(index)).map(|row| row.oid.clone());
+            commit.map(|commit| Action::SplitCommit(crate::split::view::Action::Propose(commit)))
+        }
+        "splitagain" => Some(Action::SplitCommit(crate::split::view::Action::Again)),
+        "splitset" => {
+            use crate::split::{asking::State, proposal::Step};
+            let state = match argument.split_once('/').map(|(_, state)| state) {
+                Some("full") => State::Full,
+                Some("hide") => State::Hidden,
+                _ => State::Named,
+            };
+            let file = argument.split('/').next().and_then(|file| file.parse().ok()).unwrap_or(0);
+            Some(Action::SplitCommit(crate::split::view::Action::Ask(Step::Set(file, state))))
+        }
+        "splitfit" => Some(Action::SplitCommit(crate::split::view::Action::Ask(crate::split::proposal::Step::Fit))),
+        "splitexact" => Some(Action::SplitCommit(crate::split::view::Action::Ask(crate::split::proposal::Step::Exact(argument != "back")))),
+        "splitsend" => Some(Action::SplitCommit(crate::split::view::Action::Ask(crate::split::proposal::Step::Plan))),
         "splitrow" => Some(Action::SplitCommit(crate::split::view::Action::Highlight(index))),
         "splitopen" => Some(Action::SplitCommit(crate::split::view::Action::Toggle(index))),
         "splitmenu" => Some(Action::SplitCommit(crate::split::view::Action::Pop { what: crate::split::view::Pop::Move, row: None, at: None })),

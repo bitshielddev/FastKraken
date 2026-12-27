@@ -3,6 +3,8 @@ use super::{
     build::trees,
     editor::{Count, Editor, Goal, Listed, Row, To, counted},
     plan::{Mended, Part, Plan},
+    proposal::{self, Desk as Proposals, Proposal, Step},
+    proposal_page,
 };
 use crate::{
     Tab,
@@ -40,6 +42,7 @@ const GROUPED: usize = 16;
 const NAMED: usize = 3;
 const APPLYING: &str = "The commit is being split";
 const NO_ROW: &str = "Select a file or a change to move it";
+const UNSHOWN: &str = "This file was hidden, so the model was not shown it. Move it into a commit, or into a new one.";
 const NO_COMMIT: &str = "Select a commit first";
 const FIRST: &str = "The first commit has none before it to join";
 const NOT_EMPTY: &str = "Only a commit without changes can be removed. Move its changes or join it instead";
@@ -47,7 +50,8 @@ const NOTHING_TO_UNDO: &str = "Nothing has been edited yet";
 const NOTHING_TO_REDO: &str = "No edit has been undone";
 const FINISH: &str = "Finish or cancel the split first";
 const PROMISE: &str = "The result is identical to the original commit. The commits in between have not been built or tested.";
-const UNPLACED: &str = "These changes are not in any commit yet. Move each of them into a commit, or into a new one.";
+const UNPLACED: &str = "These changes are not in any commit yet. Move to… puts all of them into one commit, or into a new one. Select a file or change to move only that.";
+const ONE_UNPLACED: &str = "This is not in any commit yet. Move it into one, or into a new one. Select Not placed above to move everything there at once.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pop {
@@ -73,11 +77,14 @@ pub(crate) enum Action {
     Redo,
     Cancel,
     Apply,
+    Propose(String),
+    Again,
+    Ask(Step),
 }
 
 impl Action {
     pub(crate) fn writes(&self) -> bool {
-        matches!(self, Action::Apply)
+        matches!(self, Action::Apply | Action::Propose(_) | Action::Again | Action::Ask(Step::Plan))
     }
 }
 
@@ -167,11 +174,24 @@ struct Open {
 pub(crate) struct State {
     open: Option<Open>,
     ticket: u64,
+    pub(super) desk: Proposals,
 }
 
 impl State {
     pub(crate) fn open(&self) -> bool {
         self.open.is_some()
+    }
+
+    pub(crate) fn engaged(&self) -> bool {
+        self.open() || self.page().is_some()
+    }
+
+    pub(crate) fn page(&self) -> Option<&Proposal> {
+        self.desk.page()
+    }
+
+    pub(crate) fn asking(&self) -> bool {
+        self.page().is_some_and(Proposal::locked)
     }
 
     pub(crate) fn editor(&self) -> Option<&Editor> {
@@ -183,7 +203,7 @@ impl State {
     }
 
     pub(crate) fn settled(&self) -> bool {
-        self.open.as_ref().is_none_or(|open| !open.preview.reading && !open.applying)
+        self.desk.settled() && self.open.as_ref().is_none_or(|open| !open.preview.reading && !open.applying)
     }
 
     pub(crate) fn displaced(&mut self) {
@@ -203,8 +223,16 @@ impl Open {
     }
 }
 
-pub(crate) fn showing(ui: &Ui) -> bool {
+fn covers(ui: &Ui) -> bool {
     view::centre(ui) == view::Centre::SplitCommit && !ui.preferences.open()
+}
+
+pub(crate) fn showing(ui: &Ui) -> bool {
+    covers(ui) && ui.split.page().is_none()
+}
+
+pub(crate) fn previewing(ui: &Ui) -> bool {
+    covers(ui) && ui.split.page().is_some()
 }
 
 pub(crate) fn keyed(ui: &Ui) -> bool {
@@ -212,7 +240,7 @@ pub(crate) fn keyed(ui: &Ui) -> bool {
 }
 
 pub(crate) fn shows_diff(ui: &Ui) -> bool {
-    ui.split.open.as_ref().is_some_and(|open| open.preview.placed)
+    ui.split.page().is_none() && ui.split.open.as_ref().is_some_and(|open| open.preview.placed)
 }
 
 pub(crate) fn updating(ui: &Ui) -> bool {
@@ -250,11 +278,9 @@ pub(crate) fn refusal(ui: &Ui) -> Option<String> {
 
 pub(crate) fn hides(ui: &Ui, action: &view::Action) -> Option<&'static str> {
     use view::Action as A;
-    if !ui.split.open() {
-        return None;
-    }
+    let finish = finish(ui)?;
     match action {
-        A::TogglePanel | A::Commit | A::CommitAll | A::FocusSummary | A::ViewChanges | A::OpenDiff | A::ToggleAmend => Some(FINISH),
+        A::TogglePanel | A::Commit | A::CommitAll | A::FocusSummary | A::ViewChanges | A::OpenDiff | A::ToggleAmend => Some(finish),
         A::Select(_)
         | A::Inspect(_)
         | A::Compare(_)
@@ -271,13 +297,31 @@ pub(crate) fn hides(ui: &Ui, action: &view::Action) -> Option<&'static str> {
         | A::Refs(crate::refs::Action::Inspect(..))
         | A::Search(crate::search::Action::Open | crate::search::Action::ShowList)
         | A::Stash(crate::stash::Action::OpenFile(_) | crate::stash::Action::AllChanges)
-        | A::Merge(crate::merge::Action::Open(_)) => Some(FINISH),
+        | A::Merge(crate::merge::Action::Open(_)) => Some(finish),
         _ => None,
     }
 }
 
+fn finish(ui: &Ui) -> Option<&'static str> {
+    match ui.split.page() {
+        Some(_) => Some(proposal::LEAVE),
+        None => ui.split.open().then_some(FINISH),
+    }
+}
+
 pub(crate) fn blocks(ui: &Ui) -> Option<String> {
-    ui.split.open().then(|| FINISH.to_owned())
+    finish(ui).map(str::to_owned)
+}
+
+pub(crate) fn unplannable(ui: &Ui) -> Option<String> {
+    let editor = ui.split.editor()?;
+    if ui.split.applying() {
+        return Some(APPLYING.to_owned());
+    }
+    let source = editor.source();
+    let gone = ui.history_complete && !crate::rewrite::on_branch(ui, std::slice::from_ref(&source.commit));
+    let left = || gone.then(|| format!("This commit is no longer on {}", source.branch));
+    interrupted(ui).or_else(|| proposal::unavailable(ui)).or_else(left)
 }
 
 fn editing(ui: &Ui, target: &Target) -> bool {
@@ -297,7 +341,7 @@ fn unplaced(editor: &Editor) -> Option<&'static str> {
 }
 
 fn unmovable(editor: &Editor) -> Option<&'static str> {
-    editor.file().is_none().then_some(NO_ROW)
+    (editor.file().is_none() && editor.current() != Some(&Row::Unplaced)).then_some(NO_ROW)
 }
 
 fn unjoinable(editor: &Editor) -> Option<&'static str> {
@@ -318,11 +362,9 @@ fn unshiftable(editor: &Editor, delta: isize) -> Option<&'static str> {
 }
 
 pub(crate) fn undoing(ui: &Ui, back: bool) -> Option<Availability> {
-    if !ui.split.open() {
-        return None;
-    }
+    let finish = finish(ui)?;
     if !showing(ui) {
-        return Some(Availability::Disabled(FINISH.to_owned()));
+        return Some(Availability::Disabled(finish.to_owned()));
     }
     Some(offered(ui, &Target::Repo, |editor| match back {
         true => (!editor.can_undo()).then_some(NOTHING_TO_UNDO),
@@ -401,6 +443,18 @@ pub(crate) const COMMANDS: &[Command] = &[
     .keys("backspace")
     .scope(KEYED),
     Command::new(
+        "split-commit.plan-again",
+        Group::Reverse,
+        |_, _| "Plan the split again…".into(),
+        |ui, target, _| match editing(ui, target) {
+            true => Availability::unless(unplannable(ui)),
+            false => Availability::Hidden,
+        },
+        |_, _| Some(view::Action::SplitCommit(Action::Again)),
+    )
+    .words(&["ask again", "new plan", "openai", "chatgpt"])
+    .icon("refresh"),
+    Command::new(
         "split-commit.apply",
         Group::Reverse,
         |ui, _| ui.split.editor().map_or_else(|| "Split commit".to_owned(), applying_title),
@@ -415,10 +469,6 @@ pub(crate) const COMMANDS: &[Command] = &[
     .keys("cmd-enter")
     .scope(KEYED),
 ];
-
-pub(crate) fn listed_in_help(id: &str, ui: &Ui) -> bool {
-    !id.starts_with("split-commit.") || ui.split.open()
-}
 
 fn applying_title(editor: &Editor) -> String {
     format!("Split into {}", counted(editor.plan().parts.len(), "commit", "commits"))
@@ -538,6 +588,7 @@ pub(crate) fn ask_to_leave(tab: &mut Tab, leaving: Leaving, cx: &mut Context<Tab
 fn abandon(tab: &mut Tab) -> Option<Back> {
     tab.ui.split.ticket += 1;
     let open = tab.ui.split.open.take()?;
+    tab.ui.split.desk = Proposals::default();
     tab.clear_diff();
     tab.ui.focus_on_open = true;
     Some(open.back)
@@ -546,6 +597,12 @@ fn abandon(tab: &mut Tab) -> Option<Back> {
 fn close(tab: &mut Tab, cx: &mut Context<Tab>) {
     if let Some(back) = abandon(tab) {
         crate::file_history::restore(tab, back, cx);
+    }
+}
+
+pub(super) fn take_keys(ui: &mut Ui) {
+    if !ui.dialog_open() && !ui.modal_open() && !ui.transient_open() && !ui.preferences.open() {
+        ui.focus_on_open = true;
     }
 }
 
@@ -567,6 +624,7 @@ pub(crate) fn show(tab: &mut Tab, source: Arc<Source>, plan: Plan, mended: Mende
     if tab.repo.is_none() || tab.ui.split.applying() {
         return;
     }
+    tab.ui.split.desk.plan_landed();
     let back = match tab.ui.split.open.take() {
         Some(open) => open.back,
         None => {
@@ -597,7 +655,7 @@ pub(crate) fn show(tab: &mut Tab, source: Arc<Source>, plan: Plan, mended: Mende
         preview: Preview::default(),
     });
     tab.ui.navigate.centre();
-    tab.ui.focus_on_open = true;
+    take_keys(&mut tab.ui);
     load(tab, cx);
     cx.notify();
 }
@@ -606,6 +664,7 @@ pub(crate) fn settle(tab: &mut Tab, cx: &mut Context<Tab>) {
     if tab.ui.split.open.as_ref().is_some_and(|open| !open.preview.placed) {
         load(tab, cx);
     }
+    proposal::follow_branch(tab, cx);
 }
 
 pub(crate) fn reload(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -837,6 +896,24 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         tab.refuse(APPLYING.to_owned(), cx);
         return;
     }
+    let commit = tab.ui.split.editor().map(|editor| editor.source().commit.clone());
+    match (action, commit) {
+        (Action::Ask(step), _) => return proposal::dispatch(tab, step, window, cx),
+        (Action::Cancel, _) if tab.ui.split.page().is_some() => return proposal::back(tab, window, cx),
+        (Action::Again, Some(commit)) if tab.ui.split.page().is_none() => match unplannable(&tab.ui) {
+            Some(reason) => tab.refuse(reason, cx),
+            None => proposal::open(tab, commit, true, cx),
+        },
+        (Action::Propose(commit), _) => match blocks(&tab.ui) {
+            Some(reason) => tab.refuse(reason, cx),
+            None => proposal::open(tab, commit, false, cx),
+        },
+        (action, Some(_)) if tab.ui.split.page().is_none() => edit_plan(tab, action, window, cx),
+        _ => {}
+    }
+}
+
+fn edit_plan(tab: &mut Tab, action: Action, window: &mut Window, cx: &mut Context<Tab>) {
     let Some(open) = tab.ui.split.open.as_mut() else { return };
     if matches!(action, Action::Highlight(_) | Action::Toggle(_) | Action::Pop { row: Some(_), .. }) {
         tab.ui.navigate.centre();
@@ -865,15 +942,15 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                 Some(Row::Unplaced) => Action::Toggle(editor.highlighted()),
                 _ => Action::Pop { what: Pop::Move, row: None, at: None },
             };
-            dispatch(tab, next, window, cx);
+            edit_plan(tab, next, window, cx);
             return;
         }
         Action::Pop { what, row, at } => {
             if let Some(row) = row {
                 editor.highlight(row);
             }
-            if what == Pop::Move && editor.file().is_none() {
-                tab.refuse(NO_ROW.to_owned(), cx);
+            if let Some(reason) = unmovable(editor).filter(|_| what == Pop::Move) {
+                tab.refuse(reason.to_owned(), cx);
                 return;
             }
             let at = at.unwrap_or_else(|| below(open));
@@ -912,6 +989,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
         Action::Remove => editor.remove(),
         Action::Undo => editor.undo(),
         Action::Redo => editor.redo(),
+        Action::Propose(_) | Action::Again | Action::Ask(_) => return,
     };
     if let Some(first) = changed {
         open.preview.changed(first);
@@ -922,6 +1000,11 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
 
 pub(crate) fn key(tab: &mut Tab, action: crate::navigate::Action, window: &mut Window, cx: &mut Context<Tab>) {
     use crate::navigate::Action as Nav;
+    if let Some(page) = tab.ui.split.page() {
+        proposal::key(page, action);
+        cx.notify();
+        return;
+    }
     let last = tab.ui.split.editor().map_or(0, |editor| editor.rows().len().saturating_sub(1));
     let wanted = match action {
         Nav::Step(delta) => Action::Step(delta),
@@ -1068,6 +1151,9 @@ fn file_row<T: Desk>(listed: &Listed, open: bool, index: usize, cx: &Context<T>)
     };
     let label = kit::file_label(("split-file", index), listed.status, &listed.path, listed.from.as_deref());
     let mut cells = vec![div().w(px(14.)).flex_shrink_0().into_any_element(), lead, label.into_any_element()];
+    if listed.unshown {
+        cells.push(quiet("Not shown to the model").into_any_element());
+    }
     if listed.here < listed.changes {
         cells.push(quiet(format!("{} of {}", listed.here, listed.changes)).into_any_element());
     }
@@ -1116,7 +1202,7 @@ fn row<T: Desk>(editor: &Editor, index: usize, cx: &mut Context<T>) -> Option<St
         Row::Change { lines, text, count, .. } => (change_row(lines, text, *count), Some(text.clone())),
     };
     let (heads, whole) = (matches!(held, Row::Unplaced | Row::Part(_)), matches!(held, Row::Part(_)));
-    let pop = if heads { Pop::Commit } else { Pop::Move };
+    let pop = if whole { Pop::Commit } else { Pop::Move };
     let element = kit::row(("split-row", index), chosen)
         .h(whole_px(ROW_HEIGHT))
         .pl_1()
@@ -1187,6 +1273,11 @@ fn actions<T: Desk>(ui: &Ui, open: &Open, cx: &Context<T>) -> Div {
                 .tip(commands::tip_with_keys("Take back the last edit of the plan", "edit.undo"))
                 .on(act(Action::Undo), cx),
         )
+        .child({
+            let refused = unplannable(ui);
+            let again = kit::btn("plan-split-again", "Plan again…").small().ghost().enabled(refused.is_none());
+            again.tip(refused.unwrap_or_else(|| "Look at what is sent, and ask for a new plan".to_owned())).on(act(Action::Again), cx)
+        })
         .child(kit::btn("cancel-split", "Cancel").small().enabled(!open.applying).tip("Discard the plan (Esc)").on(act(Action::Cancel), cx))
         .child(split.on(act(Action::Apply), cx))
 }
@@ -1284,7 +1375,8 @@ fn tools<T: Desk>(ui: &Ui, editor: &Editor, cx: &Context<T>) -> Div {
     };
     let moving = unmovable(editor);
     let bar = div().ml(px(-8.)).flex().flex_wrap().flex_shrink_0().items_center().gap(px(2.));
-    let moves = tool("split-move-to", "Move to…", "commit", moving, "Put this file or change into another commit", "split-commit.move")
+    let tip = if editor.current() == Some(&Row::Unplaced) { "Put all of these changes into one commit" } else { "Put this file or change into another commit" };
+    let moves = tool("split-move-to", "Move to…", "commit", moving, tip, "split-commit.move")
         .menu(|at| act(Action::Pop { what: Pop::Move, row: None, at: Some(at) }), cx);
     if editor.place().is_none() {
         return bar.child(moves);
@@ -1341,7 +1433,8 @@ fn message<T: Desk>(ui: &Ui, open: &Open, cx: &Context<T>) -> Stateful<Div> {
                 })
                 .when(!part.reason.is_empty(), |d| d.child(kit::muted(format!("Why: {}", part.reason))))
         }
-        _ => words.child(kit::muted(UNPLACED)),
+        _ if editor.file().is_none() => words.child(kit::muted(UNPLACED)),
+        _ => words.child(kit::muted(if editor.unshown() { UNSHOWN } else { ONE_UNPLACED })),
     };
     div()
         .id("split-part")
@@ -1397,6 +1490,9 @@ pub(crate) fn list_id(ui: &Ui) -> String {
 
 pub(crate) fn render<T: Desk>(app: &T, window: &Window, cx: &mut Context<T>) -> Div {
     let ui = app.ui();
+    if let Some(page) = ui.split.page() {
+        return proposal_page::render(app, page, window, cx);
+    }
     let Some(open) = ui.split.open.as_ref() else { return div().flex_1() };
     let width = view::split_width(ui, unzoomed(window.viewport_size().width));
     let header = header(ui, open, cx);

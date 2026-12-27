@@ -161,8 +161,15 @@ fn turns_down_shape(status: u16, told: &Value, said: &Said, means: Means) -> boo
         || faults.any(|fault| fault["loc"].as_array().into_iter().flatten().find(|part| *part != "body").and_then(Value::as_str).is_some_and(setting))
 }
 
-fn once(task: Task) -> String {
-    format!("Nothing was asked again by itself. {} asks for a new one.", wording::of(task).button)
+fn once(task: Task, sends: usize) -> String {
+    let button = wording::of(task).button;
+    match (task, sends) {
+        (Task::Split, 2..) => {
+            let (often, first) = if sends == 2 { ("twice", "the first was") } else { ("three times", "the first two were") };
+            format!("The request was sent {often}, because {first} turned away. Nothing more is sent until you choose {button}.")
+        }
+        _ => format!("Nothing was asked again by itself. {button} asks for a new one."),
+    }
 }
 
 fn counted(who: &str) -> String {
@@ -185,7 +192,7 @@ fn minutes(time: Duration) -> String {
     }
 }
 
-fn unreached(task: Task, error: &ureq::Error, began: bool, gone: bool, own: Option<&str>) -> Trouble {
+fn unreached(task: Task, sends: usize, error: &ureq::Error, began: bool, gone: bool, own: Option<&str>) -> Trouble {
     let who = own.unwrap_or("OpenAI");
     let shut = match error {
         ureq::Error::Io(error) => error.kind() == io::ErrorKind::BrokenPipe || (!gone && error.kind() == io::ErrorKind::ConnectionReset),
@@ -203,10 +210,10 @@ fn unreached(task: Task, error: &ureq::Error, began: bool, gone: bool, own: Opti
         return Trouble::new(Kind::Unreachable, what, "Part of the changes may have arrived there. Check your internet connection, then try again.");
     }
     let unsure = format!("FastKraken cannot tell whether {who} had begun, so it may count toward your usage.");
-    Trouble::new(Kind::Cut, format!("The request was sent, but no answer came back. {}", reason(error)), format!("{unsure} {}", once(task)))
+    Trouble::new(Kind::Cut, format!("The request was sent, but no answer came back. {}", reason(error)), format!("{unsure} {}", once(task, sends)))
 }
 
-fn cut(task: Task, error: &io::Error, patience: &Patience, who: &str) -> Trouble {
+fn cut(task: Task, sends: usize, error: &io::Error, patience: &Patience, who: &str) -> Trouble {
     let inner = error.get_ref().and_then(|error| error.downcast_ref::<ureq::Error>());
     let why = match inner {
         Some(ureq::Error::Timeout(Timeout::Global)) => format!("It was still being written after {}, which is as long as FastKraken waits.", minutes(patience.overall)),
@@ -214,11 +221,11 @@ fn cut(task: Task, error: &io::Error, patience: &Patience, who: &str) -> Trouble
         Some(error) => reason(error),
         None => format!("The connection failed ({}).", error.kind()),
     };
-    interrupted(task, &why, who)
+    interrupted(task, sends, &why, who)
 }
 
-pub(super) fn interrupted(task: Task, why: &str, who: &str) -> Trouble {
-    Trouble::new(Kind::Cut, format!("{} {why}", wording::of(task).stopped), format!("{} {}", counted(who), once(task)))
+pub(super) fn interrupted(task: Task, sends: usize, why: &str, who: &str) -> Trouble {
+    Trouble::new(Kind::Cut, format!("{} {why}", wording::of(task).stopped), format!("{} {}", counted(who), once(task, sends)))
 }
 
 fn garbled(task: Task, who: &str) -> Trouble {
@@ -226,7 +233,7 @@ fn garbled(task: Task, who: &str) -> Trouble {
     Trouble::new(Kind::Cut, what, format!("{} If it keeps happening, this version of FastKraken may no longer match {who}'s service.", counted(who)))
 }
 
-fn ended(asked: &Asked, end: End, request: Option<&str>, own: Option<&str>) -> Result<String, Trouble> {
+fn ended(asked: &Asked, sends: usize, end: End, request: Option<&str>, own: Option<&str>) -> Result<String, Trouble> {
     let who = own.unwrap_or("OpenAI");
     let words = asked.words();
     match end {
@@ -251,7 +258,7 @@ fn ended(asked: &Asked, end: End, request: Option<&str>, own: Option<&str>) -> R
             "content_filter" => Trouble::new(Kind::Content, format!("{who}'s content filter {}.", words.filtered), format!("{}, or choose another model. {}", words.avoid, counted(who))),
             other => {
                 let why = code(other).map_or_else(|| format!("{who} gave no reason."), |code| format!("{who} gave the reason {code}."));
-                interrupted(asked.task, &why, who)
+                interrupted(asked.task, sends, &why, who)
             }
         }),
         End::Long => Err(Trouble::new(
@@ -259,7 +266,7 @@ fn ended(asked: &Asked, end: End, request: Option<&str>, own: Option<&str>) -> R
             format!("{} {}, {}, so it was stopped there.", words.grew, crate::conflict::size(asked.longest as u64), words.longest),
             format!("{} {}", words.briefer, counted(who)),
         )),
-        End::Blank => Err(Trouble::new(Kind::Cut, format!("{who} sent nothing but empty space for a long time, so the answer was stopped there."), format!("{} {}", counted(who), once(asked.task)))),
+        End::Blank => Err(Trouble::new(Kind::Cut, format!("{who} sent nothing but empty space for a long time, so the answer was stopped there."), format!("{} {}", counted(who), once(asked.task, sends)))),
         End::Garbled => Err(garbled(asked.task, who)),
     }
 }
@@ -389,7 +396,7 @@ impl Service {
         self.allowed()?;
         let route = self.way(asked)?;
         let (means, model) = (asked.means, &asked.model.slug);
-        let shaped = asked.shape != Shape::Free && self.shapes(route, means, model);
+        let shaped = matches!(asked.shape, Shape::Json { .. }) && self.shapes(route, means, model);
         let trouble = match self.deliver(asked, route, shaped, patience, flight)? {
             Reply::Whole(text) => return Ok(text),
             Reply::Unshaped(trouble) => trouble,
@@ -430,7 +437,7 @@ impl Service {
         if flight.stopped() {
             return Err(cancelled(asked.task));
         }
-        let mut response = answer.map_err(|error| unreached(asked.task, &error, began, gone, own))?;
+        let mut response = answer.map_err(|error| unreached(asked.task, flight.sends(), &error, began, gone, own))?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
         let (request, kind) = (header("x-request-id").as_deref().and_then(code), header("content-type").unwrap_or_default());
@@ -452,7 +459,7 @@ impl Service {
             flight.trace(traced(own, request));
         }
         let end = listen(asked, response, patience, flight, route, who);
-        end.and_then(|end| ended(asked, end, request.as_deref(), own)).map(Reply::Whole).map_err(|trouble| trouble.traced_at(own, request.as_deref()))
+        end.and_then(|end| ended(asked, flight.sends(), end, request.as_deref(), own)).map(Reply::Whole).map_err(|trouble| trouble.traced_at(own, request.as_deref()))
     }
 }
 
@@ -469,7 +476,7 @@ fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flig
             return Err(cancelled(asked.task));
         }
         match read {
-            Ok(0) => return writing.closed().ok_or_else(|| interrupted(asked.task, "The connection ended early.", who)),
+            Ok(0) => return writing.closed().ok_or_else(|| interrupted(asked.task, flight.sends(), "The connection ended early.", who)),
             Ok(count) => {
                 let end = events.take(&part[..count], |name, data| writing.hear(name, data));
                 if writing.begun() {
@@ -483,7 +490,7 @@ fn listen(asked: &Asked, mut response: Response<Body>, patience: &Patience, flig
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(cut(asked.task, &error, patience, who)),
+            Err(error) => return Err(cut(asked.task, flight.sends(), &error, patience, who)),
         }
     }
 }

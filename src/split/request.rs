@@ -27,7 +27,7 @@ RULES
 - Each commit should be one idea that a reviewer can hold in mind. Prefer groundwork first, then behaviour, then the interface, then documentation. Keep a test with the behaviour it tests.
 - Do not split for the sake of it. If the change is one idea, return one commit. Seldom more than ten.
 - Do not group by file or by kind of file unless that is also the idea.
-- Write each summary in the style of the original message: imperative, plain, at most 72 characters. Add a body only where it says something the diff does not, and leave it empty otherwise.
+- Write each summary in the style and the language of the original message, in at most 72 characters. If that message is not shown or is empty, write in the imperative. Add a body only where it says something the diff does not, and leave it empty otherwise.
 - Name no people, add no trailers, and mention no issue number that the original message does not have.
 
 ANSWER
@@ -36,7 +36,7 @@ Answer with JSON only:
 
 READING THE MATERIAL
 COMMIT counts what follows. MESSAGE is the original message, with "  | " before each line. Lines of it that name people were left out.
-FILES lists each file with what happened to it. [u1] heads the unit that follows it. A line with four spaces is unchanged context, "  - " was removed, "  + " was added, and "  ..." marks lines left out.
+FILES lists each file with what happened to it. [u1] heads the unit that follows it. A line with four spaces is unchanged context, "  - " was removed, "  + " was added, and "  ..." marks lines left out. "  \ no newline at the end" means that the line above it ends the file without a line break.
 A file that is shown by name only has one unit for the whole file, with the reason.
 "goes with u1" means that both units have to be in the same commit.
 Hidden files are only counted. They need no answer.
@@ -151,7 +151,7 @@ impl Request {
             input: &self.input,
             longest: self.longest,
             task: Task::Split,
-            shape: Shape::Json { name: NAME, schema: self.form },
+            shape: if self.form.is_empty() { Shape::Described } else { Shape::Json { name: NAME, schema: self.form } },
         }
     }
 

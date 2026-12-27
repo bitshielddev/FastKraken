@@ -32,7 +32,7 @@ pub(crate) fn posed_refusal(what: &str) -> Option<Told> {
         "large" => (400, "context_length_exceeded", "Your input exceeds the context window of this model."),
         "ended" => (401, "invalid_token", "The token is not valid."),
         "denied" => (403, "insufficient_permissions", "You have insufficient permissions for this operation."),
-        "cut" => return Some(told(&interrupted(Task::Walkthrough, "The connection ended early.", "OpenAI"))),
+        "cut" => return Some(told(&interrupted(Task::Walkthrough, 1, "The connection ended early.", "OpenAI"))),
         _ => return None,
     };
     let means = if matches!(what, "funds" | "spend" | "denied") { Means::Key } else { Means::Plan };

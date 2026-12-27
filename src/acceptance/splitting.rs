@@ -16,13 +16,13 @@ use crate::{
 };
 
 const RETURN: &str = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
-const PLAN: &str = r#"[
+pub(super) const PLAN: &str = r#"[
     {"summary": "Rename the notes", "reason": "The new name stands alone.", "units": ["field.txt"]},
     {"summary": "Open the gates", "body": "Two of them.", "units": ["gates.txt#1", "gates.txt#2"]},
     {"summary": "Add the map", "units": ["gates.txt#3", "map.txt"]}
 ]"#;
 
-fn gates(edits: &[(usize, &str)]) -> String {
+pub(super) fn gates(edits: &[(usize, &str)]) -> String {
     (1..=60)
         .map(|n| match edits.iter().find(|(at, _)| *at == n) {
             Some((_, text)) => format!("{text}\n"),
@@ -35,7 +35,7 @@ fn whole() -> String {
     gates(&[(4, "gate 4 is open"), (30, "gate 30 is open"), (55, "gate 55 is on the map")])
 }
 
-fn series(root: &Path) -> Result<String> {
+pub(super) fn series(root: &Path) -> Result<String> {
     git(root, &["log", "--reverse", "--format=%s"])
 }
 
@@ -47,7 +47,7 @@ fn editor(tab: &Tab) -> Option<&Editor> {
     tab.ui.split.editor()
 }
 
-fn summaries(tab: &Tab) -> Vec<String> {
+pub(super) fn summaries(tab: &Tab) -> Vec<String> {
     editor(tab).map(|editor| editor.plan().parts.iter().map(|part| part.summary.clone()).collect()).unwrap_or_default()
 }
 
@@ -62,11 +62,11 @@ fn rows(tab: &Tab) -> Vec<String> {
     editor.rows().iter().map(name).collect()
 }
 
-fn previewed(tab: &Tab) -> bool {
+pub(super) fn previewed(tab: &Tab) -> bool {
     tab.ui.split.settled() && split::shows_diff(&tab.ui) && !split::updating(&tab.ui)
 }
 
-fn act(action: split::Action) -> Action {
+pub(super) fn act(action: split::Action) -> Action {
     Action::SplitCommit(action)
 }
 
@@ -81,10 +81,11 @@ impl Replay<'_> {
         self.move_tied_changes(dir).await?;
         self.hold_until_everything_is_placed(dir).await?;
         self.leave_the_rest_alone(dir).await?;
-        self.keep_the_plan_after_a_failure(dir).await
+        self.keep_the_plan_after_a_failure(dir).await?;
+        self.planning(dir).await
     }
 
-    fn trail(&mut self, dir: &Path, name: &str) -> Result<(PathBuf, String)> {
+    pub(super) fn trail(&mut self, dir: &Path, name: &str) -> Result<(PathBuf, String)> {
         let root = init(dir, name)?;
         fs::write(root.join("notes.txt"), "first note\nsecond note\nthird note\n")?;
         fs::write(root.join("camp.txt"), "camp\n")?;
@@ -101,7 +102,7 @@ impl Replay<'_> {
         Ok((root, commit))
     }
 
-    async fn arrive(&mut self, root: &Path, commit: &str) -> Result<()> {
+    pub(super) async fn arrive(&mut self, root: &Path, commit: &str) -> Result<()> {
         let name = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.open(root)?;
         self.until("the repository open", |tab| {
@@ -115,12 +116,12 @@ impl Replay<'_> {
         self.plan_again(commit, script).await
     }
 
-    async fn reread(&mut self) -> Result<()> {
+    pub(super) async fn reread(&mut self) -> Result<()> {
         self.action(Action::Refresh)?;
         self.until("the repository read again", |tab| !tab.loading_status && !tab.loading_page && !tab.ui.loading_diff()).await
     }
 
-    async fn plan_again(&mut self, commit: &str, script: &str) -> Result<()> {
+    pub(super) async fn plan_again(&mut self, commit: &str, script: &str) -> Result<()> {
         let (commit, script) = (commit.to_owned(), script.to_owned());
         self.tab.update(self.cx, |tab, _, cx| rehearsal::pose(tab, commit, script, cx))?;
         self.until("the proposed split shown", |tab| split::showing(&tab.ui) && previewed(tab)).await
@@ -153,16 +154,16 @@ impl Replay<'_> {
         wrong.map_or(Ok(()), |wrong| Err(format!("The preview {wrong}").into()))
     }
 
-    fn refused(&mut self) -> Result<Option<String>> {
+    pub(super) fn refused(&mut self) -> Result<Option<String>> {
         Ok(self.tab.read_with(self.cx, |tab, _| split::refusal(&tab.ui))?)
     }
 
-    fn offered(&mut self, id: &str) -> Result<Availability> {
+    pub(super) fn offered(&mut self, id: &str) -> Result<Availability> {
         let command = commands::find(id).ok_or_else(|| format!("No command {id}"))?;
         Ok(self.tab.read_with(self.cx, |tab, cx| (command.when)(&tab.ui, &Target::Repo, cx))?)
     }
 
-    async fn finished(&mut self, title: &str) -> Result<()> {
+    pub(super) async fn finished(&mut self, title: &str) -> Result<()> {
         self.until("the split made and the view closed", |tab| !tab.ui.split.open() && !tab.ui.busy()).await?;
         self.noticed(title).await?;
         Ok(())

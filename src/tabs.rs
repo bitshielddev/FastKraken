@@ -74,6 +74,7 @@ pub(crate) const COMMANDS: &[Command] = {
                     Centre::Blame => "Close blame",
                     Centre::Browse => "Close the file browser",
                     Centre::RebaseEditor => "Cancel the interactive rebase",
+                    Centre::SplitCommit if ui.split.page().is_some() => "Close the preview of the split",
                     Centre::SplitCommit => "Cancel the split",
                     Centre::Search | Centre::History => "Close tab",
                 }
@@ -1140,7 +1141,7 @@ impl Workspace {
                 busy += 1;
                 continue;
             }
-            if self.tabs[index].read(cx).ui.split.open() {
+            if self.tabs[index].read(cx).ui.split.open() || self.tabs[index].read(cx).ui.split.asking() {
                 splitting += 1;
                 continue;
             }

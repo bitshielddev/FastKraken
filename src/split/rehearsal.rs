@@ -1,6 +1,7 @@
 use super::{
     Source, open,
     plan::{self, Draft, Mended, Plan},
+    request::Request,
     units::Cut,
     view,
 };
@@ -12,7 +13,7 @@ use crate::{
     view::Tone,
 };
 use gpui::Context;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
 fn units(cut: &Cut, name: &str) -> Vec<String> {
@@ -39,6 +40,25 @@ fn drafts(cut: &Cut, script: &str) -> Result<Vec<Draft>, String> {
         units: commit["units"].as_array().into_iter().flatten().filter_map(Value::as_str).flat_map(|name| units(cut, name)).collect(),
     };
     Ok(commits.iter().map(draft).collect())
+}
+
+pub(crate) fn reply(request: &Request, script: &str) -> String {
+    let known = request.units();
+    let named = |wanted: &str| -> Vec<String> {
+        let (path, nth) = match wanted.rsplit_once('#').and_then(|(path, nth)| Some((path, nth.parse::<usize>().ok()?))) {
+            Some((path, nth)) => (path, Some(nth)),
+            None => (wanted, None),
+        };
+        let units: Vec<String> = known.iter().filter(|(_, held)| *held == Path::new(path)).map(|(unit, _)| unit.clone()).collect();
+        nth.map_or(units.clone(), |nth| units.get(nth.saturating_sub(1)).cloned().into_iter().collect())
+    };
+    let read: Value = serde_json::from_str(script).unwrap_or_default();
+    let commit = |commit: &Value| {
+        let units: Vec<String> = commit["units"].as_array().into_iter().flatten().filter_map(Value::as_str).flat_map(named).collect();
+        let text = |key: &str| commit[key].as_str().unwrap_or_default().to_owned();
+        json!({"summary": text("summary"), "body": text("body"), "why": text("reason"), "units": units})
+    };
+    json!({"commits": read.as_array().into_iter().flatten().map(commit).collect::<Vec<_>>()}).to_string()
 }
 
 fn read(repo: &Repository, commit: &str, seen: &Seen, script: &str) -> Result<(Source, Plan, Mended), String> {
