@@ -3,7 +3,8 @@ use super::{
     approval::{Roll, broken_off},
     article::{Article, Block, Kind, Words},
     brief::Format,
-    courier::{Account, Courier, Flight, Help, Leash, Model, Offer, Order, Stage, Told},
+    courier::{Account, Courier, Flight, Help, Leash, Model, Offer, Order, Stage, Told, Way},
+    errand::{self, Errand, Plan},
     limits::{LIMITS, Limits},
     material::{Key, Material, Part, Refused, Spot},
     pieces::Prose,
@@ -54,12 +55,14 @@ pub(crate) enum Step {
     Include(Key, bool),
     IncludeAll(bool),
     Write(Format),
+    By(Way),
     Look(Key),
     Copy,
     Again,
     Generate,
     Cancel,
     Models(bool),
+    AllModels,
     Model(Model),
     FindModels,
     CopyAnswer,
@@ -75,6 +78,20 @@ pub(crate) enum Sending {
     Failed,
 }
 
+enum Approved {
+    Request(Request),
+    Errand(Errand),
+}
+
+impl Approved {
+    fn identity(&self) -> &Identity {
+        match self {
+            Self::Request(request) => &request.identity,
+            Self::Errand(errand) => &errand.identity,
+        }
+    }
+}
+
 struct Gone {
     identity: Identity,
     error: Option<Told>,
@@ -86,7 +103,9 @@ pub(super) struct Proposal {
     pub(super) exact: Option<Prose>,
     pub(super) beneath: Reading,
     pub(super) reading: bool,
-    pub(super) material: Option<Material>,
+    pub(super) way: Way,
+    pub(super) plan: Option<Plan>,
+    pub(super) material: Option<Arc<Material>>,
     pub(super) refused: Option<Refused>,
     pub(super) account: Option<Account>,
     pub(super) lacking: String,
@@ -99,6 +118,7 @@ pub(super) struct Proposal {
     pub(super) offer: Offer,
     pub(super) asking: bool,
     pub(super) picking: bool,
+    pub(super) wide: bool,
     unlisted: bool,
     pub(super) sending: Sending,
     pub(super) roll: Roll<2>,
@@ -126,6 +146,8 @@ impl Proposal {
             exact: None,
             beneath: Reading::default(),
             reading: false,
+            way: Way::default(),
+            plan: None,
             material: None,
             refused: None,
             account: None,
@@ -139,6 +161,7 @@ impl Proposal {
             offer: Offer::default(),
             asking: false,
             picking: false,
+            wide: false,
             unlisted: false,
             sending: Sending::Waiting,
             roll: Roll::new(ROW),
@@ -153,13 +176,15 @@ impl Proposal {
     }
 
     fn ticked(&self, part: &Part) -> bool {
-        !self.off.contains(&part.key) && (part.findings.is_empty() || self.on.get(&part.key) == Some(&part.print))
+        let kept = self.way == Way::Request && self.off.contains(&part.key);
+        !kept && (part.findings.is_empty() || self.on.get(&part.key) == Some(&part.print))
     }
 
     pub(super) fn settle(&mut self, limits: &Limits) {
         let Some(material) = &self.material else { return };
         self.included = material.parts.iter().filter(|part| self.ticked(part)).map(|part| part.key.clone()).collect();
         self.tally = Tally::of(material, &self.included, self.format, limits);
+        self.plan = (self.way == Way::Agents).then(|| errand::plan(material, &self.included, self.account.as_ref().and_then(|account| account.room)));
         self.refusal = refused(material, &self.included, &self.tally, self.account.as_ref(), limits);
     }
 
@@ -199,7 +224,7 @@ impl Proposal {
 
     fn recall(&mut self, scope: Option<&Scope>, limits: &Limits) -> Option<Told> {
         self.gone.as_ref()?;
-        let now = scope.filter(|_| self.refusal.is_none()).and_then(|scope| self.request(scope, limits)).map(|request| request.identity);
+        let now = scope.filter(|_| self.refusal.is_none()).and_then(|scope| self.identity(scope, &self.resolved, self.account.as_ref()?, limits));
         let gone = self.gone.as_mut()?;
         let fresh = !std::mem::replace(&mut gone.heard, true);
         let again = now.is_some_and(|now| gone.identity.changed(&now).is_none());
@@ -234,7 +259,7 @@ impl Proposal {
     }
 
     pub(super) fn readable(&self) -> bool {
-        !self.reading && self.material.is_some() && !matches!(self.refusal, Some(Refusal::Large { .. }))
+        self.way == Way::Request && !self.reading && self.material.is_some() && !matches!(self.refusal, Some(Refusal::Large { .. }))
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -248,6 +273,21 @@ impl Proposal {
     fn request(&self, scope: &Scope, limits: &Limits) -> Option<Request> {
         let (material, account) = (self.material.as_ref()?, self.account.as_ref()?);
         Some(self.outgoing(limits)?.addressed(scope, &self.resolved, account, material, limits))
+    }
+
+    fn identity(&self, scope: &Scope, resolved: &Resolved, account: &Account, limits: &Limits) -> Option<Identity> {
+        match self.way {
+            Way::Agents => Some(Identity::of(scope, resolved, account, self.format, &self.included, self.material.as_ref()?)),
+            Way::Request => Some(Identity::new(scope, resolved, account, &self.outgoing(limits)?)),
+        }
+    }
+
+    fn approved(&self, scope: &Scope, limits: &Limits) -> Option<Approved> {
+        if self.way == Way::Request {
+            return self.request(scope, limits).map(Approved::Request);
+        }
+        let identity = self.identity(scope, &self.resolved, self.account.as_ref()?, limits)?;
+        Some(Approved::Errand(Errand { identity, material: self.material.clone()?, included: self.included.clone(), limits: limits.clone() }))
     }
 }
 
@@ -308,16 +348,30 @@ impl Open {
 
 impl State {
     pub(crate) fn rehearse(&mut self, courier: Arc<dyn Courier>, limits: Limits) {
-        (self.rehearsed, self.courier, self.limits) = (true, Some(courier), limits);
+        (self.rehearsed, self.courier, self.limits, self.way) = (true, Some(courier), limits, Way::Request);
     }
 
     pub(crate) fn unrehearse(&mut self) {
-        (self.rehearsed, self.courier, self.limits) = (false, None, LIMITS);
+        (self.rehearsed, self.courier, self.limits, self.crew) = (false, None, LIMITS, None);
     }
 
     pub(crate) fn drafted(&self) -> Option<Request> {
         let open = self.open.as_ref()?;
-        open.proposing().filter(|proposal| proposal.ready())?.request(&open.scope, &self.limits)
+        open.proposing().filter(|proposal| proposal.ready())?.request(&open.scope, &self.bounds())
+    }
+
+    fn writer(&self) -> Option<&Arc<dyn Courier>> {
+        match self.way {
+            Way::Agents => self.crew.as_ref(),
+            Way::Request => self.courier.as_ref(),
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> Limits {
+        match self.way {
+            Way::Agents => self.limits.lifted(),
+            Way::Request => self.limits.clone(),
+        }
     }
 
     pub(crate) fn limits(&self) -> &Limits {
@@ -338,12 +392,18 @@ impl State {
         }
     }
 
+    pub(crate) fn hire(&mut self, crew: Arc<dyn Courier>) {
+        if self.wants_connection() {
+            self.crew = Some(crew);
+        }
+    }
+
     pub(crate) fn writing(&self) -> bool {
         self.sending() == Some(Sending::Going)
     }
 
     fn offer(&self) -> Offer {
-        self.courier.as_ref().map(|courier| courier.offer()).unwrap_or_default()
+        self.writer().map(|courier| courier.offer()).unwrap_or_default()
     }
 
     pub(crate) fn proposing(&self) -> bool {
@@ -364,7 +424,7 @@ impl State {
     }
 
     fn account(&self) -> Payer {
-        let Some(courier) = &self.courier else { return Err(NOBODY.to_owned()) };
+        let Some(courier) = self.writer() else { return Err(NOBODY.to_owned()) };
         courier.account().ok_or_else(|| courier.lacking())
     }
 }
@@ -420,6 +480,18 @@ impl Preview<'_> {
         self.0.sending
     }
 
+    pub(crate) fn way(&self) -> Way {
+        self.0.way
+    }
+
+    pub(crate) fn plan(&self) -> Option<Plan> {
+        self.0.plan
+    }
+
+    pub(crate) fn steps(&self) -> Vec<String> {
+        proposal_page::steps(self.0).into_iter().map(|(_, text)| text).collect()
+    }
+
     pub(crate) fn format(&self) -> Format {
         self.0.format
     }
@@ -441,11 +513,11 @@ impl Preview<'_> {
     }
 
     pub(crate) fn material(&self) -> Option<&Material> {
-        self.0.material.as_ref()
+        self.0.material.as_deref()
     }
 
     pub(crate) fn seen(&self) -> Option<(Range<usize>, usize)> {
-        let count = proposal_page::rows(self.0.material.as_ref()?).len();
+        let count = proposal_page::rows(self.0.material.as_ref()?, self.0.way).len();
         Some((self.0.roll.visible(count), count))
     }
 
@@ -509,10 +581,14 @@ pub(super) fn abandon(tab: &mut Tab, why: &str) {
 pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
     progress::remember(tab, cx);
     crate::openai::attach(tab, cx);
+    crate::pi::attach(tab, cx);
     let chosen = settings(cx);
     let reader = &mut tab.ui.reader;
     reader.limits.files = chosen.walkthrough_files();
-    let (account, offer, limits, rehearsed) = (reader.account(), reader.offer(), reader.limits.clone(), reader.rehearsed);
+    if !reader.writing() && !reader.rehearsed {
+        reader.way = chosen.walkthrough_way.unwrap_or_else(|| if crate::pi::on_this_mac() { Way::Agents } else { Way::Request });
+    }
+    let (account, offer, limits, rehearsed, way) = (reader.account(), reader.offer(), reader.bounds(), reader.rehearsed, reader.way);
     (reader.quiet, reader.contents, reader.looking) = (false, false, false);
     reader.picker.close();
     let Some(open) = reader.open.as_mut().filter(|open| offered(open).is_none()) else { return };
@@ -525,8 +601,10 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     proposal.charge(account);
-    (proposal.format, proposal.rehearsed, proposal.offer, proposal.picking, proposal.unlisted) = (chosen.walkthrough, rehearsed, offer, false, false);
-    if proposal.resolved == resolved && proposal.material.as_ref().is_some_and(|material| material.file_count() <= limits.files) {
+    (proposal.format, proposal.rehearsed, proposal.offer, proposal.unlisted) = (chosen.walkthrough, rehearsed, offer, false);
+    (proposal.picking, proposal.wide) = (false, false);
+    let same = std::mem::replace(&mut proposal.way, way) == way && proposal.resolved == resolved;
+    if same && proposal.material.as_ref().is_some_and(|material| material.file_count() <= limits.files) {
         proposal.reconsider(&open.scope, &limits);
     } else {
         proposal.told = proposal.recall(None, &limits);
@@ -536,12 +614,12 @@ pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 fn find_models(tab: &mut Tab, cx: &mut Context<Tab>) {
-    let Some(courier) = tab.ui.reader.courier.clone() else { return };
+    let Some(courier) = tab.ui.reader.writer().cloned() else { return };
     let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()).filter(|proposal| proposal.shown) else { return };
-    if proposal.asking || !proposal.offer.stale {
+    let (way, asked) = (proposal.way, proposal.account.clone());
+    if proposal.asking || !proposal.offer.stale || (asked.is_none() && way == Way::Request) {
         return;
     }
-    let Some(asked) = proposal.account.clone() else { return };
     proposal.asking = true;
     Tab::work(
         cx,
@@ -552,7 +630,8 @@ fn find_models(tab: &mut Tab, cx: &mut Context<Tab>) {
             cx.notify();
             let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()) else { return };
             proposal.asking = false;
-            if proposal.account.as_ref().is_some_and(|now| !now.pays_like(&asked)) {
+            let another = proposal.account.as_ref().zip(asked.as_ref()).is_some_and(|(now, asked)| !now.pays_like(asked));
+            if another || proposal.way != way {
                 return find_models(tab, cx);
             }
             proposal.unlisted = found.is_err();
@@ -568,7 +647,7 @@ fn find_models(tab: &mut Tab, cx: &mut Context<Tab>) {
 
 fn gather(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
-    let (epoch, limits) = (tab.epoch, tab.ui.reader.limits.clone());
+    let (epoch, limits) = (tab.epoch, tab.ui.reader.bounds());
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     open.refold();
     let scope = open.scope.clone();
@@ -585,12 +664,12 @@ fn gather(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
             proposal.reading = false;
             match read {
                 Ok(material) => {
-                    proposal.roll.hold(proposal_page::rows(&material).len(), cx);
-                    proposal.material = Some(material);
+                    proposal.roll.hold(proposal_page::rows(&material, proposal.way).len(), cx);
+                    proposal.material = Some(Arc::new(material));
                 }
                 Err(refused) => proposal.refused = Some(refused),
             }
-            let limits = tab.ui.reader.limits.clone();
+            let limits = tab.ui.reader.bounds();
             if let Some(proposal) = standing(tab, epoch, held) {
                 proposal.settle(&limits);
             }
@@ -611,7 +690,7 @@ pub(crate) fn file_limit_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
         return;
     }
     reader.limits.files = files;
-    let Some(proposal) = reader.open.as_ref().and_then(Open::proposing) else { return };
+    let Some(proposal) = reader.open.as_ref().and_then(Open::proposing).filter(|proposal| proposal.way == Way::Request) else { return };
     if proposal.reading {
         let resolved = proposal.resolved.clone();
         gather(tab, resolved, cx);
@@ -632,7 +711,7 @@ pub(super) fn reread(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(resolved) = open.resolved.clone() else { return };
     let Some(proposal) = open.proposing() else { return };
     if proposal.resolved == resolved {
-        let limit = tab.ui.reader.limits.files;
+        let limit = tab.ui.reader.bounds().files;
         let allowed = matches!(proposal.refused, Some(Refused::Files(count)) if count <= limit);
         let over = proposal.material.as_ref().is_some_and(|material| material.file_count() > limit);
         if !proposal.locked() && (allowed || over) {
@@ -666,15 +745,15 @@ fn tell(tab: &mut Tab, changed: Changed) {
 
 fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
     let Some(repo) = tab.repo.clone() else { return };
-    let (epoch, limits, suggested) = (tab.epoch, tab.ui.reader.limits.clone(), suggested(tab));
+    let (epoch, limits, suggested) = (tab.epoch, tab.ui.reader.bounds(), suggested(tab));
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
-    let Some(request) = open.proposing().filter(|proposal| proposal.ready()).and_then(|proposal| proposal.request(&open.scope, &limits)) else { return };
+    let Some(approved) = open.proposing().filter(|proposal| proposal.ready()).and_then(|proposal| proposal.approved(&open.scope, &limits)) else { return };
     open.refold();
     let scope = open.scope.clone();
     let Some(proposal) = open.proposal.as_deref_mut() else { return };
     (proposal.sending, proposal.ticket, proposal.told) = (Sending::Checking, ticket(), None);
     let (local, held) = (Local::of(&repo), proposal.ticket);
-    let courier = tab.ui.reader.courier.clone();
+    let courier = tab.ui.reader.writer().cloned();
     Tab::work(
         cx,
         move || {
@@ -688,7 +767,7 @@ fn generate(tab: &mut Tab, cx: &mut Context<Tab>) {
                 return;
             }
             match found {
-                Ok((now, hinted)) if hinted == self::suggested(tab) => checked(tab, request, now, cx),
+                Ok((now, hinted)) if hinted == self::suggested(tab) => checked(tab, approved, now, cx),
                 Ok(_) => {
                     tell(tab, Changed::Scope);
                     rest(tab);
@@ -717,14 +796,12 @@ fn rest(tab: &mut Tab) {
     }
 }
 
-fn checked(tab: &mut Tab, approved: Request, now: Resolved, cx: &mut Context<Tab>) {
-    let (account, limits) = (tab.ui.reader.account(), tab.ui.reader.limits.clone());
+fn checked(tab: &mut Tab, approved: Approved, now: Resolved, cx: &mut Context<Tab>) {
+    let (account, limits) = (tab.ui.reader.account(), tab.ui.reader.bounds());
     let Some(open) = tab.ui.reader.open.as_ref() else { return };
     let Some(proposal) = open.proposal.as_deref() else { return };
-    let changed = match (account.as_ref().ok(), proposal.outgoing(&limits)) {
-        (Some(account), Some(outgoing)) => approved.identity.changed(&Identity::new(&open.scope, &now, account, &outgoing)),
-        _ => Some(Changed::Account),
-    };
+    let now_is = account.as_ref().ok().and_then(|account| proposal.identity(&open.scope, &now, account, &limits));
+    let changed = now_is.map_or(Some(Changed::Account), |now| approved.identity().changed(&now));
     match changed {
         None => send(tab, approved, cx),
         Some(Changed::Scope) => {
@@ -741,23 +818,26 @@ fn checked(tab: &mut Tab, approved: Request, now: Resolved, cx: &mut Context<Tab
     }
 }
 
-fn send(tab: &mut Tab, request: Request, cx: &mut Context<Tab>) {
+fn send(tab: &mut Tab, approved: Approved, cx: &mut Context<Tab>) {
     let epoch = tab.epoch;
-    let Some(courier) = tab.ui.reader.courier.clone() else { return };
+    let Some(courier) = tab.ui.reader.writer().cloned() else { return };
     let Some(repo) = tab.repo.clone() else { return };
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let Some(proposal) = open.proposal.as_deref_mut() else { return };
     let flight = Flight::new();
     (proposal.sending, proposal.ticket, proposal.told) = (Sending::Going, ticket(), None);
     proposal.leash = Some(flight.held());
-    proposal.gone = Some(Gone { identity: request.identity.clone(), error: None, heard: true });
+    proposal.gone = Some(Gone { identity: approved.identity().clone(), error: None, heard: true });
     let held = proposal.ticket;
     Tab::work_apart(
         cx,
-        move || {
-            let answer = courier.send(Order::Walkthrough(&request), &flight)?;
-            let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request, flight.stop_sign()).map_err(|fault| fault.told(&text).traced(&flight));
-            answer.map(read).transpose()
+        move || match approved {
+            Approved::Errand(errand) => errand.run(Local::of(&repo), &*courier, &flight).map(Some),
+            Approved::Request(request) => {
+                let answer = courier.send(Order::Walkthrough(&request), &flight)?;
+                let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request.basis(), flight.stop_sign()).map_err(|fault| fault.told(&text).traced(&flight));
+                answer.map(read).transpose()
+            }
         },
         move |tab, answer, cx| {
             landed(tab, epoch, held, answer.unwrap_or_else(|| Err(STARTED.to_owned().into())), cx);
@@ -809,15 +889,20 @@ fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthroug
         _ => {}
     }
     reread(tab, cx);
+    let failed = |proposal: &&mut Proposal| proposal.way == Way::Agents && proposal.sending == Sending::Failed;
+    if let Some(proposal) = tab.ui.reader.open.as_mut().and_then(|open| open.proposal.as_deref_mut()).filter(failed) {
+        proposal.offer.stale = true;
+        find_models(tab, cx);
+    }
 }
 
 pub(crate) fn account_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
     let reader = &tab.ui.reader;
-    let (payer, offer, limits) = (reader.account(), reader.offer(), reader.limits.clone());
+    let (payer, offer, limits) = (reader.account(), reader.offer(), reader.bounds());
     let Some(proposal) = reader.open.as_ref().and_then(|open| open.proposal.as_deref()) else { return };
     if let Some(flight) = proposal.flight() {
-        let pays = |now: &Account| proposal.account.as_ref().is_some_and(|approved| approved.pays_like(now));
-        if matches!(flight.stage(), Stage::Checking | Stage::Landed) || payer.as_ref().is_ok_and(pays) {
+        let stands = proposal.account.as_ref().is_some_and(|approved| reader.writer().is_some_and(|writer| writer.stands_by(approved)));
+        if matches!(flight.stage(), Stage::Checking | Stage::Landed) || stands {
             return;
         }
         abandon(tab, "The connection it was using was changed or disconnected, so the walkthrough was cancelled.");
@@ -853,10 +938,10 @@ pub(crate) fn account_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
 }
 
 fn pick(tab: &mut Tab, model: &Model, cx: &mut Context<Tab>) {
-    let Some(courier) = tab.ui.reader.courier.clone() else { return };
+    let Some(courier) = tab.ui.reader.writer().cloned() else { return };
     let picked = courier.pick(model);
     let reader = &tab.ui.reader;
-    let (payer, offer, limits) = (reader.account(), reader.offer(), reader.limits.clone());
+    let (payer, offer, limits) = (reader.account(), reader.offer(), reader.bounds());
     let Some(Open { proposal: Some(proposal), scope, .. }) = tab.ui.reader.open.as_mut() else { return };
     match picked {
         Ok(()) => {
@@ -865,6 +950,9 @@ fn pick(tab: &mut Tab, model: &Model, cx: &mut Context<Tab>) {
             proposal.reconsider(scope, &limits);
         }
         Err(why) => proposal.say(why),
+    }
+    if proposal.way == Way::Agents && !proposal.rehearsed {
+        Settings::update(cx, |settings| settings.walkthrough_model = Some(model.slug.clone()));
     }
     crate::openai::altered(cx);
 }
@@ -907,12 +995,12 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         reread(tab, cx);
         return view::focus(&tab.ui, window, cx);
     }
-    let limits = tab.ui.reader.limits.clone();
+    let limits = tab.ui.reader.bounds();
     let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.proposing().is_some()) else { return };
     let Open { proposal: Some(proposal), scope, .. } = open else { return };
     match step {
         Step::Open | Step::Cancel => {}
-        Step::Include(..) | Step::IncludeAll(_) | Step::Write(_) | Step::Again | Step::Model(_) if proposal.locked() => {}
+        Step::Include(..) | Step::IncludeAll(_) | Step::Write(_) | Step::By(_) | Step::Again | Step::Model(_) if proposal.locked() => {}
         Step::Leave => {
             hide(&mut tab.ui);
             view::focus(&tab.ui, window, cx);
@@ -947,6 +1035,16 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
                 view::focus(&tab.ui, window, cx);
             }
         }
+        Step::By(way) => {
+            if proposal.way != way {
+                tab.ui.reader.way = way;
+                if !tab.ui.reader.rehearsed {
+                    Settings::update(cx, |settings| settings.walkthrough_way = Some(way));
+                }
+                show(tab, cx);
+                view::focus(&tab.ui, window, cx);
+            }
+        }
         Step::Look(key) => look(tab, &key, window, cx),
         Step::Copy => {
             if let Some(outgoing) = proposal.outgoing(&limits).filter(|_| proposal.readable()) {
@@ -966,14 +1064,22 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         }
         Step::Generate => generate(tab, cx),
         Step::Models(on) => {
-            proposal.picking = on;
+            (proposal.picking, proposal.wide) = (on, false);
             if on {
                 proposal.roll.to_top();
             }
+            if on && proposal.way == Way::Agents {
+                proposal.offer.stale = true;
+                find_models(tab, cx);
+            }
         }
+        Step::AllModels => proposal.wide = true,
         Step::Model(model) => pick(tab, &model, cx),
         Step::FindModels => {
             proposal.told = None;
+            if proposal.sending == Sending::Failed {
+                proposal.sending = Sending::Waiting;
+            }
             proposal.offer.stale = true;
             find_models(tab, cx);
         }

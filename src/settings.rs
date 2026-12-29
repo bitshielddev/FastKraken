@@ -128,6 +128,12 @@ pub(crate) struct Settings {
     pub(crate) walkthrough_file_limit: Option<NonZeroUsize>,
     #[serde(deserialize_with = "storage::lenient")]
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) walkthrough_way: Option<crate::reader::Way>,
+    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) walkthrough_model: Option<String>,
+    #[serde(deserialize_with = "storage::lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) browser_port: Option<u16>,
 }
 
@@ -206,6 +212,8 @@ impl Default for Settings {
             reader: crate::reader::Look::default(),
             walkthrough: crate::reader::Format::default(),
             walkthrough_file_limit: None,
+            walkthrough_way: None,
+            walkthrough_model: None,
             browser_port: None,
         }
     }
@@ -1057,6 +1065,8 @@ pub(crate) mod tests {
             reader: crate::reader::Look { size: 17, wrap: false, numbers: false, marks: false, body: false, column: false, whole: true },
             walkthrough: crate::reader::Format::Markdown,
             walkthrough_file_limit: NonZeroUsize::new(301),
+            walkthrough_way: Some(crate::reader::Way::Agents),
+            walkthrough_model: Some("example/large-2".to_owned()),
             browser_port: Some(8138),
         };
         let memory = sample_memory();

@@ -15,7 +15,6 @@ const LETTERS: &[u8; 19] = b"bcdfghjkmnpqrstvwxz";
 const DIGITS: &[u8; 8] = b"23456789";
 const BODIES: u64 = 19 * 8 * 19 * 8;
 const WEIGHTS: [usize; 4] = [1, 3, 2, 5];
-pub(crate) const ROOM: usize = 4_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
@@ -108,9 +107,9 @@ fn well_formed(id: &str) -> bool {
 }
 
 impl Manifest {
-    pub(crate) fn number(origins: Vec<(Origin, Vec<Range<u32>>)>) -> Result<Self, usize> {
+    pub(crate) fn number(origins: Vec<(Origin, Vec<Range<u32>>)>, room: usize) -> Result<Self, usize> {
         // The ID space is finite. Check before probing for an unused spelling.
-        if origins.len() > ROOM {
+        if origins.len() > room.min(BODIES as usize) {
             return Err(origins.len());
         }
         let mut taken = HashSet::new();
@@ -193,11 +192,12 @@ mod tests {
     #[test]
     fn names_stay_unique_when_a_request_is_as_large_as_it_can_be() {
         let origins = |count| (0..count).map(|at| (sided(&format!("src/part-{at}.rs"), Side::New), vec![1..5])).collect();
-        let manifest = Manifest::number(origins(ROOM)).unwrap();
+        const ROOM: usize = 22_000;
+        let manifest = Manifest::number(origins(ROOM), ROOM).unwrap();
         let ids: HashSet<&str> = manifest.sources().iter().map(|source| source.id.as_str()).collect();
         assert_eq!(ids.len(), ROOM);
-        assert_eq!(manifest, Manifest::number(origins(ROOM)).unwrap());
-        assert_eq!(Manifest::number(origins(ROOM + 1)), Err(ROOM + 1));
+        assert_eq!(manifest, Manifest::number(origins(ROOM), ROOM).unwrap());
+        assert_eq!(Manifest::number(origins(ROOM + 1), ROOM), Err(ROOM + 1));
     }
 
     #[test]
@@ -206,7 +206,7 @@ mod tests {
             (Origin::Message { oid: "c".repeat(40) }, vec![1..4]),
             (sided("src/contour.rs", Side::Old), vec![3..9]),
             (sided("src/contour.rs", Side::New), vec![3..12, 30..40]),
-        ]).unwrap();
+        ], 3).unwrap();
         let ids: Vec<&str> = manifest.sources().iter().map(|source| source.id.as_str()).collect();
         assert!(ids.iter().all(|id| id.len() == 5 && well_formed(id)));
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn a_citation_leads_only_to_lines_that_were_supplied() {
         let renamed = Origin::File { change: change(), file: file("docs/new.md", Some("docs/old.md")), side: Side::Old, block: None };
-        let manifest = Manifest::number(vec![(sided("src/contour.rs", Side::New), vec![3..12, 30..40]), (renamed, vec![1..2])]).unwrap();
+        let manifest = Manifest::number(vec![(sided("src/contour.rs", Side::New), vec![3..12, 30..40]), (renamed, vec![1..2])], 2).unwrap();
         let [first, second] = manifest.sources() else { panic!("two sources") };
         let cited = manifest.cite(&first.id, Some(5..=11)).unwrap();
         assert_eq!((cited.source.origin.revision(), cited.source.origin.path()), ("b".repeat(40).as_str(), Some(Path::new("src/contour.rs"))));

@@ -3,7 +3,7 @@ use super::{
     office::{Choice, Connection, Health, Office, unusable},
     trouble::{Kind, Trouble},
 };
-use crate::reader::{Account, Answered, Courier, Flight, Help, Letter, Means, Model, Offer, Order, Told};
+use crate::reader::{Account, Answered, Courier, Flight, Help, Letter, Means, Model, Offer, Order, Told, Way};
 use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct Connected {
@@ -57,7 +57,7 @@ pub(super) fn account(connection: &Connection, model: Option<Model>) -> Account 
         (Means::Key, None) => KEY_CHARGE.to_owned(),
         (Means::Key, Some(host)) => format!("The account that owns this key at {host}, for every token sent and received. This is separate from any ChatGPT plan."),
     };
-    Account { id: connection.id.clone(), service: connection.service(), name: connection.title(), means: connection.means, charge, model }
+    Account { id: connection.id.clone(), service: connection.service(), name: connection.title(), means: connection.means, charge, model, room: None, way: Way::Request }
 }
 
 impl Connected {

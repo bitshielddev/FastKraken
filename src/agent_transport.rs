@@ -41,6 +41,8 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_ACTIVE: usize = 8;
 const RECEIVE: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ASKING: usize = 4;
+pub(crate) const TOLD: &str = "told";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,6 +335,9 @@ fn excerpt(text: &str, max_bytes: usize) -> String {
 }
 
 fn tool_result(value: Value) -> CallToolResult {
+    if let Value::String(text) = value {
+        return CallToolResult::success(vec![ContentBlock::text(text)]);
+    }
     // MCP publishes the full result as structured content. Keep the text
     // legible for hosts that also display that content beside it.
     let encoded = value.to_string();
@@ -366,7 +371,7 @@ fn tool_result(value: Value) -> CallToolResult {
 
 impl Helper {
     async fn exchange(&self, request: Request) -> agent::Result<Value> {
-        let _slot = self.active.try_acquire().map_err(|_| busy())?;
+        let _slot = tokio::time::timeout(CALL_TIMEOUT, self.active.acquire()).await.map_err(|_| busy())?.map_err(|_| busy())?;
         let path = self.path.as_deref().ok_or_else(unavailable)?;
         validate_directory(path.parent().unwrap())
             .and_then(|_| validate_socket(path))
@@ -449,6 +454,7 @@ impl ServerHandler for Helper {
             Err(e) if e.code == "invalid_params" => {
                 return Err(ErrorData::invalid_params(e.message.clone(), Some(json!(e))));
             }
+            Err(e) if e.code == TOLD => CallToolResult::error(vec![ContentBlock::text(e.message)]),
             Err(e) => CallToolResult::structured_error(json!(e)),
         };
         Ok(result.into())
@@ -464,7 +470,7 @@ pub(crate) fn stdio() -> i32 {
     let helper = Helper {
         path: crate::storage::directory().ok().map(|state| socket(&state)),
         token: env::var(TOKEN_ENV).unwrap_or_default(),
-        active: Semaphore::new(MAX_ACTIVE),
+        active: Semaphore::new(MAX_ASKING),
     };
     runtime.block_on(async {
         let (read, write) = stdio_pipes();
@@ -492,7 +498,7 @@ mod tests {
         let helper = Helper {
             path: Some(socket(state)),
             token: token.into(),
-            active: Semaphore::new(MAX_ACTIVE),
+            active: Semaphore::new(MAX_ASKING),
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -538,6 +544,37 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         drop(endpoint);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn plain_text_stays_plain_and_calls_beyond_the_limit_wait_their_turn() {
+        let answer = serde_json::to_value(tool_result(json!("PART 1\n1 | text"))).unwrap();
+        assert_eq!(answer["content"][0]["text"], "PART 1\n1 | text");
+        assert!(answer.get("structuredContent").is_none());
+
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (busy, highest) = (now.clone(), most.clone());
+        let _endpoint = listen(state.path(), move |_, _| {
+            highest.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(30));
+            busy.fetch_sub(1, Ordering::SeqCst);
+            Ok(json!("read"))
+        })
+        .unwrap();
+        let helper = Helper {
+            path: Some(socket(state.path())),
+            token: String::new(),
+            active: Semaphore::new(MAX_ASKING),
+        };
+        let call = || helper.exchange(Request::List);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let answers = runtime.block_on(async {
+            tokio::join!(call(), call(), call(), call(), call(), call(), call(), call(), call(), call(), call(), call())
+        });
+        let read = Ok(json!("read"));
+        assert!([&answers.0, &answers.4, &answers.5, &answers.8, &answers.11].into_iter().all(|answer| *answer == read));
+        assert!(most.load(Ordering::SeqCst) <= MAX_ASKING);
     }
 
     #[test]

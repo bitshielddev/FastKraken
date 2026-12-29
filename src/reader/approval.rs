@@ -1,5 +1,5 @@
 use super::{
-    courier::{Account, Help, Means, Model, Offer, Stage, Told},
+    courier::{Account, Help, Means, Model, Offer, Stage, Told, Way},
     material::{Finding, Spot, plural},
     places::Side,
 };
@@ -19,7 +19,8 @@ const NAMES: f32 = 76.;
 const FIRST: usize = 40;
 const SPARE: usize = 8;
 const STEP: f32 = 48.;
-pub(crate) const HEAD: usize = 3;
+pub(crate) const HEAD: usize = 4;
+const MODELS: usize = 12;
 pub(crate) const MODEL: &str = "Model";
 pub(crate) const CONNECT: &str = "Connect OpenAI…";
 pub(crate) const FINDING: &str = "Asking which models this connection offers…";
@@ -253,6 +254,7 @@ fn aid<T: Desk>(help: Help, ways: &Ways, cx: &Context<T>) -> Stateful<Div> {
         Help::Connection => ("Change connection…", view::Action::OpenAi(Connect)),
         Help::Model => ("Choose another model", ways.models.clone()),
         Help::Again => ("Ask again", ways.again.clone()),
+        Help::Look => ("Look again", ways.again.clone()),
     };
     let button = kit::btn("reader-help-with-it", label).small();
     if help == Help::Usage { button.primary() } else { button }.on(action, cx)
@@ -265,14 +267,17 @@ pub(crate) fn said<T: Desk>(told: &Told, ways: &Ways, cx: &Context<T>) -> Div {
     div().flex().flex_col().gap_2().child(alert(told.text.clone())).children(buttons)
 }
 
-pub(crate) fn models<T: Desk>(account: Option<&Account>, offer: &Offer, pick: impl Fn(Model) -> view::Action, cx: &Context<T>) -> Div {
+pub(crate) fn models<T: Desk>(account: Option<&Account>, offer: &Offer, more: Option<view::Action>, pick: impl Fn(Model) -> view::Action, cx: &Context<T>) -> Div {
     let chosen = account.and_then(|account| account.model.as_ref());
-    let each = offer.models.iter().enumerate().map(|(at, model)| {
-        let on = chosen.is_some_and(|chosen| chosen.slug == model.slug);
+    let is = |model: &Model| chosen.is_some_and(|chosen| chosen.slug == model.slug);
+    let most = if more.is_some() && offer.models.len() > MODELS + 1 { MODELS } else { usize::MAX };
+    let more = more.filter(|_| most < usize::MAX).map(|more| kit::btn("reader-more-models", "More…").small().ghost().on(more, cx));
+    let each = offer.models.iter().enumerate().filter(|(at, model)| *at < most || is(model)).map(|(at, model)| {
+        let on = is(model);
         let one = kit::btn(("reader-model", at), model.name.clone()).small().selected(on).tip(model.slug.clone());
         one.on(pick(model.clone()), cx)
     });
-    div().flex().flex_col().gap_2().child(div().flex().flex_wrap().gap_1().children(each)).children(offer.note.clone().map(words))
+    div().flex().flex_col().gap_2().child(div().flex().flex_wrap().gap_1().children(each).children(more)).children(offer.note.clone().map(words))
 }
 
 pub(crate) fn noted(note: String) -> Div {
@@ -296,9 +301,11 @@ pub(crate) fn heading(title: &'static str, text: &'static str) -> Div {
 }
 
 fn paying<T: Desk>(account: Option<&Account>, cx: &Context<T>) -> Option<Div> {
-    let (text, plan) = match account?.means {
-        Means::Plan => ("Using ChatGPT plan", true),
-        Means::Key => ("Billed to the organization that owns this API key", false),
+    let account = account?;
+    let (text, plan) = match (account.way, account.means) {
+        (Way::Agents, _) => ("Counts towards the plan or key that Pi is signed in with", false),
+        (Way::Request, Means::Plan) => ("Using ChatGPT plan", true),
+        (Way::Request, Means::Key) => ("Billed to the organization that owns this API key", false),
     };
     let usage = plan.then(|| kit::link("reader-usage", "Manage usage", view::Action::OpenAi(Usage), cx));
     Some(div().flex().items_center().gap_2().child(kit::muted(text)).children(usage))
@@ -322,7 +329,7 @@ pub(crate) fn foot<T: Desk>(lead: Option<AnyElement>, text: String, account: Opt
         .child(next.flex_shrink_0())
 }
 
-pub(crate) fn waiting(title: &'static str, time: String, told: impl IntoIterator<Item = String>) -> Div {
+pub(crate) fn waiting(title: &'static str, time: String, steps: Option<Div>, told: impl IntoIterator<Item = String>) -> Div {
     let title = div()
         .flex()
         .items_center()
@@ -330,7 +337,7 @@ pub(crate) fn waiting(title: &'static str, time: String, told: impl IntoIterator
         .child(kit::spinner("reader-writing"))
         .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
         .child(kit::muted(time));
-    lane(div().pt(px(48.)).flex().flex_col().gap(px(14.)).child(title).children(told.into_iter().map(words)))
+    lane(div().pt(px(48.)).flex().flex_col().gap(px(14.)).child(title).children(steps).children(told.into_iter().map(words)))
 }
 
 pub(crate) fn exact_bar<T: Desk>(about: String, back: view::Action, copy: view::Action, cx: &Context<T>) -> Div {

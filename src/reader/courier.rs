@@ -1,4 +1,7 @@
-use super::request::Request;
+use super::{
+    crew::{Ledger, Role, Talk},
+    request::Request,
+};
 use crate::split::request::Request as Planning;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +21,13 @@ pub(crate) enum Means {
     Key,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Way {
+    Agents,
+    #[default]
+    Request,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Model {
     pub(crate) slug: String,
@@ -32,13 +42,16 @@ pub(crate) struct Account {
     pub(crate) means: Means,
     pub(crate) charge: String,
     pub(crate) model: Option<Model>,
+    pub(crate) room: Option<usize>,
+    pub(crate) way: Way,
 }
 
 impl Account {
     pub(crate) fn shown(&self) -> String {
-        let by = match self.means {
-            Means::Plan => "signed in as",
-            Means::Key => "with the API key",
+        let by = match (self.way, self.means) {
+            (Way::Agents, _) => "through",
+            (Way::Request, Means::Plan) => "signed in as",
+            (Way::Request, Means::Key) => "with the API key",
         };
         format!("{}, {by} {}", self.service, self.name)
     }
@@ -66,6 +79,7 @@ pub(crate) enum Help {
     Connection,
     Model,
     Again,
+    Look,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +172,8 @@ type HangUp = Box<dyn FnOnce() + Send>;
 struct Air {
     stop: AtomicBool,
     hang_up: Mutex<Option<HangUp>>,
+    dismiss: Mutex<Vec<HangUp>>,
+    ledger: Ledger,
     stage: Mutex<Stage>,
     trace: Mutex<Option<String>>,
     sends: AtomicUsize,
@@ -175,7 +191,7 @@ fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Flight {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Air { stop: AtomicBool::new(false), hang_up: Mutex::default(), stage: Mutex::default(), trace: Mutex::default(), sends: AtomicUsize::new(0), began: Instant::now() }))
+        Self(Arc::new(Air { stop: AtomicBool::new(false), hang_up: Mutex::default(), dismiss: Mutex::default(), ledger: Ledger::default(), stage: Mutex::default(), trace: Mutex::default(), sends: AtomicUsize::new(0), began: Instant::now() }))
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -192,6 +208,19 @@ impl Flight {
         if let Some(hang_up) = hang_up {
             hang_up();
         }
+        let dismissed = std::mem::take(&mut *guard(&self.0.dismiss));
+        dismissed.into_iter().for_each(|dismiss| dismiss());
+    }
+
+    pub(crate) fn also_on_stop(&self, dismiss: impl FnOnce() + Send + 'static) {
+        guard(&self.0.dismiss).push(Box::new(dismiss));
+        if self.stopped() {
+            self.stop();
+        }
+    }
+
+    pub(crate) fn ledger(&self) -> &Ledger {
+        &self.0.ledger
     }
 
     pub(crate) fn on_stop(&self, hang_up: impl FnOnce() + Send + 'static) {
@@ -280,6 +309,10 @@ pub(crate) trait Courier: Send + Sync {
 
     fn look_again(&self) {}
 
+    fn stands_by(&self, approved: &Account) -> bool {
+        self.account().is_some_and(|now| approved.pays_like(&now))
+    }
+
     fn offer(&self) -> Offer {
         Offer::default()
     }
@@ -293,6 +326,10 @@ pub(crate) trait Courier: Send + Sync {
     }
 
     fn send(&self, order: Order, flight: &Flight) -> Answered;
+
+    fn engage(&self, _: Role, _: &Flight) -> Result<Box<dyn Talk>, Told> {
+        Err(self.lacking().into())
+    }
 }
 
 type Answer = Box<dyn Fn(&Request) -> String + Send>;
@@ -331,7 +368,7 @@ impl Rehearsal {
             Means::Key => ("key", "ending 4c7e", "The API account, for every token sent and received."),
         };
         let model = Self::models().into_iter().next();
-        Account { id: id.to_owned(), service: "Rehearsal".to_owned(), name: name.to_owned(), means, charge: charge.to_owned(), model }
+        Account { id: id.to_owned(), service: "Rehearsal".to_owned(), name: name.to_owned(), means, charge: charge.to_owned(), model, room: None, way: Way::Request }
     }
 
     pub(crate) fn models() -> Vec<Model> {

@@ -9,10 +9,19 @@ pub(crate) struct Limits {
     pub(crate) input: usize,
     pub(crate) article: usize,
     pub(crate) words: RangeInclusive<usize>,
+    pub(crate) sources: usize,
 }
 
 pub(crate) const LIMITS: Limits =
-    Limits { commits: 200, files: 300, request: 600_000, listed: 2_400_000, input: 210_000, article: 80_000, words: 600..=1_400 };
+    Limits { commits: 200, files: 300, request: 600_000, listed: 2_400_000, input: 210_000, article: 80_000, words: 600..=1_400, sources: 4_000 };
+const MANY: usize = 10_000;
+const SOURCES: usize = 22_000;
+
+impl Limits {
+    pub(crate) fn lifted(&self) -> Self {
+        Self { commits: MANY, files: MANY, request: usize::MAX, listed: usize::MAX, input: usize::MAX, sources: SOURCES, ..self.clone() }
+    }
+}
 
 const BYTES_PER_TOKEN: usize = 3;
 

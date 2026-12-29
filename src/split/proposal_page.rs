@@ -241,7 +241,7 @@ fn head<T: Desk>(page: &Proposal, replaces: bool, cx: &Context<T>) -> [Div; HEAD
         .children(whole);
     if let Some(reason) = &page.stuck {
         let again = kit::btn("split-read-again", "Read it again").enabled(!page.reading).on(act(Step::Again), cx);
-        return [top.child(alert(reason.clone())).child(div().flex().child(again)), div(), div()];
+        return [top.child(alert(reason.clone())).child(div().flex().child(again)), div(), div(), div()];
     }
     let mut exact = page.readable().then(|| page.roll.stopping(kit::link("split-exact", "Read the exact text", act(Step::Exact(true)), cx), 0, 0));
     let large = matches!(page.refusal, Some(Refusal::Large { .. }));
@@ -266,11 +266,11 @@ fn head<T: Desk>(page: &Proposal, replaces: bool, cx: &Context<T>) -> [Div; HEAD
                 }
                 _ => None,
             };
-            let list = (name == MODEL && open).then(|| approval::models(page.account.as_ref(), &page.offer, |model| act(Step::Model(model)), cx));
+            let list = (name == MODEL && open).then(|| approval::models(page.account.as_ref(), &page.offer, None, |model| act(Step::Model(model)), cx));
             fact(name, div().children(told).children(more.map(|more| div().flex().child(more))).children(list))
         })
         .collect();
-    [top.child(div().flex().flex_col().gap(px(10.)).children(facts)), message(page, cx), files(page)]
+    [top.child(div().flex().flex_col().gap(px(10.)).children(facts)), message(page, cx), files(page), div()]
 }
 
 fn choice<T: Desk>(page: &Proposal, row: usize, file: usize, state: State, barred: Option<&str>, cx: &Context<T>) -> AnyElement {
@@ -367,7 +367,7 @@ fn waiting(page: &Proposal) -> Div {
         };
         format!("{made} to {}. {}", addressed(account), account.charge)
     });
-    approval::waiting("Planning the split", time, [PLANNING.to_owned(), MEANWHILE.to_owned()].into_iter().chain(to))
+    approval::waiting("Planning the split", time, None, [PLANNING.to_owned(), MEANWHILE.to_owned()].into_iter().chain(to))
 }
 
 fn foot<T: Desk>(ui: &Ui, page: &Proposal, limits: &Limits, cx: &Context<T>) -> Div {

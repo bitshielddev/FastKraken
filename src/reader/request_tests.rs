@@ -15,6 +15,7 @@ use crate::repository::tests::{opened, private_command};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
+    sync::Arc,
 };
 
 struct Desk {
@@ -496,7 +497,7 @@ fn the_page_says_what_goes_where_who_pays_and_what_stays() {
 fn opened_proposal(material: Material, resolved: Resolved, limits: &Limits) -> Proposal {
     let mut proposal = Proposal::new(resolved);
     proposal.account = Some(Rehearsal::pretend(Means::Plan));
-    proposal.material = Some(material);
+    proposal.material = Some(Arc::new(material));
     proposal.settle(limits);
     proposal
 }
@@ -529,9 +530,9 @@ fn what_looks_like_a_secret_waits_for_a_tick_of_its_own() {
     let again = desk.atlas.commit(66, &[&first], &[Edit::write("src/store.rs", format!("{secret}const KEEP: usize = 2;\n"))], "Keep two").unwrap();
     let (resolved, material) = desk.read(&Scope::Commit(again.clone()));
     assert!(opened_proposal(material, resolved, &LIMITS).included.contains(&Key::Message(again)));
-    let mut changed = proposal.material.clone().unwrap();
+    let mut changed = Material::clone(proposal.material.as_ref().unwrap());
     changed.parts.iter_mut().filter(|part| part.key == store).for_each(|part| part.print += 1);
-    proposal.material = Some(changed);
+    proposal.material = Some(Arc::new(changed));
     proposal.settle(&LIMITS);
     assert!(!proposal.included.contains(&store), "a tick covers only the contents it was given for");
 }
@@ -586,7 +587,7 @@ fn too_much_is_explained_and_never_cut() {
     sizes.sort_unstable_by(|a, b| b.cmp(a));
     assert_eq!((*bytes, largest.iter().map(|(_, size)| *size).collect::<Vec<_>>()), (whole.bytes, sizes[..3].to_vec()));
     let told = refusal.as_ref().unwrap().text(&small);
-    assert!(told.contains("a request holds") && told.contains("src/contours.rs") && told.contains("Untick"), "{told}");
+    assert!(told.contains("a request holds") && told.contains("src/contours.rs") && told.contains("untick some of it"), "{told}");
     assert_eq!(refused(&material, &all(&material), &whole, Some(&account), &Limits { request: whole.bytes, ..LIMITS }), None);
     assert!(matches!(refused(&material, &all(&material), &whole, Some(&account), &Limits { input: whole.tokens - 1, ..LIMITS }), Some(Refusal::Large { .. })));
     assert_eq!(refused(&material, &all(&material), &whole, None, &LIMITS), Some(Refusal::Account));
@@ -603,7 +604,7 @@ fn too_much_is_explained_and_never_cut() {
     assert_eq!(Material::read(&desk.local, &feature(), &resolved, &Limits { commits: 2, ..LIMITS }), Err(Refused::Commits(3)));
     assert_eq!(Material::read(&desk.local, &feature(), &resolved, &Limits { files: 3, ..LIMITS }), Err(Refused::Files(4)));
     for refused in [Refused::Commits(3), Refused::Files(4)] {
-        assert!(proposal_page::stopped(&refused, &LIMITS).contains("at most"));
+        assert!(proposal_page::stopped(&refused, Way::Request, &LIMITS).contains("at most"));
     }
 }
 
@@ -670,7 +671,7 @@ fn the_rows_hold_every_part_once_under_its_heading() {
     let desk = Desk::new();
     desk.atlas.assets().unwrap();
     let (_, material) = desk.read(&branch("feature/assets", "refs/heads/main"));
-    let rows = proposal_page::rows(&material);
+    let rows = proposal_page::rows(&material, Way::Request);
     let headings: Vec<&str> = rows.iter().filter_map(|row| if let proposal_page::Row::Heading(text) = row { Some(text.as_str()) } else { None }).collect();
     assert_eq!(headings, ["Commit messages", "Files", "Cannot be sent"]);
     assert_eq!(rows.len(), headings.len() + material.parts.len() + material.left.len());

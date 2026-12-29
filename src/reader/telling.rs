@@ -270,6 +270,11 @@ impl State {
         self.open.as_ref()?.walkthrough.as_deref()
     }
 
+    pub(crate) fn record(&self) -> Vec<String> {
+        let record = self.walkthrough().and_then(|told| told.record.as_ref());
+        record.into_iter().flat_map(|record| record.told()).flat_map(|(_, lines)| lines).collect()
+    }
+
     pub(crate) fn telling(&self) -> bool {
         self.open.as_ref().is_some_and(Open::tells)
     }

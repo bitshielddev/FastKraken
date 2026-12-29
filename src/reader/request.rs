@@ -33,6 +33,18 @@ pub(crate) struct Request {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Basis {
+    pub(super) resolved: Resolved,
+    pub(super) single: bool,
+    pub(super) format: Format,
+    pub(super) manifest: Manifest,
+    pub(super) longest: usize,
+    pub(super) omitted: usize,
+    pub(super) writer: String,
+    pub(super) quiet: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
     Nothing,
     Large { bytes: usize, tokens: usize, largest: Vec<(String, usize)> },
@@ -62,6 +74,15 @@ impl Changed {
 }
 
 impl Identity {
+    pub(crate) fn of(scope: &Scope, resolved: &Resolved, account: &Account, format: Format, included: &BTreeSet<Key>, material: &Material) -> Self {
+        let mut print = Sha256::new();
+        for part in material.parts.iter().filter(|part| included.contains(&part.key)) {
+            print.update(part.text.as_bytes());
+            print.update([0]);
+        }
+        Self { scope: scope.clone(), resolved: resolved.clone(), account: account.clone(), format, included: included.clone(), print: hex::encode(print.finalize()) }
+    }
+
     pub(crate) fn new(scope: &Scope, resolved: &Resolved, account: &Account, outgoing: &Outgoing) -> Self {
         let mut print = Sha256::new();
         print.update(outgoing.instruction.as_bytes());
@@ -89,8 +110,8 @@ impl Identity {
         &self.resolved
     }
 
-    pub(super) fn single(&self) -> bool {
-        matches!(self.scope, Scope::Commit(_))
+    pub(super) fn basis(&self, manifest: Manifest, omitted: usize, longest: usize, writer: String) -> Basis {
+        Basis { resolved: self.resolved.clone(), single: matches!(self.scope, Scope::Commit(_)), format: self.format, manifest, longest, omitted, writer, quiet: false }
     }
 
     pub(crate) fn changed(&self, now: &Self) -> Option<Changed> {
@@ -104,6 +125,12 @@ impl Identity {
             return Some(Changed::Format);
         }
         (self != now).then_some(Changed::Sources)
+    }
+}
+
+impl Request {
+    pub(super) fn basis(&self) -> Basis {
+        self.identity.basis(self.manifest.clone(), self.omitted, self.longest, self.identity.account.service.clone())
     }
 }
 
@@ -124,7 +151,7 @@ pub(crate) struct Tally {
     pub(crate) omitted: usize,
 }
 
-fn head(material: &Material, included: &BTreeSet<Key>) -> String {
+pub(super) fn head(material: &Material, included: &BTreeSet<Key>) -> String {
     let chosen = |message: bool| material.parts.iter().filter(|part| part.file.is_none() == message && included.contains(&part.key)).count();
     let (messages, files) = (chosen(true), chosen(false));
     let all = material.file_count();
@@ -191,7 +218,7 @@ impl Refusal {
                 } else {
                     format!("This is about {} tokens, and a request holds {} at most.", grouped(*tokens), grouped(limits.input))
                 };
-                format!("{held} Untick some of it, or read fewer commits. The largest: {named}.")
+                format!("{held} Agents can read all of it. For one request, untick some of it or read fewer commits. The largest: {named}.")
             }
             Self::Account => "Choose a connection to go on. Connecting sends nothing from this repository.".to_owned(),
             Self::Model => "Choose the model that writes the walkthrough first.".to_owned(),

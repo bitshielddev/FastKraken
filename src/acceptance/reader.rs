@@ -91,6 +91,7 @@ impl Replay<'_> {
         self.read_while_the_branch_moves(dir).await?;
         self.read_documents(dir).await?;
         self.ask_for_a_walkthrough(dir).await?;
+        self.write_with_agents(dir).await?;
         self.connect_openai(dir).await
     }
 

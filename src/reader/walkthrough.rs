@@ -4,6 +4,7 @@ use super::{
     brief::Format,
     citing::{self, Reference},
     courier::{Help, Told},
+    errand::Record,
     html,
     manifest::{Manifest, Mistake, Origin, Source},
     markdown, material,
@@ -11,7 +12,7 @@ use super::{
     pieces::Prose,
     places::{Place, Side},
     rendition,
-    request::Request,
+    request::Basis,
     vocabulary,
 };
 use crate::{
@@ -103,6 +104,14 @@ enum Cite {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Claim {
+    pub(super) said: String,
+    pub(super) label: String,
+    pub(super) lines: Vec<String>,
+    pub(super) unshown: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Section {
     pub(super) title: String,
     pub(super) piece: usize,
@@ -121,10 +130,12 @@ pub(crate) struct Walkthrough {
     pub(super) writer: String,
     pub(super) coverage: Coverage,
     pub(super) cut: bool,
+    pub(super) record: Option<Record>,
     pub(super) prose: Prose,
     pub(super) sections: Vec<Section>,
     blocks: Vec<Block>,
     cites: Vec<Cite>,
+    strays: Vec<(String, Mistake)>,
     evidence: Vec<Evidence>,
     opened: BTreeSet<usize>,
     last: Option<usize>,
@@ -182,7 +193,9 @@ struct Settler<'a> {
     manifest: &'a Manifest,
     resolved: &'a Resolved,
     single: bool,
+    quiet: bool,
     cites: Vec<Cite>,
+    strays: Vec<(String, Mistake)>,
     evidence: Vec<Evidence>,
     known: HashMap<(String, Option<RangeInclusive<u32>>), usize>,
     docs: HashMap<(String, String, PathBuf), Option<Arc<DiffDoc>>>,
@@ -260,19 +273,23 @@ impl Settler<'_> {
         read
     }
 
+    fn commit(&self, oid: &str) -> String {
+        if !self.quiet {
+            return short(oid).to_owned();
+        }
+        let commits = &self.resolved.commits;
+        commits.iter().position(|held| held == oid).map_or_else(|| "that is not listed".to_owned(), |at| format!("{} of {}", at + 1, commits.len()))
+    }
+
     fn evidence(&mut self, Source { origin, .. }: &Source, lines: Option<RangeInclusive<u32>>) -> Evidence {
         let told = lines.as_ref().map_or_else(String::new, |lines| format!(", {}", spanned(lines)));
         match origin {
             Origin::Message { oid } => {
                 let held = self.local.message(oid).map(|message| message.raw).unwrap_or_default();
-                let held: Vec<String> = held.trim_start_matches(['\n', '\r']).lines().map(str::to_owned).collect();
-                let last = held.len() as u32;
-                let wanted = lines.clone().unwrap_or(1..=last);
-                let wanted = (*wanted.start() as usize).saturating_sub(1)..(*wanted.end()).min(last) as usize;
-                let wanted = held.get(wanted).unwrap_or_default();
+                let wanted: Vec<String> = material::without_people(&held).0.into_iter().filter(|(number, _)| lines.as_ref().is_none_or(|lines| lines.contains(number))).map(|(_, line)| line).collect();
                 let unsaid = wanted.len().saturating_sub(LINES);
-                let message = wanted.iter().take(LINES).map(|line| material::safe(line)).collect();
-                let label = format!("The message of commit {}{told}", short(oid));
+                let message = wanted.into_iter().take(LINES).collect();
+                let label = format!("The message of commit {}{told}", self.commit(oid));
                 Evidence { origin: origin.clone(), lines, at: At::Commit(oid.clone()), label, both: None, side: None, message, unsaid }
             }
             Origin::File { change, file, side, .. } => {
@@ -281,8 +298,8 @@ impl Settler<'_> {
                 let when = match (&at, side) {
                     (At::Together, Side::New) => "after these changes".to_owned(),
                     (At::Together, Side::Old) => "before these changes".to_owned(),
-                    (At::Commit(oid), Side::New) => format!("as commit {} left it", short(oid)),
-                    (At::Commit(oid), Side::Old) => format!("before commit {}", short(oid)),
+                    (At::Commit(oid), Side::New) => format!("as commit {} left it", self.commit(oid)),
+                    (At::Commit(oid), Side::Old) => format!("before commit {}", self.commit(oid)),
                 };
                 let path = origin.path().unwrap_or(&file.path).display();
                 let label = format!("{path}{told}, {when}");
@@ -312,6 +329,9 @@ impl Settler<'_> {
 
     fn cite(&mut self, written: &str) -> (usize, Option<usize>) {
         let cite = self.found(written);
+        if let Cite::Lost(mistake) = cite {
+            self.strays.push((written.to_owned(), mistake));
+        }
         self.cites.push(cite);
         (self.cites.len() - 1, if let Cite::Held(at) = cite { Some(at + 1) } else { None })
     }
@@ -417,27 +437,34 @@ fn length(blocks: &[Block]) -> usize {
     }).sum()
 }
 
-fn cites_in(block: &Block, found: &mut Vec<usize>) {
-    let mut words = |words: &Words| found.extend(words.links.iter().filter_map(|link| if let To::Cite(at) = link.to { Some(at) } else { None }));
+fn worded(block: &Block, hear: &mut impl FnMut(&Words)) {
     match &block.kind {
-        Kind::Paragraph(held) | Kind::Set(_, held) | Kind::Aside(held) => words(held),
-        Kind::Facts(facts) => facts.iter().for_each(|fact| {
-            words(&fact.name);
-            words(&fact.value);
-        }),
-        Kind::Table { rows, .. } => rows.iter().flat_map(|row| &row.cells).for_each(words),
-        Kind::Columns(lanes) => lanes.iter().flatten().for_each(|block| cites_in(block, found)),
-        Kind::Cutout(_, blocks) | Kind::Quote { blocks, .. } => blocks.iter().for_each(|block| cites_in(block, found)),
-        Kind::List { items, .. } | Kind::Steps(items) => items.iter().flat_map(|item| &item.blocks).for_each(|block| cites_in(block, found)),
+        Kind::Paragraph(held) | Kind::Set(_, held) | Kind::Aside(held) => hear(held),
+        Kind::Facts(facts) => facts.iter().flat_map(|fact| [&fact.name, &fact.value]).for_each(hear),
+        Kind::Table { rows, .. } => rows.iter().flat_map(|row| &row.cells).for_each(hear),
+        Kind::Columns(lanes) => lanes.iter().flatten().for_each(|block| worded(block, hear)),
+        Kind::Cutout(_, blocks) | Kind::Quote { blocks, .. } => blocks.iter().for_each(|block| worded(block, hear)),
+        Kind::List { items, .. } | Kind::Steps(items) => items.iter().flat_map(|item| &item.blocks).for_each(|block| worded(block, hear)),
         Kind::Terms(terms) => terms.iter().for_each(|term| {
-            found.extend(term.name.links.iter().filter_map(|link| if let To::Cite(at) = link.to { Some(at) } else { None }));
-            term.blocks.iter().for_each(|block| cites_in(block, found));
+            hear(&term.name);
+            term.blocks.iter().for_each(|block| worded(block, hear));
         }),
         _ => {}
     }
 }
 
+fn cites_in(block: &Block, found: &mut Vec<usize>) {
+    worded(block, &mut |words| found.extend(words.links.iter().filter_map(|link| if let To::Cite(at) = link.to { Some(at) } else { None })));
+}
+
 impl Evidence {
+    fn claim(&self, said: String) -> Claim {
+        let rows = self.side.iter().flat_map(|shown| shown.passage.rows.iter().zip(shown.passage.text.split('\n')));
+        let rows = rows.map(|((_, number), line)| number.map_or_else(|| line.to_owned(), |number| format!("{number}|{line}")));
+        let (message, unshown) = (self.message.iter().cloned(), self.side.as_ref().map_or(self.unsaid, |shown| shown.left.more));
+        Claim { said, label: self.label.clone(), lines: rows.chain(message).collect(), unshown }
+    }
+
     fn left(&self, shown: Option<&Shown>) -> Option<String> {
         shown.map_or(Left { more: self.unsaid, others: 0 }, |shown| shown.left).said(self.origin.side())
     }
@@ -485,13 +512,13 @@ impl Evidence {
 }
 
 impl Walkthrough {
-    pub(super) fn read(local: &Local, text: &str, request: &Request, stop: &AtomicBool) -> Result<Self, Fault> {
-        let format = request.identity.format();
+    pub(super) fn read(local: &Local, text: &str, basis: &Basis, stop: &AtomicBool) -> Result<Self, Fault> {
+        let format = basis.format;
         let text = unfenced(text, format)?;
         if text.is_empty() {
             return Err(Fault::Empty);
         }
-        if text.len() > request.longest {
+        if text.len() > basis.longest {
             return Err(Fault::Large);
         }
         checked(text, format)?;
@@ -504,17 +531,19 @@ impl Walkthrough {
         };
         let mut settler = Settler {
             local,
-            manifest: &request.manifest,
-            resolved: request.identity.resolved(),
-            single: request.identity.single(),
+            manifest: &basis.manifest,
+            resolved: &basis.resolved,
+            single: basis.single,
+            quiet: basis.quiet,
             cites: Vec::new(),
+            strays: Vec::new(),
             evidence: Vec::new(),
             known: HashMap::new(),
             docs: HashMap::new(),
             stop,
         };
         let mut blocks = settler.settle(blocks);
-        let (cites, evidence) = (settler.cites, settler.evidence);
+        let (cites, evidence, strays) = (settler.cites, settler.evidence, settler.strays);
         if blocks.is_empty() {
             return Err(Fault::Empty);
         }
@@ -522,18 +551,19 @@ impl Walkthrough {
             return Err(Fault::Ungrounded(cites.len()));
         }
         blocks.shrink_to_fit();
-        let coverage = Coverage::of(&request.manifest, request.omitted);
-        let writer = request.identity.account().service.clone();
+        let coverage = Coverage::of(&basis.manifest, basis.omitted);
         let mut held = Self {
-            resolved: request.identity.resolved().clone(),
+            resolved: basis.resolved.clone(),
             format,
-            writer,
+            writer: basis.writer.clone(),
             coverage,
             cut,
+            record: None,
             prose: Prose::default(),
             sections: Vec::new(),
             blocks,
             cites,
+            strays,
             evidence,
             opened: BTreeSet::new(),
             last: None,
@@ -552,6 +582,33 @@ impl Walkthrough {
         }
         held.paint();
         Ok(held)
+    }
+
+    pub(super) fn strays(&self) -> &[(String, Mistake)] {
+        &self.strays
+    }
+
+    pub(super) fn length(&self) -> usize {
+        length(&self.blocks)
+    }
+
+    pub(super) fn claims(&self) -> Vec<Claim> {
+        let mut claims: Vec<Claim> = Vec::new();
+        for block in &self.blocks {
+            worded(block, &mut |words| {
+                let mut from = 0;
+                for link in &words.links {
+                    let To::Cite(occurrence) = link.to else { continue };
+                    let said = words.text[from..link.range.start].trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
+                    from = link.range.end;
+                    let said = if said.is_empty() { claims.last().map(|claim| claim.said.clone()).unwrap_or_default() } else { said.to_owned() };
+                    if let Some(Cite::Held(at)) = self.cites.get(occurrence) {
+                        claims.push(self.evidence[*at].claim(said));
+                    }
+                }
+            });
+        }
+        claims
     }
 
     fn named(&self, occurrence: usize) -> String {
@@ -700,6 +757,9 @@ impl Walkthrough {
     }
 
     pub(super) fn covered(&self) -> String {
+        if let Some(record) = &self.record {
+            return format!("Written by {}. {}", self.writer, record.covered());
+        }
         let Coverage { messages, files, omitted } = self.coverage;
         let parts = [(messages, "message"), (files, "file")];
         let parts: Vec<String> = parts.into_iter().filter(|(count, _)| *count > 0).map(|(count, one)| material::plural(count, one)).collect();

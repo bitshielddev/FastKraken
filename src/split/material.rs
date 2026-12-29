@@ -53,7 +53,7 @@ impl Bar {
             Self::Kept(Why::Pointer) => "kept in Git LFS",
             Self::Kept(Why::Module) => "a submodule",
             Self::Kept(Why::Link) => "a symbolic link",
-            Self::Kept(Why::Long | Why::Crowded) => TOO_LONG,
+            Self::Kept(Why::Long | Why::Vast | Why::Crowded) => TOO_LONG,
             Self::Kept(Why::Turned(..)) => "now another kind of file",
             Self::Kept(Why::Unread(_)) => "not readable as text",
             Self::Deleted => "deleted",

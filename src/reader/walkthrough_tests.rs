@@ -77,7 +77,7 @@ impl Desk {
     }
 
     fn read(&self, request: &Request, text: &str) -> Result<Walkthrough, Fault> {
-        Walkthrough::read(&self.local, text, request, &AtomicBool::new(false))
+        Walkthrough::read(&self.local, text, &request.basis(), &AtomicBool::new(false))
     }
 
     fn told(&self, request: &Request) -> Walkthrough {

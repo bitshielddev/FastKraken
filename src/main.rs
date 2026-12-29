@@ -85,6 +85,7 @@ mod palette;
 mod patch;
 mod perf;
 mod photos;
+mod pi;
 mod pick;
 mod picked;
 mod pin;
@@ -2261,6 +2262,9 @@ fn main() {
         }
         std::process::exit(agent_transport::stdio());
     }
+    if all.first().is_some_and(|arg| arg == acceptance::pi_mock::FLAG) {
+        std::process::exit(acceptance::pi_mock::play(&all[1..]));
+    }
     // Only the stdio helper consumes this credential. Remove it before creating
     // desktop threads or launching any credential, Git, or GUI subprocess.
     unsafe { std::env::remove_var(agent_transport::TOKEN_ENV) };
@@ -2390,6 +2394,7 @@ fn main() {
             settings::flush(cx);
             #[cfg(feature = "remote")]
             browser_access::let_go(cx);
+            pi::leave();
             repository::stop_running();
             askpass::stop();
             instance::stop();

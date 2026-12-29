@@ -676,7 +676,23 @@ fn chapter<T: Desk>(ui: &Ui, open: &Open, window: &Window, cx: &mut Context<T>) 
 }
 
 fn closing(open: &Open) -> Option<Div> {
-    open.telling()?.cut.then(|| remark("The article was too long to lay out whole, so part of it is left out.".to_owned()).mt(px(24.)))
+    let told = open.telling()?;
+    let cut = told.cut.then(|| remark("The article was too long to lay out whole, so part of it is left out.".to_owned()).mt(px(24.)));
+    let record = told.record.as_ref().map(|record| {
+        let row = |(name, lines): (&'static str, Vec<String>)| {
+            let lines = lines.into_iter().map(|line| div().text_size(px(TEXT_SMALL)).line_height(px(18.)).text_color(rgb(palette().text_2)).child(line));
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(div().w(px(84.)).flex_shrink_0().text_size(px(TEXT_SMALL)).line_height(px(18.)).text_color(rgb(palette().text_3)).child(name))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).children(lines))
+        };
+        let title = div().text_size(px(TEXT_BASE)).font_weight(FontWeight::SEMIBOLD).child("How this was written");
+        let rows = div().flex().flex_col().gap_2().children(record.told().into_iter().map(row));
+        div().mt(px(40.)).pt(px(16.)).border_t_1().border_color(rgb(palette().line)).flex().flex_col().gap(px(10.)).child(title).child(rows)
+    });
+    (cut.is_some() || record.is_some()).then(|| div().children(cut).children(record))
 }
 
 fn kinds<T: Desk>(open: &Open, cx: &mut Context<T>) -> Option<Div> {

@@ -565,7 +565,7 @@ pub(crate) fn walkthrough_limit<T: Desk>(ui: &Ui, cx: &Context<T>) -> Div {
     let help = if typed.is_none() {
         format!("Enter a positive whole number. The current limit is {current}.")
     } else {
-        format!("We suggest {suggested} for all repositories. Larger previews take longer to prepare. Request size limits still apply.")
+        format!("For walkthroughs written with one request. Agents are not held to it. We suggest {suggested} for all repositories. Larger previews take longer to prepare, and a request still has a size limit.")
     };
     let controls = div()
         .flex()

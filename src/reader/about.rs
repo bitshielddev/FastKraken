@@ -33,27 +33,31 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Have the changes explained",
-        "Choose Create AI walkthrough… in Reader (AI walkthrough… in a narrow window). An OpenAI model can explain the changes in an article with numbered references to the source. Choose Connect OpenAI… if you need a connection. Untick anything you want to keep private, then choose Read the exact text to check the request. Choose HTML for an article laid out with steps, comparisons and excerpts, or Markdown for a plain one. Nothing from your repository is sent until you choose Generate walkthrough.",
+        "Choose Create AI walkthrough… in Reader (AI walkthrough… in a narrow window). A model explains the changes in an article with numbered references to the source. Choose HTML for an article laid out with steps, comparisons and excerpts, or Markdown for a plain one. Under How it is written, choose between agents and one request. Nothing from your repository is sent until you choose Generate walkthrough.",
     ),
     (
-        "Larger walkthroughs",
-        "Reader suggests a limit of 300 changed files. Choose Change file limit… in the preview, or open Preferences → OpenAI and set Maximum changed files. Choose Apply to use it for all repositories. If the request is still too large, untick files or select fewer commits.",
+        "Agents, through Pi",
+        "Agents read the change in pieces, up to 10,000 files. Of long recorded data and lock files they get the first pages, and open more when they need to. A large change is shared out to several, who leave notes. One writes the article, and another checks it against the code before you see it. They run in Pi, a free program from pi.dev, and use the plan or key you sign in with there. Install it, start pi once in Terminal and choose /login. Each run has a cap, and the end of the article says what was read, what was not, and what was used. This takes longer and uses more than one request.",
+    ),
+    (
+        "One request",
+        "Everything goes to the model at once. Choose Connect OpenAI… if you need a connection. Untick anything you want to keep private, then choose Read the exact text to check the request. Reader suggests a limit of 300 changed files. Choose Change file limit… in the preview, or open Preferences → OpenAI and set Maximum changed files. A change that is still too large for one request can be written by agents.",
     ),
     (
         "Two ways to connect",
-        "Continue with ChatGPT signs you in with your browser and uses your ChatGPT plan. Set up API key uses a key from platform.openai.com, or from a service that offers OpenAI's models at its own endpoint. Choose one for each repository. FastKraken never switches to the other by itself. Choose the model under Model in the preview. Each connection remembers its own.",
+        "For one request, Continue with ChatGPT signs you in with your browser and uses your ChatGPT plan. Set up API key uses a key from platform.openai.com, or from a service that offers OpenAI's models at its own endpoint. Choose one for each repository. FastKraken never switches to the other by itself. Choose the model under Model in the preview. Each connection remembers its own.",
     ),
     (
         "Who pays, and limits",
-        "With a ChatGPT plan, a walkthrough or a plan for a split counts toward the plan's limits, or uses your ChatGPT credits if you allow that in ChatGPT. Manage usage opens the page that shows what is used. With an API key, the organization that owns the key pays for every token sent and received, and no ChatGPT plan covers it. When a limit is reached FastKraken says so, and asks nothing again by itself.",
+        "With a ChatGPT plan, a walkthrough or a plan for a split counts toward the plan's limits, or uses your ChatGPT credits if you allow that in ChatGPT. Manage usage opens the page that shows what is used. With an API key, the organization that owns the key pays for every token sent and received, and no ChatGPT plan covers it. Agents count toward the plan or key that Pi is signed in with. When a limit is reached FastKraken says so, and asks nothing again by itself.",
     ),
     (
         "What leaves this computer",
-        "What is ticked in the preview: commit messages, file names, changed lines and the lines around them. The names of the branches being compared, the numbers of commits and files, and any note in the preview always go with it. FastKraken adds no authors, dates or commit IDs, no uncommitted changes, and not where the repository is. It asks OpenAI not to store the response for later retrieval. OpenAI's own terms say what else it may keep, and for how long.",
+        "With one request, what is ticked in the preview: commit messages, file names, changed lines and the lines around them. With agents, the same for the whole change, and any other file of the project as it was before or after it, when they open one to understand the change. What may hold a secret is marked and stays out unless you tick it, but no check finds everything. The names of the branches being compared, the numbers of commits and files, and any note in the preview always go with it. FastKraken adds no authors, dates or commit IDs, no uncommitted changes, and not where the repository is. It asks OpenAI not to store the response for later retrieval. OpenAI's own terms say what else it may keep, and for how long.",
     ),
     (
         "While it is written",
-        "Writing can take a few minutes. Read on, or work in another tab. The article opens once it is whole and its references have been checked. It stays under Chapters, where you switch between Original commits and AI walkthrough. Cancel stops it at once, and so does closing Reader or opening other changes in it. What OpenAI had already written may still count toward your usage. The article is kept until you close Reader, and is not saved.",
+        "Writing can take a few minutes. Read on, or work in another tab. The article opens once it is whole and its references have been checked. It stays under Chapters, where you switch between Original commits and AI walkthrough. Cancel stops it at once, and so does closing Reader or opening other changes in it. What the service had already written may still count toward your usage. The article is kept until you close Reader, and is not saved.",
     ),
     (
         "Disconnect",

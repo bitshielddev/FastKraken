@@ -5,16 +5,21 @@ mod article;
 mod bases;
 mod breaks;
 mod brief;
+mod briefing;
 mod chapter;
 mod chapters;
 mod citing;
 mod commands;
 mod courier;
+mod crew;
+mod desk;
+mod errand;
 mod flow;
 mod follow;
 mod galley;
 mod html;
 mod launcher;
+mod leaf;
 mod limits;
 mod local;
 mod look;
@@ -55,6 +60,8 @@ mod request_tests;
 #[cfg(test)]
 mod walkthrough_tests;
 #[cfg(test)]
+mod errand_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use about::HELP;
@@ -62,7 +69,10 @@ pub(crate) use article::To;
 pub(crate) use bases::field_focused;
 pub(crate) use brief::Format;
 pub(crate) use commands::{COMMANDS, commit_button, commit_offer, picked_button, picked_offer};
-pub(crate) use courier::{Account, Answered, Courier, Flight, Help, Leash, Letter, Means, Model, Offer, Order, Rehearsal, Shape, Stage, Task, Told};
+pub(crate) use courier::{Account, Answered, Courier, Flight, Help, Leash, Letter, Means, Model, Offer, Order, Rehearsal, Shape, Stage, Task, Told, Way};
+pub(crate) use crew::{Ended, Role, Talk, Tools, Usage};
+#[cfg(test)]
+pub(crate) use crew::{Cap, Tool};
 pub(crate) use launcher::{launcher, menu};
 pub(crate) use limits::{LIMITS, Limits, tokens};
 pub(crate) use local::{Change, Group, Local, Message};

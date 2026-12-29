@@ -3,7 +3,7 @@ use super::{
     article::{Anchor, Kind, print},
     limits::{Limits, tokens},
     local::Found,
-    manifest::{self, Manifest, Origin},
+    manifest::{Manifest, Origin},
     markdown, page,
     places::{Place, Side},
     secrets, unseen,
@@ -75,6 +75,7 @@ pub(crate) enum Why {
     Link,
     Turned(&'static str, &'static str),
     Long,
+    Vast,
     Crowded,
     Unread(String),
 }
@@ -122,6 +123,7 @@ impl Why {
             Self::Link => "Symbolic link".to_owned(),
             Self::Turned(was, is) => format!("Changed from {was} to {is}"),
             Self::Long => "Too long for a whole request".to_owned(),
+            Self::Vast => "Over 1 MB of changes in one file".to_owned(),
             Self::Crowded => "Too long beside all the other files".to_owned(),
             Self::Unread(error) => format!("Could not be read. {error}"),
         }
@@ -375,7 +377,11 @@ fn differences(local: &Local, change: &Change, file: &ChangedFile, limits: &Limi
     if is("120000") {
         return Err(Why::Link);
     }
-    if diff.truncated || text.len() > limits.request { Err(Why::Long) } else { Ok(diff) }
+    match diff.truncated {
+        true if limits.request == usize::MAX => Err(Why::Vast),
+        truncated if truncated || text.len() > limits.request => Err(Why::Long),
+        _ => Ok(diff),
+    }
 }
 
 fn patch(local: &Local, change: &Change, file: &ChangedFile, diff: &Diff) -> Result<Patch, Why> {
@@ -759,14 +765,14 @@ impl Material {
         for ((nth, at, change, file), read) in wanted.into_iter().zip(patches) {
             raw.push((nth, Raw::File { at, change, file, read }));
         }
-        let mut room = manifest::ROOM.saturating_sub(raw.len() * 2);
+        let mut room = limits.sources.saturating_sub(raw.len() * 2);
         for (_, raw) in &mut raw {
             if let Raw::File { read: Ok(patch), .. } = raw {
                 patch.blocks.truncate(room);
                 room -= patch.blocks.len();
             }
         }
-        let manifest = Manifest::number(origins(&raw)).map_err(Refused::Sources)?;
+        let manifest = Manifest::number(origins(&raw), limits.sources).map_err(Refused::Sources)?;
         let ids = manifest.sources().iter().map(|source| source.id.clone()).collect::<Vec<_>>();
         let mut writer = Writer { ids: ids.into_iter(), commits };
         let (mut parts, mut left) = (Vec::new(), Vec::new());

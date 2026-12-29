@@ -3,7 +3,7 @@ use super::{
     article::To,
     bases::{Picker, Picking},
     chapters::{self, Chapters},
-    courier::Courier,
+    courier::{Courier, Way},
     follow,
     limits::{LIMITS, Limits},
     look::{Choice, Look},
@@ -358,6 +358,8 @@ pub(crate) struct State {
     pub(super) parked: Option<Progress>,
     pub(super) rested: Option<(Rest, Task<()>)>,
     pub(super) courier: Option<Arc<dyn Courier>>,
+    pub(super) crew: Option<Arc<dyn Courier>>,
+    pub(super) way: Way,
     pub(super) rehearsed: bool,
     pub(super) limits: Limits,
 }
@@ -380,6 +382,8 @@ impl State {
             parked: None,
             rested: None,
             courier: None,
+            crew: None,
+            way: Way::Request,
             rehearsed: false,
             limits: LIMITS,
         }

@@ -1,3 +1,4 @@
+mod agents;
 mod gap01;
 mod gap02;
 mod gap03;
@@ -41,6 +42,7 @@ mod publishing_mock;
 mod reader;
 mod reversals;
 mod planning;
+pub(crate) mod pi_mock;
 mod splitting;
 mod stashes;
 mod upstream;
@@ -85,7 +87,7 @@ const OVERVIEW: &[&str] = &[
     "OVW54", "OVW55", "OVW56", "OVW57", "OVW58", "OVW59", "OVW60", "OVW61", "OVW62", "OVW63",
 ];
 
-const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05", "RDR06", "RDR07", "RDR08", "RDR09", "RDR10"];
+const READER: &[&str] = &["RDR01", "RDR02", "RDR03", "RDR04", "RDR05", "RDR06", "RDR07", "RDR11", "RDR08", "RDR09", "RDR10"];
 
 #[cfg(feature = "remote")]
 const BROWSER: &[&str] = &["BRW01", "BRW02", "BRW03", "BRW04", "BRW05", "BRW06", "BRW07", "BRW08", "BRW09", "BRW10"];

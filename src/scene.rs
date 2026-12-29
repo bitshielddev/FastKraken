@@ -301,6 +301,15 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
             crate::browser_access::pretend(tab, argument, cx);
             None
         }
+        "agents" => {
+            let (folder, how) = argument.split_once(':').unwrap_or((argument, "ready"));
+            if let Err(error) = crate::pi::pose(std::path::Path::new(folder), how) {
+                eprintln!("Cannot pose Pi: {error}");
+            }
+            tab.ui.reader.unrehearse();
+            Some(ask(Step::Open))
+        }
+        "askway" => Some(ask(Step::By(if argument == "request" { crate::reader::Way::Request } else { crate::reader::Way::Agents }))),
         "askshow" => Some(ask(Step::Open)),
         "askexact" => Some(ask(Step::Exact(argument != "back"))),
         "asktick" | "askuntick" | "asklook" => {
