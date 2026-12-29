@@ -405,7 +405,7 @@ impl Replay<'_> {
         })?)
     }
 
-    fn reader_menu(&mut self, id: &str) -> Result<commands::Entry> {
+    pub(super) fn reader_menu(&mut self, id: &str) -> Result<commands::Entry> {
         self.action(Action::Menu(Some(view::Menu::Reader)))?;
         let entry = self.tab.read_with(self.cx, |tab, cx| {
             commands::entries_of(&tab.ui, &view::Menu::Reader, cx).into_iter().find(|entry| entry.id == id)

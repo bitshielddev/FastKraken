@@ -8,7 +8,7 @@ Open **Reader** in the repository toolbar on the desktop or in the browser. **Re
 
 To read a sequence, click the first commit in the graph and Shift-click the last, then choose **Reader → Read selected commits**. Switch between **Files** for the combined changes and **Chapters** for the commits in order. Reader works locally with committed changes.
 
-For an explanation, choose **Create AI walkthrough…** (**AI walkthrough…** in narrow windows). Review the messages and changes, then choose **Generate walkthrough** when you're ready to send them to OpenAI.
+For an explanation, choose **Create AI walkthrough…** (**AI walkthrough…** in narrow windows). Review the messages and changes, then choose **Generate walkthrough** when you're ready to send them to OpenAI. You can close Reader while it is being written. Finished walkthroughs are saved on your computer: open the same changes again, or choose **Reader → Saved walkthroughs…** to find, open or delete them.
 
 Walkthroughs default to **300 changed files**. To review a larger change, choose **Change file limit…** in the preview or open **Preferences → OpenAI → AI walkthroughs**. Enter a new **Maximum changed files** value and choose **Apply**. The setting applies to all repositories. **Reset** restores 300. If the request is still too large, untick some files in the preview.
 

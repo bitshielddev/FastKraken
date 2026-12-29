@@ -394,6 +394,13 @@ impl Tab {
             guide::pass_on(cx);
             return;
         }
+        let writing = reader::writing(&self.ui);
+        if !writing.is_empty() {
+            let enter = move |tab: &mut Self, cx: &mut Context<Self>| tab.enter(opened, then, agreed, cx);
+            reader::ask_to_leave(self, reader::Leaving::Open(Box::new(enter)), writing, cx);
+            guide::pass_on(cx);
+            return;
+        }
         let Opened { repo, watcher, configured, fetched } = opened;
         autofetch::stop(self);
         self.transient = false;
@@ -501,6 +508,11 @@ impl Tab {
         }
         if self.ui.split.open() {
             split::view::ask_to_leave(self, split::view::Leaving::Tab, cx);
+            return;
+        }
+        let writing = reader::writing(&self.ui);
+        if !writing.is_empty() {
+            reader::ask_to_leave(self, reader::Leaving::Tab, writing, cx);
             return;
         }
         autofetch::stop(self);
@@ -1775,6 +1787,12 @@ impl Tab {
                     return;
                 }
             }
+            if self.ui.reader.shelves().open() {
+                self.dispatch(Action::Reader(reader::Action::Shelf(reader::Shelve::Close)), window, cx);
+                if id == "reader.saved" || closing {
+                    return;
+                }
+            }
             if self.ui.transient_open() {
                 self.dispatch(Action::Dismiss, window, cx);
                 if closing {
@@ -2420,6 +2438,7 @@ fn main() {
             let bench = benchmark.then(|| perf::Run::new(started, fixture, offscreen, hold));
             let mut desk = tabs::Workspace::new(window, cx, bench);
             desk.launch(path.map(PathBuf::from), window, cx);
+            desk.guard(window, cx);
             if !serving {
                 cx.observe_window_bounds(window, |_, window, cx| settings::remember_window(window, cx)).detach();
             }

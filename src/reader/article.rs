@@ -1,4 +1,4 @@
-use crate::diff_doc;
+use crate::{diff_doc, repository::StatusName};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
@@ -11,7 +11,7 @@ pub(crate) struct Anchor {
 
 type Seen = HashMap<(u64, u64), u32>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Style {
     pub(crate) strong: bool,
     pub(crate) slanted: bool,
@@ -21,7 +21,7 @@ pub(crate) struct Style {
     pub(crate) picture: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum To {
     Written(String),
     Fold(usize),
@@ -35,14 +35,14 @@ impl From<&str> for To {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Link {
     pub(crate) range: Range<usize>,
     pub(crate) to: To,
     pub(crate) picture: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Words {
     pub(crate) text: Arc<str>,
     pub(crate) styles: Vec<(Range<usize>, Style)>,
@@ -59,7 +59,7 @@ impl Words {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Note {
     Note,
     Tip,
@@ -80,7 +80,7 @@ impl Note {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Align {
     #[default]
     Left,
@@ -88,20 +88,20 @@ pub(crate) enum Align {
     Right,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Item {
     pub(crate) done: Option<bool>,
     pub(crate) lines: Range<u32>,
     pub(crate) blocks: Vec<Block>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Row {
     pub(crate) lines: Range<u32>,
     pub(crate) cells: Vec<Words>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Passage {
     pub(crate) file: usize,
     pub(crate) text: Arc<str>,
@@ -114,7 +114,7 @@ impl Passage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Setting {
     Title,
     Standfirst,
@@ -124,7 +124,7 @@ pub(crate) enum Setting {
     Source,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Cutout {
     Key,
     Example,
@@ -146,27 +146,28 @@ impl Cutout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Fact {
     pub(crate) name: Words,
     pub(crate) value: Words,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Term {
     pub(crate) name: Words,
     pub(crate) lines: Range<u32>,
     pub(crate) blocks: Vec<Block>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Kind {
     Heading { level: u8, words: Words },
     Paragraph(Words),
     Plain { words: Words, fixed: bool, blanks: u32 },
     Aside(Words),
     Label(Words),
-    Entry { file: usize, status: &'static str, open: bool, words: Words, blocks: Vec<Block> },
+    #[serde(skip)]
+    Entry { file: usize, status: StatusName, open: bool, words: Words, blocks: Vec<Block> },
     Excerpt(Arc<Passage>),
     List { first: Option<u64>, loose: bool, items: Vec<Item> },
     Quote { note: Option<Note>, blocks: Vec<Block> },
@@ -186,7 +187,7 @@ pub(crate) enum Kind {
     Evidence(Vec<Block>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Block {
     pub(crate) anchor: Anchor,
     pub(crate) lines: Range<u32>,

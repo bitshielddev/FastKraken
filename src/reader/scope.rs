@@ -6,14 +6,16 @@ use crate::{
     picked::Picked,
     pull_request::Known,
     repository::{ChangedFile, Commit, validate_oid},
+    storage,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     path::PathBuf,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Base {
     Suggested,
     Ref(OsString),
@@ -30,7 +32,7 @@ impl Base {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Scope {
     Branch { branch: OsString, base: Base },
     Pushed { place: String, old: String, new: String },
@@ -38,13 +40,13 @@ pub(crate) enum Scope {
     Commits(BTreeSet<String>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Net {
     pub(crate) change: Change,
     pub(crate) files: Vec<ChangedFile>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Resolved {
     pub(crate) title: String,
     pub(crate) onto: Option<String>,
@@ -71,7 +73,7 @@ impl Empty {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Note {
     SeveralBases,
     Replaced(usize),
@@ -110,7 +112,7 @@ pub(crate) enum Remedy {
     ChooseCommits,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Problem {
     WorkingTree,
     PicksLoading,
@@ -119,7 +121,7 @@ pub(crate) enum Problem {
     NoBase(String),
     Unrelated { source: String, base: String, shallow: bool },
     Missing { oid: String, partial: bool },
-    NoFile { path: PathBuf, at: String, folder: bool },
+    NoFile { #[serde(with = "storage::path")] path: PathBuf, at: String, folder: bool },
     Git(String),
 }
 

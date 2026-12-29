@@ -86,7 +86,7 @@ impl Replay<'_> {
         same(&format!("The requests after {words:?}"), &fake.generations().len(), &(before + 1))
     }
 
-    async fn on_air(&mut self, fake: &Fake, what: &str) -> Result<usize> {
+    pub(super) async fn on_air(&mut self, fake: &Fake, what: &str) -> Result<usize> {
         self.ask(Step::Open)?;
         self.previewed(what).await?;
         let request = self.drafted()?;
@@ -97,7 +97,7 @@ impl Replay<'_> {
         Ok(fake.generations().len())
     }
 
-    async fn hung_up(&mut self, fake: &Fake, what: &str) -> Result<()> {
+    pub(super) async fn hung_up(&mut self, fake: &Fake, what: &str) -> Result<()> {
         for _ in 0..400 {
             if fake.generations().last().is_some_and(|made| made.hung_up) {
                 fake.set(|stage| stage.paused = false);
@@ -114,7 +114,11 @@ impl Replay<'_> {
         if there { self.written_there().map(Some) } else { Ok(None) }
     }
 
-    fn notice_says(&mut self, text: &str) -> Result<()> {
+    pub(super) fn running(&mut self) -> Result<usize> {
+        Ok(self.tab.read_with(self.cx, |tab, _| tab.ui.reader.runs().len())?)
+    }
+
+    pub(super) fn notice_says(&mut self, text: &str) -> Result<()> {
         let told = self.tab.read_with(self.cx, |tab, _| tab.ui.notices.text())?;
         if told.contains(text) { Ok(()) } else { Err(format!("No notice says {text:?}: {told:?}").into()) }
     }
@@ -313,18 +317,28 @@ impl Replay<'_> {
     async fn left_for_something_else(&mut self, atlas: &Atlas, fake: &Fake, plan: &str) -> Result<()> {
         let count = self.on_air(fake, "a walkthrough of changes that are left").await?;
         self.read_action(Read::Open(Scope::Commit(atlas.metres.clone())))?;
-        self.hung_up(fake, "opening other changes").await?;
-        self.notice_says("Other changes were opened in Reader")?;
+        self.notice_says("Still writing the walkthrough")?;
         self.seen("the other changes").await?;
-        same("The article among other changes", &(self.article_there()?, fake.generations().len()), &(None, count))?;
+        same("The article among other changes", &(self.article_there()?, self.running()?, fake.generations().len()), &(None, 1, count))?;
 
-        self.read_action(Read::Open(Scope::Branch { branch: FEATURE.into(), base: Base::Suggested }))?;
+        let branch = Scope::Branch { branch: FEATURE.into(), base: Base::Suggested };
+        self.read_action(Read::Open(branch.clone()))?;
         self.seen("the branch again").await?;
+        let writing = |replay: &mut Self| replay.tab.read_with(replay.cx, |tab, _| tab.ui.reader.writing());
+        same("The walkthrough picked up again", &(writing(self)?, self.running()?), &(true, 1))?;
+        self.ask(Step::Cancel)?;
+        self.hung_up(fake, "cancelling what was picked up again").await?;
+
         self.on_air(fake, "a walkthrough compared anew").await?;
+        self.ask(Step::Leave)?;
+        self.read_action(Read::Read(Mode::Files))?;
         self.read_action(Read::Base(Base::Commit(atlas.metres.clone())))?;
-        self.hung_up(fake, "another base").await?;
-        self.notice_says("compared with something else")?;
         self.seen("the branch from another base").await?;
+        same("The walkthrough from before another base", &(writing(self)?, self.running()?, self.article_there()?), &(false, 1, None))?;
+        self.read_action(Read::Stop(branch))?;
+        self.hung_up(fake, "cancelling it from another base").await?;
+        self.notice_says("You cancelled the walkthrough.")?;
+        same("What is written after that", &self.running()?, &0)?;
 
         self.on_air(fake, "a walkthrough whose account goes").await?;
         fake.set(|stage| stage.lingering = true);
@@ -346,11 +360,17 @@ impl Replay<'_> {
 
         self.on_air(fake, "a walkthrough that Reader is closed on").await?;
         self.read_closed().await?;
-        self.hung_up(fake, "closing Reader").await?;
-        self.notice_says("Reader was closed")?;
+        self.notice_says("Still writing the walkthrough")?;
+        same("The walkthrough after closing Reader", &self.running()?, &1)?;
+        fake.set(|stage| stage.paused = false);
+        self.until("the article written behind the graph", |tab| tab.ui.reader.runs().is_empty()).await?;
+        same("Whether Reader opens by itself", &self.tab.read_with(self.cx, |tab, _| tab.ui.reader.open())?, &false)?;
+        self.take_notice("The walkthrough is ready", "Read it")?;
+        self.until("the article from its notice", |tab| tab.ui.reader.telling()).await?;
+        self.landed("the article from its notice").await?;
+        same("The requests after closing Reader", &fake.generations().len(), &(count + 3))?;
         self.choose(&local(FEATURE), "branch.read")?;
-        self.seen("the branch after closing Reader").await?;
-        same("The article after closing Reader", &(self.article_there()?, fake.generations().len()), &(None, count + 3))
+        self.seen("the branch after closing Reader").await.map(drop)
     }
 
     async fn behind_another_tab(&mut self, dir: &Path, fake: &Fake) -> Result<()> {
@@ -370,6 +390,7 @@ impl Replay<'_> {
             self.cx.background_executor().timer(Duration::from_millis(5)).await;
         }
         let front = self.tab.read_with(self.cx, |tab, _| (tab.repo.as_ref().map(|repo| repo.root.clone()), tab.ui.reader.open(), tab.ui.reader.walkthrough().is_some()))?;
+        self.notice_says("The walkthrough is ready in")?;
         same("The tab in front when the article came", &(self.tab.tabs(self.cx)?.1, front), &(second, (Some(other.root.clone()), false, false)))?;
         self.action(Action::Tabs(tabs::Action::Show(first)))?;
         self.until("the first tab with its article", move |tab| tab.repo.as_ref().is_some_and(|repo| repo.root == home) && tab.ui.reader.telling()).await?;
@@ -416,6 +437,7 @@ impl Replay<'_> {
         self.read_action(Read::Open(Scope::Branch { branch: SHORE.into(), base }))?;
         let tip = atlas.guide.clone();
         self.until(what, move |tab| tab.ui.reader.resolved().is_some_and(|found| found.commits.len() == 3 && found.commits.contains(&tip))).await?;
+        self.read_action(Read::Read(Mode::Files))?;
         self.landed(what).await
     }
 
@@ -564,18 +586,23 @@ impl Replay<'_> {
         same("The second sign-in", &(both.len(), &added.1, payer(self)?, fake.set(|stage| stage.live())), &(before.len() + 1, &second, Some(second.clone()), live + 1))?;
 
         let count = self.on_air(fake, "a walkthrough whose account is removed").await?;
+        self.read_closed().await?;
         fake.set(|stage| stage.lingering = true);
         self.action(Action::OpenAi(openai::Action::Remove(added.0.clone())))?;
         self.until("the question before removing", |tab| tab.ui.prompt.open()).await?;
         self.action(Action::Prompt(crate::prompt::Action::Confirm))?;
         self.hung_up(fake, "removing the account").await?;
-        let state = self.tab.read_with(self.cx, |tab, _| (tab.ui.openai.busy(), tab.ui.reader.writing(), tab.ui.reader.walkthrough().is_some()))?;
-        same("What a removal that takes its time leaves", &state, &(true, false, false))?;
+        let busy = self.tab.read_with(self.cx, |tab, _| tab.ui.openai.busy())?;
+        same("What a removal that takes its time leaves", &(busy, self.running()?), &(true, 0))?;
+        self.notice_says("changed or disconnected")?;
         fake.set(|stage| stage.lingering = false);
         self.until("the account removed", |tab| !tab.ui.openai.busy()).await?;
+        self.choose(&local(FEATURE), "branch.read")?;
+        self.seen("the branch without the removed account").await?;
+        self.ask(Step::Open)?;
         self.previewed("the preview without the removed account").await?;
-        let left = (listed(self), payer(self)?, fake.set(|stage| stage.live()), self.article_there()?, fake.generations().len());
-        same("What removing leaves", &left, &(before.clone(), None, live, None, count))?;
+        let left = (listed(self), payer(self)?, fake.set(|stage| stage.live()), fake.generations().len());
+        same("What removing leaves", &left, &(before.clone(), None, live, count))?;
         self.ask(Step::Generate)?;
         self.previewed("nothing without the removed account").await?;
         same("The requests without the removed account", &fake.generations().len(), &count)?;

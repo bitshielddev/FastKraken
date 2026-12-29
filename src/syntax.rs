@@ -9,6 +9,7 @@ use crate::{
     view::{self, Selection, Tone},
 };
 use gpui::{Context, Window};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
@@ -40,7 +41,7 @@ pub(crate) const COMMANDS: &[Command] = &[Command::new(
 )
 .words(&["syntax highlighting", "toggle syntax highlighting", "colours", "colors", "language"])];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Token {
     Keyword,
     String,

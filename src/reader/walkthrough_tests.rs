@@ -31,7 +31,7 @@ use std::{
 const CELL: f32 = 7.;
 const PAYLOAD: &str = "lighthouse";
 
-struct Desk {
+pub(super) struct Desk {
     _dir: tempfile::TempDir,
     atlas: Atlas,
     local: Local,
@@ -58,14 +58,14 @@ impl Setter for Even {
 }
 
 impl Desk {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let atlas = Atlas::build(dir.path(), Remote::Absent, private_command).unwrap();
         let local = Local::of(&opened(&atlas.root).unwrap());
         Self { _dir: dir, atlas, local }
     }
 
-    fn request(&self, format: Format) -> Request {
+    pub(super) fn request(&self, format: Format) -> Request {
         self.asked(&Scope::Branch { branch: atlas::FEATURE.into(), base: Base::Ref("refs/heads/main".into()) }, format)
     }
 
@@ -80,7 +80,7 @@ impl Desk {
         Walkthrough::read(&self.local, text, &request.basis(), &AtomicBool::new(false))
     }
 
-    fn told(&self, request: &Request) -> Walkthrough {
+    pub(super) fn told(&self, request: &Request) -> Walkthrough {
         self.read(request, &story::atlas(request)).unwrap()
     }
 

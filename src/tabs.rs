@@ -273,6 +273,7 @@ pub(crate) enum Request {
     Overview { page: Option<crate::repos::Page>, toggle: bool },
     CloseOverview(bool),
     CheckForeground(PathBuf),
+    Quit,
 }
 
 pub(crate) const CLOSED_KEPT: usize = 20;
@@ -472,6 +473,12 @@ pub(crate) fn ask(cx: &mut App, request: Request) -> bool {
         });
     });
     true
+}
+
+pub(crate) fn quit(cx: &mut App) {
+    if !ask(cx, Request::Quit) {
+        cx.quit();
+    }
 }
 
 pub(crate) fn open_elsewhere(
@@ -993,6 +1000,11 @@ impl Workspace {
             }
             Request::Overview { page, toggle } => self.overview(page, toggle, window, cx),
             Request::CloseOverview(confirmed) => self.close_overview(confirmed, window, cx),
+            Request::Quit => {
+                if self.may_quit(window, cx) {
+                    cx.quit();
+                }
+            }
             Request::CheckForeground(path) => {
                 self.front().update(cx, |tab, cx| {
                     if tab.repo.as_ref().is_some_and(|repo| repo.root == path) {
@@ -1001,6 +1013,24 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    pub(crate) fn guard(&self, window: &Window, cx: &mut Context<Self>) {
+        let desk = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| desk.update(cx, |desk, cx| desk.may_quit(window, cx)).unwrap_or(true));
+    }
+
+    pub(crate) fn may_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let runs: Vec<Vec<String>> = self.tabs.iter().map(|tab| crate::reader::writing(&tab.read(cx).ui)).collect();
+        let Some(first) = runs.iter().position(|runs| !runs.is_empty()) else { return true };
+        let index = if runs[self.front].is_empty() { first } else { self.front };
+        self.bring(index, window, cx);
+        cx.activate(true);
+        window.activate_window();
+        let writing = runs.into_iter().flatten().collect();
+        let tab = self.tabs[index].clone();
+        tab.update(cx, |tab, cx| crate::reader::ask_to_leave(tab, crate::reader::Leaving::Quit, writing, cx));
+        false
     }
 
     fn pinned(&self, cx: &App) -> bool {
@@ -1132,7 +1162,7 @@ impl Workspace {
     fn close_many(&mut self, keep: EntityId, ids: Vec<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.position(keep) else { return };
         self.bring(at, window, cx);
-        let (mut busy, mut splitting) = (0, 0);
+        let (mut busy, mut splitting, mut writing) = (0, 0, 0);
         for id in ids {
             let Some(index) = self.position(id) else { continue };
             if is_overview(self.tabs[index].read(cx)) {
@@ -1144,6 +1174,10 @@ impl Workspace {
             }
             if self.tabs[index].read(cx).ui.split.open() || self.tabs[index].read(cx).ui.split.asking() {
                 splitting += 1;
+                continue;
+            }
+            if !crate::reader::writing(&self.tabs[index].read(cx).ui).is_empty() {
+                writing += 1;
                 continue;
             }
             self.remove(index, cx);
@@ -1159,6 +1193,7 @@ impl Workspace {
         let told = [
             (busy, "still busy, so it stayed open", "Close it when its job has finished."),
             (splitting, "in the middle of a split, so it stayed open", "Finish or cancel the split first."),
+            (writing, "still writing a walkthrough, so it stayed open", "Let it finish, or cancel it first."),
         ];
         for (count, why, next) in told {
             if count == 0 {
@@ -1254,6 +1289,12 @@ impl Workspace {
         if tab.read(cx).ui.split.open() {
             self.bring(index, window, cx);
             tab.update(cx, |tab, cx| crate::split::view::ask_to_leave(tab, crate::split::view::Leaving::Tab, cx));
+            return;
+        }
+        let writing = crate::reader::writing(&tab.read(cx).ui);
+        if !writing.is_empty() {
+            self.bring(index, window, cx);
+            tab.update(cx, |tab, cx| crate::reader::ask_to_leave(tab, crate::reader::Leaving::Tab, writing, cx));
             return;
         }
         if self.tabs.len() == 1 + usize::from(self.pinned(cx)) {

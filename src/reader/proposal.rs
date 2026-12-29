@@ -1,5 +1,6 @@
 use super::{
     Local, Resolved, Scope,
+    away,
     approval::{Roll, broken_off},
     article::{Article, Block, Kind, Words},
     brief::Format,
@@ -10,6 +11,7 @@ use super::{
     pieces::Prose,
     progress, proposal_page,
     request::{Changed, Identity, Outgoing, Refusal, Request, Tally, refused},
+    shelf::{Keeping, Shelf},
     state::{self, Brush, List, Open, State},
     steer::{self, Landing, Reading},
     telling,
@@ -30,16 +32,18 @@ use gpui::{Context, Window};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const AGAIN: &str = "Nothing was sent. Check the preview, then choose Generate walkthrough again.";
 const AFTER: &str = "The commits being read changed after the request was sent. The preview below is of the commits as they are now.";
 pub(super) const LEAVE: &str = "Close the preview of the request first";
+pub(super) const CANCELLED: &str = "You cancelled the walkthrough.";
 const NOBODY: &str = "No account is connected.";
 const STARTED: &str = "The walkthrough could not be written, because FastKraken could not finish its own work on it. Try again.";
 const LASTING: Duration = Duration::from_secs(12);
@@ -210,7 +214,7 @@ impl Proposal {
         self.leash.as_ref().filter(|_| self.locked()).map(Leash::flight)
     }
 
-    fn break_off(&mut self, why: &str) -> Option<String> {
+    pub(super) fn break_off(&mut self, why: &str) -> Option<String> {
         let stage = self.flight()?.stage();
         let account = self.account.as_ref().map_or("The service", |account| account.service.as_str());
         let text = broken_off(why, stage, account);
@@ -220,6 +224,36 @@ impl Proposal {
         }
         self.say(text.clone());
         Some(text)
+    }
+
+    pub(super) fn covers(&self) -> &str {
+        &self.resolved.title
+    }
+
+    pub(super) fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    pub(super) fn covered_up(mut self: Box<Self>) -> Box<Self> {
+        (self.shown, self.picking, self.wide) = (false, false, false);
+        self
+    }
+
+    pub(super) fn finish(&mut self, error: Option<&Told>, shown: bool) {
+        self.leash = None;
+        self.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
+        if let Some(error) = error {
+            self.say(error.clone());
+        }
+        if let Some(gone) = &mut self.gone {
+            (gone.error, gone.heard) = (error.cloned(), shown);
+        }
+    }
+
+    pub(super) fn deserted(&self, reader: &State) -> bool {
+        let Some(flight) = self.flight() else { return false };
+        let stands = self.account.as_ref().is_some_and(|approved| reader.writer_by(self.way).is_some_and(|writer| writer.stands_by(approved)));
+        !matches!(flight.stage(), Stage::Checking | Stage::Landed) && !stands
     }
 
     fn recall(&mut self, scope: Option<&Scope>, limits: &Limits) -> Option<Told> {
@@ -361,7 +395,11 @@ impl State {
     }
 
     fn writer(&self) -> Option<&Arc<dyn Courier>> {
-        match self.way {
+        self.writer_by(self.way)
+    }
+
+    fn writer_by(&self, way: Way) -> Option<&Arc<dyn Courier>> {
+        match way {
             Way::Agents => self.crew.as_ref(),
             Way::Request => self.courier.as_ref(),
         }
@@ -554,15 +592,8 @@ pub(super) fn offered(open: &Open) -> Option<&'static str> {
     open.resolved.as_ref().is_some_and(|found| found.commits.is_empty()).then_some("There are no commits to write about")
 }
 
-fn cancelled(text: String) -> Notice {
+pub(super) fn cancelled(text: String) -> Notice {
     Notice::new(Tone::Info, "The walkthrough was cancelled", text).lasting(LASTING)
-}
-
-pub(super) fn abandoned(open: &Open, why: &str) -> Option<Notice> {
-    let proposal = open.proposal.as_deref()?;
-    let stage = proposal.flight()?.stage();
-    let service = proposal.account.as_ref().map_or("The service", |account| account.service.as_str());
-    Some(cancelled(broken_off(why, stage, service)))
 }
 
 pub(super) fn abandon(tab: &mut Tab, why: &str) {
@@ -576,6 +607,11 @@ pub(super) fn abandon(tab: &mut Tab, why: &str) {
     if adrift {
         hide(&mut tab.ui);
     }
+}
+
+pub(super) fn cancel(tab: &mut Tab, cx: &mut Context<Tab>) {
+    abandon(tab, CANCELLED);
+    reread(tab, cx);
 }
 
 pub(super) fn show(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -680,7 +716,9 @@ fn gather(tab: &mut Tab, resolved: Resolved, cx: &mut Context<Tab>) {
 
 fn standing(tab: &mut Tab, epoch: u64, held: u64) -> Option<&mut Proposal> {
     let same = tab.epoch == epoch;
-    tab.ui.reader.open.as_mut()?.proposal.as_deref_mut().filter(|proposal| same && proposal.ticket == held)
+    let State { open, away, .. } = &mut tab.ui.reader;
+    let here = open.as_mut().and_then(|open| open.proposal.as_deref_mut());
+    here.into_iter().chain(away.iter_mut().filter_map(away::Away::proposal)).find(|proposal| same && proposal.ticket == held)
 }
 
 pub(crate) fn file_limit_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
@@ -822,6 +860,7 @@ fn send(tab: &mut Tab, approved: Approved, cx: &mut Context<Tab>) {
     let epoch = tab.epoch;
     let Some(courier) = tab.ui.reader.writer().cloned() else { return };
     let Some(repo) = tab.repo.clone() else { return };
+    let keeper = Keeper { shelf: Shelf::of(cx), repository: repo.common_dir().to_owned(), scope: approved.identity().scope().clone() };
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let Some(proposal) = open.proposal.as_deref_mut() else { return };
     let flight = Flight::new();
@@ -831,13 +870,16 @@ fn send(tab: &mut Tab, approved: Approved, cx: &mut Context<Tab>) {
     let held = proposal.ticket;
     Tab::work_apart(
         cx,
-        move || match approved {
-            Approved::Errand(errand) => errand.run(Local::of(&repo), &*courier, &flight).map(Some),
-            Approved::Request(request) => {
-                let answer = courier.send(Order::Walkthrough(&request), &flight)?;
-                let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request.basis(), flight.stop_sign()).map_err(|fault| fault.told(&text).traced(&flight));
-                answer.map(read).transpose()
-            }
+        move || {
+            let told = match approved {
+                Approved::Errand(errand) => errand.run(Local::of(&repo), &*courier, &flight).map(Some),
+                Approved::Request(request) => {
+                    let answer = courier.send(Order::Walkthrough(&request), &flight)?;
+                    let read = |text: String| Walkthrough::read(&Local::of(&repo), &text, &request.basis(), flight.stop_sign()).map_err(|fault| fault.told(&text).traced(&flight));
+                    answer.map(read).transpose()
+                }
+            }?;
+            Ok(told.map(|told| if flight.stop_sign().load(Ordering::Relaxed) { told } else { keeper.keep(told) }))
         },
         move |tab, answer, cx| {
             landed(tab, epoch, held, answer.unwrap_or_else(|| Err(STARTED.to_owned().into())), cx);
@@ -863,27 +905,55 @@ fn send(tab: &mut Tab, approved: Approved, cx: &mut Context<Tab>) {
     .detach();
 }
 
+struct Keeper {
+    shelf: Option<Shelf>,
+    repository: PathBuf,
+    scope: Scope,
+}
+
+impl Keeper {
+    fn keep(&self, mut told: Walkthrough) -> Walkthrough {
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64);
+        let saved = self.shelf.as_ref().map(|shelf| shelf.save(&self.repository, &self.scope, &told, millis));
+        told.kept = match saved {
+            None => Keeping::Nowhere,
+            Some(Ok(saved)) => Keeping::Here(saved.id),
+            Some(Err(why)) => Keeping::Failed(why),
+        };
+        told
+    }
+}
+
+fn unwanted(answer: Result<Option<Walkthrough>, Told>, cx: &mut Context<Tab>) {
+    let (Ok(Some(Walkthrough { kept: Keeping::Here(id), .. })), Some(shelf)) = (answer, Shelf::of(cx)) else { return };
+    Tab::work(cx, move || shelf.remove(&id), |_, _, _| {});
+}
+
 fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthrough>, Told>, cx: &mut Context<Tab>) {
+    if standing(tab, epoch, held).is_none() {
+        return unwanted(answer, cx);
+    }
+    match &answer {
+        Ok(Some(_)) => away::call(tab, Tone::Info, away::READY, cx),
+        Ok(None) => {}
+        Err(_) => away::call(tab, Tone::Error, away::UNWRITTEN, cx),
+    }
+    if tab.ui.reader.open.as_ref().and_then(|open| open.proposal.as_ref()).is_none_or(|proposal| proposal.ticket != held) {
+        return away::landed(tab, held, answer, cx);
+    }
     let adrift = tab.ui.reader.open.as_ref().is_some_and(Open::adrift);
     let Some(proposal) = standing(tab, epoch, held) else { return };
     let (told, error) = match answer {
         Ok(told) => (told, None),
         Err(error) => (None, Some(error)),
     };
-    proposal.leash = None;
-    proposal.sending = if error.is_some() { Sending::Failed } else { Sending::Sent };
-    if let Some(error) = &error {
-        proposal.say(error.clone());
-    }
     let shown = proposal.shown && !adrift;
-    if let Some(gone) = &mut proposal.gone {
-        (gone.error, gone.heard) = (error.clone(), shown);
-    }
+    proposal.finish(error.as_ref(), shown);
     match (told, error) {
         (Some(told), _) => return telling::arrive(tab, told, cx),
         (None, Some(error)) if !shown => {
             let offer = view::Action::Reader(super::Action::Propose(Step::Open));
-            let notice = Notice::new(Tone::Error, "The walkthrough was not written", error.text).sticky();
+            let notice = Notice::new(Tone::Error, away::UNWRITTEN, error.text).sticky();
             tab.ui.notices.show(if adrift { notice } else { notice.offer("Back to the preview", offer) });
         }
         _ => {}
@@ -897,15 +967,15 @@ fn landed(tab: &mut Tab, epoch: u64, held: u64, answer: Result<Option<Walkthroug
 }
 
 pub(crate) fn account_changed(tab: &mut Tab, cx: &mut Context<Tab>) {
+    away::recheck(tab);
     let reader = &tab.ui.reader;
     let (payer, offer, limits) = (reader.account(), reader.offer(), reader.bounds());
     let Some(proposal) = reader.open.as_ref().and_then(|open| open.proposal.as_deref()) else { return };
-    if let Some(flight) = proposal.flight() {
-        let stands = proposal.account.as_ref().is_some_and(|approved| reader.writer().is_some_and(|writer| writer.stands_by(approved)));
-        if matches!(flight.stage(), Stage::Checking | Stage::Landed) || stands {
+    if proposal.locked() {
+        if !proposal.deserted(reader) {
             return;
         }
-        abandon(tab, "The connection it was using was changed or disconnected, so the walkthrough was cancelled.");
+        abandon(tab, away::LOST);
     }
     let Some(open) = tab.ui.reader.open.as_mut() else { return };
     let Some(proposal) = open.proposal.as_deref_mut().filter(|proposal| proposal.shown) else { return };
@@ -991,8 +1061,7 @@ pub(super) fn dispatch(tab: &mut Tab, step: Step, window: &mut Window, cx: &mut 
         return view::focus(&tab.ui, window, cx);
     }
     if let Step::Cancel = step {
-        abandon(tab, "You cancelled the walkthrough.");
-        reread(tab, cx);
+        cancel(tab, cx);
         return view::focus(&tab.ui, window, cx);
     }
     let limits = tab.ui.reader.bounds();

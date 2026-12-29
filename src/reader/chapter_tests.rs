@@ -515,9 +515,12 @@ fn a_place_says_which_chapter_is_read() {
 
 #[test]
 fn a_saved_place_never_holds_what_was_read() {
-    let names = ["worktree", "scope", "noted", "mode", "commit", "file", "view", "plain", "passage", "chapter", "paragraph", "seen"];
-    let held: Progress = serde_json::from_value(saved("/maps/one", 1, 1)).unwrap();
+    let names = ["worktree", "scope", "noted", "mode", "commit", "file", "view", "plain", "passage", "chapter", "paragraph", "telling", "article", "seen"];
+    let mut told = saved("/maps/one", 1, 1);
+    (told["telling"], told["article"]) = (json!(true), json!(["0001-ab", null]));
+    let held: Progress = serde_json::from_value(told).unwrap();
     let held = serde_json::to_value(held).unwrap();
+    assert_eq!((&held["telling"], &held["article"]), (&json!(true), &json!(["0001-ab", null])));
     let mut found: Vec<&str> = held.as_object().unwrap().keys().map(String::as_str).collect();
     let mut wanted = names.to_vec();
     (found.sort_unstable(), wanted.sort_unstable());

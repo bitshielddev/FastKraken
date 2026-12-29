@@ -4,6 +4,7 @@ use super::{
     places::Side,
 };
 use crate::repository::ChangedFile;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     ops::{Range, RangeInclusive},
@@ -16,7 +17,7 @@ const DIGITS: &[u8; 8] = b"23456789";
 const BODIES: u64 = 19 * 8 * 19 * 8;
 const WEIGHTS: [usize; 4] = [1, 3, 2, 5];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Origin {
     Message { oid: String },
     File { change: Change, file: ChangedFile, side: Side, block: Option<Anchor> },
@@ -40,7 +41,7 @@ pub(crate) struct Cited<'a> {
     pub(crate) lines: Option<RangeInclusive<u32>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Mistake {
     Misspelled,
     Unknown,

@@ -29,7 +29,7 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "Where you were",
-        "Open the same branch, commit or selection again and you carry on from the same file, chapter and line. Files and chapters you have opened have a tick. Your choices under Aa are kept for every repository, and do not change the ordinary diff.",
+        "Open the same branch, commit or selection again and you carry on from the same file, chapter and line. Files and chapters you have opened have a tick. A walkthrough of them that was saved is there again too, open at the paragraph you were reading. Your choices under Aa are kept for every repository, and do not change the ordinary diff.",
     ),
     (
         "Have the changes explained",
@@ -57,7 +57,11 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "While it is written",
-        "Writing can take a few minutes. Read on, or work in another tab. The article opens once it is whole and its references have been checked. It stays under Chapters, where you switch between Original commits and AI walkthrough. Cancel stops it at once, and so does closing Reader or opening other changes in it. What the service had already written may still count toward your usage. The article is kept until you close Reader, and is not saved.",
+        "Writing can take a few minutes. Read on, close Reader, open other changes or work in another tab. FastKraken tells you when the article is whole and its references have been checked. It stays under Chapters, where you switch between Original commits and AI walkthrough. Cancel stops it at once. Closing the repository's tab or quitting FastKraken stops it too, and asks you first. What the service had already written may still count toward your usage.",
+    ),
+    (
+        "Saved walkthroughs",
+        "Every finished article is saved on this computer, outside the repository. Open the same changes in Reader and it is there again, marked if the commits have changed since. Choose Saved walkthroughs… from the Reader menu to see all of them for this repository, and to open or delete them. Generating again keeps the earlier article in that list. The files quote your code and are not encrypted, but only your user account can read them. They stay until you delete them. If you move the repository to another folder, its articles are no longer listed.",
     ),
     (
         "Disconnect",
@@ -69,6 +73,6 @@ pub(crate) const HELP: &[(&str, &str)] = &[
     ),
     (
         "What stays here",
-        "Without a walkthrough, Reader only reads what is already in your clone. It never fetches, pushes or changes anything, and a web link opens only when you choose Open in browser. FastKraken remembers where you were, but not the text you read.",
+        "Without a walkthrough, Reader only reads what is already in your clone. It never fetches, pushes or changes anything, and a web link opens only when you choose Open in browser. FastKraken remembers where you were, but not the text you read. Only walkthroughs are saved whole.",
     ),
 ];

@@ -7,6 +7,7 @@ use crate::{
         read_diff, validate_oid, validate_path,
     },
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
@@ -24,7 +25,7 @@ const PAGE: usize = 200;
 #[derive(Clone, Debug)]
 pub(crate) struct Local(Repository, Arc<AtomicBool>);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
     pub(crate) from: String,
     pub(crate) to: String,

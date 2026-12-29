@@ -27,7 +27,7 @@ pub(super) use super::approval::marked;
 
 const NOTHING_YET: &str = "Nothing from this repository is sent until you choose Generate walkthrough.";
 const WRITING: &str = "This can take a few minutes. The article is shown once it is whole and its sources have been checked.";
-const MEANWHILE: &str = "You can read the changes meanwhile, or work in another tab. Closing Reader or opening other changes in it cancels the walkthrough.";
+const MEANWHILE: &str = "You can read the changes meanwhile, close Reader or work in another tab, and will be told when it is ready. Closing this tab or quitting cancels it.";
 const NEVER: &str = "FastKraken adds no authors, dates, commit IDs or uncommitted changes, and does not say where this repository is on your Mac. Messages are sent as they were written, less any lines counted here, so they can still name people and commits.";
 const CARE: &str = "Names, messages, deleted lines and the lines around a change can hold private details. Anything that looks like a password or a key is marked and left unticked, but this check cannot find everything. Read the exact text if you are unsure.";
 const SETTINGS: &str = "With it go the model's name and two settings: OpenAI sends the answer as it is written, and does not store it for later retrieval.";

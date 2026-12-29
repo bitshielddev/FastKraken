@@ -55,6 +55,7 @@ fn readable(ui: &Ui, scope: &Result<Scope, Problem>) -> Availability {
 }
 
 pub(super) const CREATE_WALKTHROUGH: &str = "Create AI walkthrough…";
+pub(super) const READ_WALKTHROUGH: &str = "Read AI walkthrough";
 pub(super) const CURRENT: &str = "Read current branch";
 const KEYED: &str = "Reader && !CommitField";
 
@@ -144,6 +145,15 @@ pub(crate) const COMMANDS: &[Command] = &[
     )
     .words(&["compare branches", "branch comparison", "review branch", "compare with", "compare in reading mode", "compare in reading view"])
     .icon("branch"),
+    Command::new(
+        "reader.saved",
+        Group::Reader,
+        |_, _| "Saved walkthroughs…".into(),
+        |ui, target, _| if *target == Target::Repo && !ui.repo.is_empty() { Availability::Enabled } else { Availability::Hidden },
+        |_, _| Some(view::Action::Reader(Action::Shelf(super::Shelve::Open))),
+    )
+    .words(&["saved walkthroughs", "saved articles", "past walkthroughs", "walkthrough history", "delete walkthrough", "find walkthrough", "library"])
+    .icon("history"),
     Command::new(
         "branch.read",
         Group::Sync,
@@ -417,6 +427,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         |_, _| Some(view::Action::Reader(Action::Propose(Step::Open))),
     )
     .words(&["reader", "article", "explain changes", "summary", "openai", "chatgpt", "ai", "ai walkthrough", "create walkthrough"])
+    .icon("pencil"),
+    Command::new(
+        "reader.read-walkthrough",
+        Group::Reader,
+        |_, _| READ_WALKTHROUGH.into(),
+        |ui, target, _| if ui.reader.untold() { offered(ui, target, None) } else { Availability::Hidden },
+        |_, _| Some(view::Action::Reader(Action::Tell(true))),
+    )
+    .words(&["reader", "article", "open walkthrough", "saved walkthrough"])
     .icon("pencil"),
     Command::new(
         "reader.cancel-walkthrough",

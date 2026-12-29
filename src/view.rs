@@ -1234,6 +1234,7 @@ impl Ui {
             || self.init.open()
             || self.openai.open()
             || self.help.open()
+            || self.reader.shelves().open()
             || self.palette.open()
     }
 
@@ -1350,7 +1351,7 @@ pub(crate) fn key(mac: &'static str, other: &'static str) -> &'static str {
 }
 
 pub fn bindings(cx: &mut App) {
-    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.on_action(|_: &QuitApp, cx| crate::tabs::quit(cx));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -3590,6 +3591,8 @@ pub fn render<T: Desk>(
                 app.dispatch(Action::Palette(crate::palette::Action::Close), w, cx);
             } else if ui.help.open() {
                 app.dispatch(Action::Help(crate::help::Action::Close), w, cx);
+            } else if ui.reader.shelves().open() {
+                app.dispatch(Action::Reader(crate::reader::Action::Shelf(crate::reader::Shelve::Close)), w, cx);
             } else if ui.cloning.open() {
                 app.dispatch(Action::Clone(crate::clone::Action::Close), w, cx);
             } else if ui.init.open() {
@@ -3784,6 +3787,7 @@ pub fn render<T: Desk>(
         .children(crate::openai::dialog(app, window, cx))
         .children(crate::publish::dialog(app, cx))
         .children(crate::help::render(app, cx))
+        .children(crate::reader::shelf_dialog(app, cx))
         .children(crate::palette::render(app, cx))
         .children(crate::prompt::render(app, window.capslock().on, cx))
         .children(crate::chooser::render(app, window, cx))

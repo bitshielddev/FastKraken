@@ -12,6 +12,7 @@ use super::{
     walkthrough::Walkthrough,
 };
 use crate::paging::grouped;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     ops::RangeInclusive,
@@ -57,7 +58,7 @@ pub(crate) struct Plan {
     pub(crate) cap: Cap,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Review {
     Missed,
     Late,
@@ -66,7 +67,7 @@ pub(crate) enum Review {
     Unmended(usize),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub(crate) messages: (usize, usize),
     pub(crate) files: (usize, usize),

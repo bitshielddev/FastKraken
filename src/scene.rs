@@ -321,6 +321,16 @@ fn step(tab: &mut Tab, step: &str, window: &mut gpui::Window, cx: &mut gpui::Con
         "askcancel" => Some(ask(Step::Cancel)),
         "askmodels" => Some(ask(Step::Models(argument != "back"))),
         "tell" => Some(Action::Reader(Read::Tell(argument != "original"))),
+        "saved" => Some(Action::Run("reader.saved")),
+        "savedask" => {
+            use crate::reader::{Doomed, Shelve};
+            let saved = tab.ui.reader.shelves().held().and_then(|held| held.saved.get(index)).map(|saved| Doomed::One(saved.id.clone()));
+            Some(Action::Reader(Read::Shelf(Shelve::Ask(saved.filter(|_| argument != "all").unwrap_or(Doomed::All)))))
+        }
+        "quit" => {
+            crate::tabs::quit(cx);
+            None
+        }
         "tellsection" => Some(Action::Reader(Read::Section(index))),
         "tellcite" => Some(Action::Reader(Read::Follow(crate::reader::To::Cite(index)))),
         "tellopen" => Some(Action::Reader(Read::Follow(crate::reader::To::Source(index)))),

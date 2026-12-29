@@ -5,6 +5,7 @@ use super::{
     page::{Page, UNCHANGED, View},
     prose,
     screen::{ALL, centred, sentence},
+    shelf::Keeping,
     state::{At, Open, subject},
     steer::{ABOUT, BAR, END, REST, SIDE},
     telling::Cited,
@@ -33,7 +34,8 @@ const PICTURE: f32 = 420.;
 const TINT: u8 = 0x2e;
 const WRITTEN: &str = "AI walkthrough";
 const PROOF: &str = "A numbered reference opens what a claim rests on. It shows where to look and does not prove the claim.";
-const KEPT: &str = "The article is not saved. It is gone once Reader closes.";
+const KEPT: &str = "The article is saved on this computer.";
+const UNKEPT: &str = "The article is not saved. It is gone once this tab closes.";
 const OUTDATED: &str = "Changes updated";
 const UNREADABLE: &str = "Changes not available";
 const BEFORE: &str = "The article is about the commits as they were, and its sources cannot be opened from here.";
@@ -723,13 +725,22 @@ fn credited<T: Desk>(ui: &Ui, open: &Open, cx: &mut Context<T>) -> Option<Div> {
     } else {
         open.problem.as_ref().map(|_| kit::btn("reader-told-retry", "Try again").small().on(view::Action::Reader(Action::Retry), cx))
     };
+    let saved = matches!(told.kept, Keeping::Here(_));
+    let shelf = view::Action::Reader(Action::Shelf(super::Shelve::Open));
+    let kept = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .child(small(if saved { KEPT } else { UNKEPT }.to_owned(), palette().text_3))
+        .when(saved, |d| d.child(kit::link("reader-saved", "Saved walkthroughs…", shelf, cx)));
     Some(
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
             .child(div().flex().flex_wrap().gap_x_3().child(label).child(small(told.covered(), palette().text_2)))
-            .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)).child(small(KEPT.to_owned(), palette().text_3)))
+            .when(!ui.reader.quiet, |d| d.child(small(PROOF.to_owned(), palette().text_3)).child(kept))
             .when_some(open.since(), |d, (label, why)| {
                 let dot = again.is_some().then(|| small("·".to_owned(), palette().text_3));
                 let line = div().flex().items_center().gap_2().child(small(label.to_owned(), palette().modified).font_weight(FontWeight::SEMIBOLD)).children(dot).children(again);

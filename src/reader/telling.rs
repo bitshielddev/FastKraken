@@ -4,6 +4,8 @@ use super::{
     chapters, follow,
     places::Side,
     proposal,
+    shelf::Keeping,
+    shelf_page,
     state::{List, Open, State},
     steer::{self, Landing},
     trail::{self, Aim, Kept, Left, Mode, Stop},
@@ -20,6 +22,7 @@ use crate::{
 use gpui::{Context, ScrollStrategy, Window};
 use std::{ops::{Range, RangeInclusive}, path::PathBuf};
 
+pub(super) const UNSAVED: &str = "It is gone once this tab closes.";
 const CHANGED: &str = "The commits changed after this was written";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,11 +133,13 @@ pub(super) fn arrive(tab: &mut Tab, told: Walkthrough, cx: &mut Context<Tab>) {
     if open.tells() {
         open.leaf_text().renew(Landing::Top);
     }
-    open.cited = None;
-    open.trail.retain(|stop| !matches!(stop, Stop::Walkthrough { .. }));
-    (open.walkthrough, open.chapters.told) = (Some(Box::new(told)), None);
-    open.chapters.slides.clear();
+    open.forget_told();
+    let failed = if let Keeping::Failed(why) = &told.kept { Some(why.clone()) } else { None };
+    open.walkthrough = Some(Box::new(told));
     recolour(tab);
+    if let Some(why) = failed {
+        tab.ui.notices.show(Notice::new(Tone::Error, "The walkthrough could not be saved", format!("{UNSAVED} {why}")));
+    }
     if watching {
         proposal::hide(&mut tab.ui);
         show(tab);
@@ -143,10 +148,19 @@ pub(super) fn arrive(tab: &mut Tab, told: Walkthrough, cx: &mut Context<Tab>) {
         let text = if adrift { "It is about the commits as they were when you asked for it." } else { "It is under Chapters, beside the original commits." };
         tab.ui.notices.show(Notice::new(Tone::Info, "The walkthrough is ready", text).offer("Read it", offer));
     }
+    shelf_page::refresh(tab, cx);
     cx.notify();
 }
 
-fn show(tab: &mut Tab) {
+pub(super) fn restore(tab: &mut Tab, told: Walkthrough) {
+    let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.walkthrough.is_none()) else { return };
+    let marked = |(id, _): &(String, Aim)| told.kept == Keeping::Here(id.clone());
+    open.chapters.told = open.bookmark.take().filter(marked).map(|(_, aim)| aim);
+    open.walkthrough = Some(Box::new(told));
+    recolour(tab);
+}
+
+pub(super) fn show(tab: &mut Tab) {
     let reader = &mut tab.ui.reader;
     (reader.contents, reader.looking) = (false, false);
     let kept = trail::kept(reader);

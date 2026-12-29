@@ -1,6 +1,6 @@
 use super::{
     Action, Choice, Empty, Problem, Remedy, Resolved, Scope, View, bases,
-    commands::CREATE_WALKTHROUGH,
+    commands::{CREATE_WALKTHROUGH, READ_WALKTHROUGH},
     look::{LARGEST, SMALLEST},
     proposal::{self, Step},
     proposal_page, sheet,
@@ -265,6 +265,11 @@ pub(crate) fn toolbar<T: Desk>(bar: Div, app: &T, cx: &mut Context<T>) -> Div {
         })
         .children(walkthrough_offer(ui).map(|offer| {
             let writing = ui.reader.writing();
+            if ui.reader.untold() && !writing {
+                let read = kit::btn("reader-walkthrough", if roomy { READ_WALKTHROUGH } else { "AI walkthrough" }).tip("Read the AI walkthrough written about these changes");
+                let read = if roomy { read.icon("pencil") } else { read };
+                return view::held(read.on(reader(Action::Tell(true)), cx));
+            }
             let label = match (writing, roomy) {
                 (false, true) => CREATE_WALKTHROUGH,
                 (false, false) => "AI walkthrough…",

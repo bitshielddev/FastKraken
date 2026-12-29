@@ -106,6 +106,10 @@ impl Identity {
         self.format
     }
 
+    pub(super) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     pub(super) fn resolved(&self) -> &Resolved {
         &self.resolved
     }

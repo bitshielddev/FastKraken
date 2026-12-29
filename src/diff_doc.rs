@@ -1,4 +1,5 @@
 use crate::repository::DiffOptions;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range, path::PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -8,7 +9,7 @@ pub(crate) const EMPTY_FILE: &str = "This file is empty.";
 pub(crate) const EMPTY_DELETED: &str = "The deleted file was empty.";
 pub(crate) const WHITESPACE_ONLY: &str = "No changes to show while whitespace changes are hidden.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Kind {
     Context,
     Added,

@@ -13,6 +13,7 @@ use super::{
     places::{Place, Side},
     rendition,
     request::Basis,
+    shelf::{Keeping, colours},
     vocabulary,
 };
 use crate::{
@@ -21,8 +22,9 @@ use crate::{
     repository::ChangedFile,
     syntax::{self, Spans},
 };
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
@@ -72,20 +74,21 @@ pub(super) enum Errand {
     Read { cite: usize, at: At, file: Option<PathBuf>, view: View, place: Option<Place> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Shown {
     passage: Arc<Passage>,
+    #[serde(with = "colours")]
     colours: Vec<Spans>,
     left: Left,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Left {
     more: usize,
     others: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Evidence {
     origin: Origin,
     lines: Option<RangeInclusive<u32>>,
@@ -97,7 +100,7 @@ struct Evidence {
     unsaid: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Cite {
     Held(usize),
     Lost(Mistake),
@@ -117,32 +120,44 @@ pub(super) struct Section {
     pub(super) piece: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Coverage {
     pub(crate) messages: usize,
     pub(crate) files: usize,
     pub(crate) omitted: usize,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Walkthrough {
+    #[serde(skip)]
+    pub(super) kept: Keeping,
     pub(super) resolved: Resolved,
     pub(super) format: Format,
     pub(super) writer: String,
     pub(super) coverage: Coverage,
     pub(super) cut: bool,
     pub(super) record: Option<Record>,
+    #[serde(skip)]
     pub(super) prose: Prose,
+    #[serde(skip)]
     pub(super) sections: Vec<Section>,
     blocks: Vec<Block>,
     cites: Vec<Cite>,
     strays: Vec<(String, Mistake)>,
     evidence: Vec<Evidence>,
+    #[serde(skip)]
     opened: BTreeSet<usize>,
+    #[serde(skip)]
     last: Option<usize>,
+    #[serde(skip)]
     errands: Vec<Errand>,
-    painted: HashMap<String, Vec<Spans>>,
+    painted: BTreeMap<String, Painted>,
+    #[serde(skip)]
     colour: bool,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Painted(#[serde(with = "colours")] Vec<Spans>);
 
 fn unfenced(text: &str, format: Format) -> Result<&str, Fault> {
     let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -553,6 +568,7 @@ impl Walkthrough {
         blocks.shrink_to_fit();
         let coverage = Coverage::of(&basis.manifest, basis.omitted);
         let mut held = Self {
+            kept: Keeping::default(),
             resolved: basis.resolved.clone(),
             format,
             writer: basis.writer.clone(),
@@ -568,7 +584,7 @@ impl Walkthrough {
             opened: BTreeSet::new(),
             last: None,
             errands: Vec::new(),
-            painted: HashMap::new(),
+            painted: BTreeMap::new(),
             colour: true,
         };
         held.compose();
@@ -577,11 +593,25 @@ impl Walkthrough {
         }
         for fence in &held.prose.fences {
             if let Some(spans) = syntax::colour_fence(&fence.language, &fence.text, stop) {
-                held.painted.insert(format!("{}\0{}", fence.language, fence.text), spans);
+                held.painted.insert(format!("{}\0{}", fence.language, fence.text), Painted(spans));
             }
         }
         held.paint();
         Ok(held)
+    }
+
+    pub(super) fn revived(mut self, kept: Keeping) -> Self {
+        (self.kept, self.colour) = (kept, true);
+        self.compose();
+        self
+    }
+
+    pub(super) fn title(&self) -> Option<String> {
+        let named = |block: &Block| match &block.kind {
+            Kind::Set(Setting::Title, words) | Kind::Heading { level: 1, words } => Some(words.text.trim().to_owned()),
+            _ => None,
+        };
+        self.blocks.iter().find_map(named).filter(|title| !title.is_empty())
     }
 
     pub(super) fn strays(&self) -> &[(String, Mistake)] {
@@ -682,10 +712,10 @@ impl Walkthrough {
         }
         let shown = || self.evidence.iter().flat_map(|evidence| [&evidence.both, &evidence.side]).flatten();
         let passages = self.prose.passages.iter().filter_map(|(unit, passage)| {
-            let held = shown().find(|held| Arc::ptr_eq(&held.passage, passage))?;
+            let held = shown().find(|held| Arc::ptr_eq(&held.passage, passage)).or_else(|| shown().find(|held| held.passage == *passage))?;
             Some((*unit, held.colours.clone()))
         });
-        let fences = self.prose.fences.iter().filter_map(|fence| Some((fence.unit, self.painted.get(&format!("{}\0{}", fence.language, fence.text))?.clone())));
+        let fences = self.prose.fences.iter().filter_map(|fence| Some((fence.unit, self.painted.get(&format!("{}\0{}", fence.language, fence.text))?.0.clone())));
         let colours = passages.chain(fences).collect();
         self.prose.colours = colours;
     }

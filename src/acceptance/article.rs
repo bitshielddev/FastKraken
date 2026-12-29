@@ -216,7 +216,7 @@ impl Replay<'_> {
 
         self.lines_far_down(&atlas, &courier).await?;
         self.read_nothing_hostile(&atlas, &courier).await?;
-        self.the_walkthrough_is_gone(&atlas).await?;
+        self.the_walkthrough_is_kept(&atlas).await?;
         self.cx.update(|cx| settings::Settings::update(cx, |held| held.walkthrough = chosen));
         Ok(())
     }
@@ -542,12 +542,17 @@ impl Replay<'_> {
         self.read_closed().await
     }
 
-    async fn the_walkthrough_is_gone(&mut self, atlas: &Atlas) -> Result<()> {
+    async fn the_walkthrough_is_kept(&mut self, atlas: &Atlas) -> Result<()> {
         self.launched_again(atlas, FEATURE).await?;
         self.choose(&local(FEATURE), "branch.read")?;
         self.landed("the atlas after a relaunch").await?;
         let held = self.tab.read_with(self.cx, |tab, _| (tab.ui.reader.walkthrough().is_some(), tab.ui.reader.telling(), tab.ui.reader.writing()))?;
-        same("The walkthrough after a relaunch", &held, &(false, false, false))?;
+        same("The walkthrough after a relaunch", &held, &(true, true, false))?;
+        let told = self.written_there()?;
+        let has = |text: &str| told.iter().any(|said| said.contains(text));
+        same("The newest of three walkthroughs after a relaunch", &(has("When the number of a line divides by five"), has("The count is the whole trick"), has("One claim.")), &(true, false, false))?;
+        self.read_action(Read::Tell(false))?;
+        self.landed("the original commits after a relaunch").await?;
         let commits = lines(atlas, &["rev-list", &format!("main..{FEATURE}")])?;
         let (oid, _) = self.chapter()?;
         same("An original chapter after a relaunch", &commits.contains(&oid), &true)?;

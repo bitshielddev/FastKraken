@@ -1,6 +1,7 @@
 use super::{
     Base, Change, Group, Local, Message, Note, Problem, Resolved, Scope,
     article::To,
+    away::{self, Away},
     bases::{Picker, Picking},
     chapters::{self, Chapters},
     courier::{Courier, Way},
@@ -12,6 +13,8 @@ use super::{
     places::Place,
     progress::{self, Progress},
     proposal::{self, Proposal},
+    shelf::Shelf,
+    shelf_page::{self, Shelves},
     steer::{self, Landing, Reading, Rest},
     telling,
     touches::Touch,
@@ -30,6 +33,7 @@ use crate::{
     view::{self, Centre, Desk, Tone, Ui},
 };
 use gpui::{Context, FocusHandle, ScrollStrategy, Task, UniformListScrollHandle, Window};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -74,14 +78,23 @@ pub(crate) enum Action {
     Section(usize),
     Return,
     Propose(proposal::Step),
+    See(Scope, Due),
+    Stop(Scope),
+    Shelf(shelf_page::Step),
     Back,
     Close,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum At {
     Together,
     Commit(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Due {
+    Preview,
+    Article,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +153,8 @@ pub(super) struct Open {
     pub(super) proposal: Option<Box<Proposal>>,
     pub(super) walkthrough: Option<Box<Walkthrough>>,
     pub(super) telling: bool,
+    pub(super) due: Option<Due>,
+    pub(super) bookmark: Option<(String, Aim)>,
     pub(super) cited: Option<telling::Cited>,
     pub(super) stale: bool,
     pub(super) resume: Option<Progress>,
@@ -187,6 +202,8 @@ impl Open {
             proposal: None,
             walkthrough: None,
             telling: false,
+            due: None,
+            bookmark: None,
             cited: None,
             stale: false,
             resume: None,
@@ -345,6 +362,8 @@ pub(crate) struct Laid {
 
 pub(crate) struct State {
     pub(super) open: Option<Open>,
+    pub(super) away: Vec<Away>,
+    pub(super) shelves: Shelves,
     ticket: u64,
     page_ticket: u64,
     page_stop: Brush,
@@ -369,6 +388,8 @@ impl State {
         let look = crate::settings::settings(cx).reader;
         Self {
             open: None,
+            away: Vec::new(),
+            shelves: Shelves::default(),
             ticket: 0,
             page_ticket: 0,
             page_stop: Brush::default(),
@@ -591,16 +612,13 @@ fn covered(ui: &Ui) -> [bool; 15] {
     ]
 }
 
-const CLOSED: &str = "Reader was closed, so the walkthrough it was waiting for was cancelled.";
-const ELSEWHERE: &str = "Other changes were opened in Reader, so the walkthrough it was waiting for was cancelled.";
-const REBASED: &str = "The changes are now compared with something else, so the walkthrough was cancelled.";
-
-fn shut(ui: &mut Ui, why: &str) -> Option<Open> {
-    let told = ui.reader.open.as_ref().and_then(|open| proposal::abandoned(open, why));
-    if let Some(told) = told {
-        ui.notices.show(told);
-    }
-    ui.reader.close()
+fn shut(ui: &mut Ui, next: Option<&Scope>) -> Option<Open> {
+    let mut open = ui.reader.close()?;
+    let notice = ui.reader.park(&mut open).filter(|_| next != Some(&open.scope));
+    notice.into_iter().for_each(|notice| {
+        ui.notices.show(notice);
+    });
+    Some(open)
 }
 
 pub(crate) fn settle(ui: &mut Ui) {
@@ -609,13 +627,14 @@ pub(crate) fn settle(ui: &mut Ui) {
     let uncovered = open.under.iter().zip(now).any(|(was, is)| !was && is);
     open.under = now;
     if uncovered {
-        shut(ui, CLOSED);
+        shut(ui, None);
     }
 }
 
 pub(crate) fn leave(ui: &mut Ui) {
+    ui.reader.shelves.close();
     if ui.reader.open.is_some() {
-        shut(ui, CLOSED);
+        shut(ui, None);
     }
 }
 
@@ -670,8 +689,21 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
     if tab.ui.reader.proposing() && !beside_proposal(&action) {
         proposal::hide(&mut tab.ui);
     }
+    let aside = matches!(action, Action::Size(_) | Action::Slide(_) | Action::MoreCommits | Action::Stop(_) | Action::Shelf(_));
+    if let Some(open) = tab.ui.reader.open.as_mut().filter(|_| !aside) {
+        open.due = None;
+    }
+    if matches!(action, Action::Open(_) | Action::Compare(_)) {
+        tab.ui.reader.shelves.close();
+    }
     match action {
         Action::Open(scope) => open(tab, scope, window, cx),
+        Action::See(scope, due) => {
+            tab.ui.reader.shelves.close();
+            see(tab, scope, due, window, cx)
+        }
+        Action::Stop(scope) => stop(tab, &scope, cx),
+        Action::Shelf(step) => shelf_page::dispatch(tab, step, window, cx),
         Action::Compare(branch) => {
             if tab.repo.is_none() || tab.ui.dialog_open() || showing(&tab.ui) {
                 return;
@@ -702,8 +734,8 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
             }
             let Some(Scope::Branch { base, .. }) = tab.ui.reader.scope() else { return };
             if *base != chosen {
-                proposal::abandon(tab, REBASED);
                 progress::remember(tab, cx);
+                away::rebase(tab);
                 if let Some(open) = tab.ui.reader.open.as_mut() {
                     if let Scope::Branch { base, .. } = &mut open.scope {
                         *base = chosen;
@@ -711,6 +743,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
                     open.rebased = true;
                 }
                 progress::resume(tab, cx);
+                tab.ui.reader.reclaim();
             }
             load(tab, cx);
         }
@@ -852,7 +885,7 @@ pub(crate) fn dispatch(tab: &mut Tab, action: Action, window: &mut Window, cx: &
 }
 
 fn beside_proposal(action: &Action) -> bool {
-    matches!(action, Action::Propose(_) | Action::Size(_) | Action::Slide(_) | Action::MoreCommits | Action::Back | Action::Close)
+    matches!(action, Action::Propose(_) | Action::Size(_) | Action::Slide(_) | Action::MoreCommits | Action::Stop(_) | Action::Shelf(_) | Action::Back | Action::Close)
 }
 
 fn back(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
@@ -951,7 +984,52 @@ fn depart(reader: &mut State) {
     }
 }
 
-fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>) {
+fn stop(tab: &mut Tab, scope: &Scope, cx: &mut Context<Tab>) {
+    if tab.ui.reader.scope() == Some(scope) && tab.ui.reader.writing() {
+        proposal::cancel(tab, cx);
+    } else {
+        away::stop(tab, scope, proposal::CANCELLED);
+    }
+}
+
+fn uncover(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
+    if tab.ui.preferences.open() {
+        crate::preferences::dispatch(tab, crate::preferences::Action::Close, window, cx);
+    }
+    if tab.ui.activity.open() {
+        tab.ui.activity.close();
+    }
+}
+
+pub(super) fn see(tab: &mut Tab, scope: Scope, due: Due, window: &mut Window, cx: &mut Context<Tab>) {
+    if tab.ui.reader.scope() == Some(&scope) {
+        uncover(tab, window, cx);
+    } else {
+        open(tab, scope.clone(), window, cx);
+    }
+    let Some(open) = tab.ui.reader.open.as_mut().filter(|open| open.scope == scope) else { return };
+    let writing = open.proposal.as_deref_mut().filter(|proposal| due == Due::Preview && proposal.locked());
+    match writing {
+        Some(proposal) => (proposal.shown, open.due) = (true, None),
+        None => {
+            open.due = Some(due);
+            if !open.resolving {
+                settle_due(tab, cx);
+            }
+        }
+    }
+    view::focus(&tab.ui, window, cx);
+}
+
+fn settle_due(tab: &mut Tab, cx: &mut Context<Tab>) {
+    match tab.ui.reader.open.as_mut().and_then(|open| open.due.take()) {
+        Some(Due::Preview) => proposal::show(tab, cx),
+        Some(Due::Article) => telling::show(tab),
+        None => {}
+    }
+}
+
+pub(super) fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>) {
     if tab.repo.is_none() || tab.ui.dialog_open() {
         return;
     }
@@ -959,18 +1037,13 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
         tab.ui.notices.show(Notice::new(Tone::Info, reason, ""));
         return;
     }
-    if tab.ui.preferences.open() {
-        crate::preferences::dispatch(tab, crate::preferences::Action::Close, window, cx);
-    }
-    if tab.ui.activity.open() {
-        tab.ui.activity.close();
-    }
+    uncover(tab, window, cx);
     progress::remember(tab, cx);
     let hidden = match &scope {
         Scope::Commits(picks) => crate::compare::out_of_sight(&tab.ui, picks.iter().map(String::as_str)),
         _ => 0,
     };
-    let focus = match shut(&mut tab.ui, ELSEWHERE) {
+    let focus = match shut(&mut tab.ui, Some(&scope)) {
         Some(mut before) => before.focus.take(),
         None => window.focused(cx),
     };
@@ -978,13 +1051,14 @@ fn open(tab: &mut Tab, scope: Scope, window: &mut Window, cx: &mut Context<Tab>)
     let look = crate::settings::settings(cx).reader;
     restyle(&mut tab.ui.reader, look, cx);
     tab.ui.reader.open = Some(Open::new(scope, hidden, focus, under));
+    tab.ui.reader.reclaim();
     progress::resume(tab, cx);
     view::focus(&tab.ui, window, cx);
     load(tab, cx);
 }
 
 fn close(tab: &mut Tab, window: &mut Window, cx: &mut Context<Tab>) {
-    let Some(mut open) = shut(&mut tab.ui, CLOSED) else { return };
+    let Some(mut open) = shut(&mut tab.ui, None) else { return };
     match open.focus.take() {
         Some(focus) => window.focus(&focus, cx),
         None => view::focus(&tab.ui, window, cx),
@@ -1050,6 +1124,7 @@ pub(super) fn load(tab: &mut Tab, cx: &mut Context<Tab>) {
         Some(Err(error)) => {
             open.resolving = false;
             open.problem = Some(Problem::Git(error));
+            settle_due(tab, cx);
             return proposal::reread(tab, cx);
         }
     }
@@ -1057,15 +1132,22 @@ pub(super) fn load(tab: &mut Tab, cx: &mut Context<Tab>) {
     let wanted = open.rows.len().max(PAGE);
     let alone = matches!(scope, Scope::Commit(_));
     let local = Local::of(&repo).stopped_by(open.stop.clone());
+    let shelf = Shelf::of(cx).filter(|_| open.walkthrough.is_none());
     Tab::work(
         cx,
         move || {
-            let found = local.resolve(&scope, suggested.as_deref())?;
-            let rows = local.commits(&found.commits[..found.commits.len().min(wanted)])?;
-            let touched = if found.commits.len() <= PAGE && !alone { touched(&local, &found) } else { None };
-            Ok::<_, Problem>((found, rows, touched))
+            let read = || {
+                let found = local.resolve(&scope, suggested.as_deref())?;
+                let rows = local.commits(&found.commits[..found.commits.len().min(wanted)])?;
+                let touched = if found.commits.len() <= PAGE && !alone { touched(&local, &found) } else { None };
+                Ok::<_, Problem>((found, rows, touched))
+            };
+            let result = read();
+            let resolved = result.as_ref().ok().map(|(found, ..)| found);
+            let told = shelf.and_then(|shelf| shelf.find(repo.common_dir(), &scope, resolved));
+            (result, told)
         },
-        move |tab, result, cx| {
+        move |tab, (result, told), cx| {
             if tab.epoch != epoch || tab.ui.reader.ticket != ticket {
                 return;
             }
@@ -1076,6 +1158,8 @@ pub(super) fn load(tab: &mut Tab, cx: &mut Context<Tab>) {
                 Ok((found, rows, touched)) => landed(tab, found, rows, touched, cx),
                 Err(problem) => open.problem = Some(problem),
             }
+            told.into_iter().for_each(|told| telling::restore(tab, told));
+            settle_due(tab, cx);
             proposal::reread(tab, cx);
             cx.notify();
         },

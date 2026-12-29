@@ -1,4 +1,5 @@
 use super::courier::{Flight, Model, Told};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     sync::{
@@ -61,7 +62,7 @@ pub(crate) struct Progress {
     pub(crate) findings: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Usage {
     pub(crate) taken: u64,
     pub(crate) held: u64,

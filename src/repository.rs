@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::{graph_view::GraphView, hooks::Committed, line_patch::Direction, notice::Failure};
+use serde::{Deserialize, Deserializer, Serialize};
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_DIFF_BYTES: usize = 1024 * 1024;
@@ -210,15 +211,18 @@ pub struct Status {
     pub(crate) stashes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedFile {
+    #[serde(with = "crate::storage::path")]
     pub path: PathBuf,
-    pub status: &'static str,
+    #[serde(deserialize_with = "status_named")]
+    pub status: StatusName,
+    #[serde(with = "crate::storage::path_there")]
     pub from: Option<PathBuf>,
     pub submodule: Option<Gitlink>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gitlink {
     pub moved: bool,
     pub modified: bool,
@@ -238,6 +242,15 @@ fn gitlink(field: &[u8]) -> Result<Option<Gitlink>> {
 }
 
 pub(crate) const RENAMED: &str = "Renamed";
+
+pub(crate) type StatusName = &'static str;
+
+const STATUSES: [StatusName; 9] = ["Added", "Deleted", "Type changed", "Conflicted", RENAMED, "Copied", "Untracked", "Modified", crate::reader::UNCHANGED];
+
+fn status_named<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<StatusName, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    STATUSES.into_iter().find(|status| *status == name).ok_or_else(|| serde::de::Error::custom("an unknown kind of change"))
+}
 
 fn status_label(code: u8) -> &'static str {
     match code {

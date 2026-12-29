@@ -208,7 +208,8 @@ impl Replay<'_> {
         same("The repository after connecting", &kept(&atlas)?, &before)?;
         self.pass();
         self.keep_repositories_apart(dir, &atlas, &fake).await?;
-        self.write_walkthroughs(dir, &fake).await
+        self.write_walkthroughs(dir, &fake).await?;
+        self.keep_walkthroughs(dir, &fake).await
     }
 
     async fn nothing_comes_of_a_bad_sign_in(&mut self, fake: &Fake) -> Result<()> {

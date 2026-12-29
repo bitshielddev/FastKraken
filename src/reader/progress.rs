@@ -5,7 +5,8 @@ use super::{
     mark::Mark,
     places::Place,
     scope::Base,
-    state::{List, Open, State},
+    shelf::Keeping,
+    state::{Due, List, Open, State},
     steer::Landing,
     trail::{self, Aim, Kept, Left, Mode, Stop},
 };
@@ -64,6 +65,10 @@ pub(crate) struct Progress {
     chapter: Option<String>,
     #[serde(deserialize_with = "storage::lenient")]
     paragraph: Option<Passage>,
+    #[serde(deserialize_with = "storage::lenient", skip_serializing_if = "std::ops::Not::not")]
+    telling: bool,
+    #[serde(deserialize_with = "storage::lenient", skip_serializing_if = "Option::is_none")]
+    article: Option<(String, Option<Passage>)>,
     #[serde(deserialize_with = "storage::lenient_list")]
     seen: Vec<u64>,
 }
@@ -180,6 +185,8 @@ pub(super) fn of(reader: &State) -> Option<Progress> {
             (if now.guest.is_some() { home } else { Some(&now) }, left.or(open.chapters.aim))
         }
     };
+    let told = if open.tells() { Some(now.aim) } else { open.trail.iter().find_map(|stop| if let Stop::Walkthrough { aim, .. } = stop { Some(*aim) } else { None }).or(open.chapters.told) };
+    let article = open.walkthrough.as_ref().and_then(|told| if let Keeping::Here(id) = &told.kept { Some(id.clone()) } else { None });
     let commit = files.and_then(|kept| if let At::Commit(oid) = &kept.at { Some(oid.clone()) } else { None });
     Some(Progress {
         worktree: open.root.as_os_str().as_bytes().to_vec(),
@@ -193,6 +200,8 @@ pub(super) fn of(reader: &State) -> Option<Progress> {
         passage: files.and_then(|kept| Passage::of(kept.aim.landing)),
         chapter: open.chapters.at.clone(),
         paragraph: chapter.and_then(|aim| Passage::of(aim.landing)),
+        telling: open.tells() && article.is_some(),
+        article: article.map(|id| (id, told.and_then(|aim| Passage::of(aim.landing)))),
         seen: open.seen.0.clone(),
     })
 }
@@ -268,6 +277,9 @@ pub(super) fn resume(tab: &mut Tab, cx: &mut Context<Tab>) {
     let (name, worktree) = (open.scope.named(), root.as_os_str().as_bytes());
     let held = settings::memory(cx).and_then(|memory| memory.reading.iter().find(|held| held.worktree == worktree && held.scope == name)).cloned();
     open.seen = Seen(held.as_ref().map(|held| held.seen.clone()).unwrap_or_default());
+    let telling = held.as_ref().is_some_and(|held| held.telling);
+    open.due = telling.then_some(Due::Article);
+    open.bookmark = held.as_ref().and_then(|held| held.article.as_ref()).map(|(id, passage)| (id.clone(), aimed(passage.as_ref())));
     open.resume = held;
     open.root = root;
 }

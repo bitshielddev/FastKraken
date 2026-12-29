@@ -43,6 +43,11 @@ pub(crate) fn menu(ui: &Ui, cx: &App) -> Vec<Entry> {
         None => ("Read selected commits".into(), Err("Click a commit, then Shift-click another to select a range".into())),
     };
     rows.push(Entry { group: Group::View, ..item("commits.read", label, "history", action) });
+    for run in ui.reader.runs() {
+        let action = view::Action::Reader(Action::See(run.scope, super::Due::Preview));
+        rows.push(Entry { group: Group::Copy, ..item("reader.writing", format!("Writing: {}", run.covers), "pencil", Ok(action)) });
+    }
+    rows.extend(repo("reader.saved").map(|saved| Entry { group: Group::Copy, ..saved }));
     if let Some(help) = repo("app.reader-help") {
         rows.push(Entry { title: "Reader and AI walkthroughs".into(), ..help });
     }
