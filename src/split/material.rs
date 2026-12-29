@@ -16,6 +16,7 @@ const AROUND: usize = 3;
 const FOUND: usize = 20;
 const STRANGE: usize = 3;
 const POINTER: usize = 1024;
+const KEY: &[u8] = b"PRIVATE KEY";
 const ABSENT: &str = "000000";
 const LINK: &str = "120000";
 const MODULE: &str = "160000";
@@ -202,7 +203,16 @@ struct Drawing<'a> {
     bytes: usize,
     letters: usize,
     strange: usize,
+    keys: [Vec<bool>; 2],
     findings: Vec<Finding>,
+}
+
+fn keys(lines: &Lines) -> Vec<bool> {
+    let bytes = lines.part(0..lines.len());
+    if !bytes.windows(KEY.len()).any(|part| part == KEY) {
+        return Vec::new();
+    }
+    secrets::covered(&String::from_utf8_lossy(bytes).lines().collect::<Vec<_>>())
 }
 
 fn returned(text: &Text) -> bool {
@@ -232,7 +242,10 @@ impl Drawing<'_> {
                 Side::Old => Place { side, line: at as u32 + 1, beside: beside as u32 + 1 },
                 Side::New => Place::at(at as u32 + 1, false),
             };
-            self.findings.extend(looked(std::iter::once((place, shown.as_str()))));
+            let inside = self.keys[usize::from(side == Side::New)].get(at) == Some(&true);
+            let found = looked(std::iter::once((place, shown.as_str())));
+            let key = (inside && found.is_empty()).then_some(Finding { what: "a private key", spot: Spot::Line(place) });
+            self.findings.extend(found.into_iter().chain(key));
         }
         self.bytes += shown.len().saturating_sub(bytes.len());
         out.push_str(mark);
@@ -273,7 +286,7 @@ impl Drawing<'_> {
 }
 
 fn drawn(file: &File, text: &Text, entry: &mut Entry, room: usize) {
-    let mut drawing = Drawing { text, returned: returned(text), room, bytes: 0, letters: 0, strange: 0, findings: Vec::new() };
+    let mut drawing = Drawing { text, returned: returned(text), room, bytes: 0, letters: 0, strange: 0, keys: [keys(&text.old), keys(&text.new)], findings: Vec::new() };
     let (mut pieces, mut came_to, mut first) = (Vec::new(), 0, true);
     for unit in text.pieces() {
         let turns = file.change != Change::Renamed || unit.kind == Kind::Rename;

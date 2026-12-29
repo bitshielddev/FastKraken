@@ -6,6 +6,7 @@ const NAMES: &[&str] = &[
 ];
 const ENDINGS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk", "tfstate", "tfvars", "env", "envrc"];
 const LONGEST: usize = 512;
+const ENCODED: usize = 40;
 const SAMPLES: &[&str] = &["example", "sample", "template", "dist", "defaults"];
 
 const TOKENS: &[(&str, &str, usize)] = &[
@@ -46,8 +47,45 @@ pub(crate) fn named(path: &Path) -> bool {
         || ((name.starts_with("service-account") || name.starts_with("service_account")) && ending == Some("json"))
 }
 
+fn key_begins(line: &str) -> bool {
+    line.contains("-----BEGIN ") && line.contains("PRIVATE KEY")
+}
+
+fn key_ends(line: &str) -> bool {
+    line.contains("-----END ") && line.contains("PRIVATE KEY")
+}
+
+pub(crate) fn covered(lines: &[&str]) -> Vec<bool> {
+    let mut hidden: Vec<bool> = lines.iter().map(|line| written(line).is_some()).collect();
+    for (at, _) in lines.iter().enumerate().filter(|(_, line)| key_begins(line) && !key_ends(line)) {
+        let near = &lines[at + 1..];
+        let body = |end: &usize| near[..*end].iter().filter(|line| encoded(line)).count() * 2 + 4 >= *end;
+        let ends = near.iter().position(|line| key_ends(line) || key_begins(line)).filter(|end| key_ends(near[*end])).filter(body);
+        let length = ends.unwrap_or_else(|| near.iter().take_while(|line| keyed(line)).count());
+        hidden[at + 1..at + 1 + length].fill(true);
+    }
+    hidden
+}
+
+fn keyed(line: &str) -> bool {
+    let marks = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '+' | '\\' | '`' | '#' | '*' | '.' | ';' | '(' | ')');
+    let line = line.trim_matches(marks).trim_end_matches("\\n").trim_end_matches("\\r");
+    line.bytes().all(packed) || encoded(line) || ["Proc-Type:", "DEK-Info:", "Comment:", "Version:"].iter().any(|head| line.starts_with(head))
+}
+
+fn packed(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+pub(crate) fn encoded(line: &str) -> bool {
+    line.as_bytes().split(|b| !packed(*b)).any(|run| {
+        let has = |kind: fn(&u8) -> bool| run.iter().any(kind);
+        run.len() >= ENCODED && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_digit)
+    })
+}
+
 pub(crate) fn written(line: &str) -> Option<&'static str> {
-    if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY") {
+    if key_begins(line) || key_ends(line) {
         return Some("a private key");
     }
     token(line).or_else(|| jwt(line)).or_else(|| address(line)).or_else(|| assigned(line))
@@ -140,6 +178,33 @@ mod tests {
 
     fn joined(parts: &[&str]) -> String {
         parts.concat()
+    }
+
+    #[test]
+    fn a_key_is_hidden_to_its_end_and_code_that_only_names_one_is_not() {
+        let (begins, ends) = (joined(&["-----BEGIN ", "PRIVATE KEY-----"]), joined(&["-----END ", "PRIVATE KEY-----"]));
+        let body = "Qm9h7K".repeat(10);
+        for (before, after) in [("", ""), ("    \"", "\\n\" \\"), ("b\"", "\\n\""), ("key += '", "';"), ("sb.append(\"", "\\n\");"), ("  - ", ""), ("-- ", ""), ("/// ", ""), ("> ", ""), ("-", ""), ("# ", "\r")] {
+            let key: Vec<String> = [&*begins, "Proc-Type: 4,ENCRYPTED", "", &body, &body, "dHM=", &ends].iter().map(|line| format!("{before}{line}{after}")).chain(["let after = 1;".to_owned()]).collect();
+            let key: Vec<&str> = key.iter().map(String::as_str).collect();
+            assert_eq!(covered(&key), [true, true, true, true, true, true, true, false], "{before}");
+            assert!(encoded(key[3]) && !encoded(key[7]), "{before}");
+        }
+        assert_eq!(covered(&[&format!("k = \"{begins}\\n{body}\\n{ends}\""), "let after = 1;"]), [true, false]);
+        assert_eq!(covered(&[&begins, &body, "dHM=", "let after = 1;"]), [true, true, true, false], "a key without its end is hidden as far as it goes");
+        let long: Vec<&str> = std::iter::once(&*begins).chain(std::iter::repeat_n(&*body, 300)).chain([&*ends, "let after = 1;"]).collect();
+        assert_eq!(covered(&long).iter().filter(|hidden| !**hidden).count(), 1, "several keys in one block are hidden to the last line");
+        let twice = [&*begins, &body, "let between = 1;", &begins, &body, &ends];
+        assert_eq!(covered(&twice), [true, true, false, true, true, true]);
+        let check = [format!("if !text.contains(\"{begins}\") {{"), "    return Err(Missing);".to_owned(), "}".to_owned()];
+        let between = (0..8).map(|at| format!("    let step_{at} = text.lines().nth({at});"));
+        let code: Vec<String> = check.into_iter().chain(between).chain([format!("text.contains(\"{ends}\")")]).collect();
+        let hidden = covered(&code.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(hidden.iter().filter(|hidden| **hidden).count(), 2, "only the lines that name it");
+        assert!(written(&format!("  {ends}")) == Some("a private key"), "a change below a key shows its end");
+        for plain in ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "use crate::reader::errand::shared_between_many_readers_at_once;", "src/components/reader/walkthrough/proposal/page/heading"] {
+            assert!(!encoded(plain), "{plain}");
+        }
     }
 
     #[test]

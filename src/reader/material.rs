@@ -26,6 +26,7 @@ use std::{
 
 const READERS: usize = 8;
 const FOUND: usize = 20;
+const INNER: usize = 3;
 const PEOPLE: &[&str] = &[
     "signed-off-by", "co-authored-by", "co-developed-by", "authored-by", "committed-by", "reviewed-by", "approved-by", "merged-by", "acked-by", "tested-by",
     "reported-by", "reported-and-tested-by", "helped-by", "suggested-by", "requested-by", "on-behalf-of", "cc",
@@ -157,6 +158,7 @@ struct Patch {
     hunks: Vec<Vec<Line>>,
     blocks: Vec<(Anchor, &'static str, Vec<Range<u32>>)>,
     notes: Vec<String>,
+    keys: Vec<Place>,
     print: u64,
 }
 
@@ -398,7 +400,36 @@ fn patch(local: &Local, change: &Change, file: &ChangedFile, diff: &Diff) -> Res
     }
     let blocks = passages(local, change, file, &hunks);
     let body = text.find("\n@@ ").map_or("", |at| &text[at..]);
-    Ok(Patch { blocks, notes, print: print(body), hunks })
+    Ok(Patch { blocks, notes, keys: keys(local, change, file, &hunks), print: print(body), hunks })
+}
+
+fn place(line: &Line) -> Option<Place> {
+    match line.mark {
+        Mark::Old => Some(Place { side: Side::Old, line: line.old, beside: line.new }),
+        Mark::Same | Mark::New => Some(Place::at(line.new, false)),
+        Mark::Note => None,
+    }
+}
+
+fn keys(local: &Local, change: &Change, file: &ChangedFile, hunks: &[Vec<Line>]) -> Vec<Place> {
+    let sides = [(Side::Old, Mark::New, &change.from, file.from.as_ref().unwrap_or(&file.path)), (Side::New, Mark::Old, &change.to, &file.path)];
+    let mut found = Vec::new();
+    for (side, other, commit, path) in sides {
+        let shown = || hunks.iter().map(|hunk| hunk.iter().filter(|line| line.mark != Mark::Note && line.mark != other).collect::<Vec<_>>());
+        if !shown().any(|lines| lines.windows(INNER).any(|lines| lines.iter().all(|line| secrets::encoded(&line.text)))) {
+            continue;
+        }
+        let Ok(Found::File { contents, .. }) = local.file(commit, path) else { continue };
+        let text = String::from_utf8_lossy(&contents.bytes);
+        let covered = secrets::covered(&text.lines().collect::<Vec<_>>());
+        let number = |line: &Line| if side == Side::Old { line.old } else { line.new } as usize;
+        for place in shown().flatten().filter(|line| covered.get(number(line).wrapping_sub(1)) == Some(&true)).filter_map(place).take(FOUND) {
+            if !found.contains(&place) {
+                found.push(place);
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn spans(lines: &[Range<u32>]) -> String {
@@ -573,14 +604,9 @@ impl Writer {
         if [Some(&file.path), file.from.as_ref()].into_iter().flatten().any(|path| secrets::named(path)) {
             findings.push(Finding { what: "a file that holds credentials", spot: Spot::Name });
         }
-        findings.extend(looked(patch.hunks.iter().flatten().filter_map(|line| {
-            let place = match line.mark {
-                Mark::Old => Place { side: Side::Old, line: line.old, beside: line.new },
-                Mark::Same | Mark::New => Place::at(line.new, false),
-                Mark::Note => return None,
-            };
-            Some((place, line.text.as_str()))
-        })));
+        findings.extend(looked(patch.hunks.iter().flatten().filter_map(|line| Some((place(line)?, line.text.as_str())))));
+        let inside: Vec<Finding> = patch.keys.iter().map(|place| Finding { what: "a private key", spot: Spot::Line(*place) }).filter(|inside| findings.iter().all(|held| held.spot != inside.spot)).collect();
+        findings.extend(inside.into_iter().take(FOUND.saturating_sub(findings.len())));
         let (title, key) = (named(&file.path), Key::File { at, path: file.path.clone() });
         let (tokens, useful) = (tokens(&text), !patch.hunks.is_empty());
         Part { key, nth, title, file: Some(file), findings, people: 0, ids, text, tokens, useful, print: patch.print }

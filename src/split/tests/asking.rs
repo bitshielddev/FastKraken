@@ -211,6 +211,22 @@ fn a_secret_in_a_name_a_changed_line_an_old_line_or_beside_a_change_keeps_the_te
 }
 
 #[test]
+fn a_change_in_the_middle_of_a_private_key_keeps_the_text_back() {
+    let f = Fixture::new();
+    let rows = |changed: usize| (0..26).map(|at| format!("{}{}\n", if at == changed { "Zz8k" } else { "Qm9h" }, "aB3d".repeat(15))).collect::<String>();
+    let key = |changed: usize| format!("KEY = 'here'\n-----BEGIN {0} KEY-----\n{1}-----END {0} KEY-----\nberth = 1\n", "PRIVATE", rows(changed));
+    put(&f, "conf.py", key(99));
+    put(&f, "picture.py", rows(99));
+    save(&f, "Begin");
+    put(&f, "conf.py", key(12));
+    put(&f, "picture.py", rows(12));
+    let asking = asking(&f, &save(&f, "Change"));
+    let marked = &asking.material().files[at(&asking, "conf.py")].findings;
+    assert!(marked.len() == 8 && marked.iter().all(|found| found.what == "a private key"), "{marked:?}");
+    assert_eq!((state(&asking, "conf.py"), state(&asking, "picture.py")), (State::Named, State::Full));
+}
+
+#[test]
 fn a_file_whose_name_is_a_secret_starts_hidden_and_one_with_a_telling_name_by_name_only() {
     let f = Fixture::new();
     put(&f, format!("dump/{}/old.txt", token()).as_str(), numbered(0, 30));
